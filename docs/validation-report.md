@@ -1,0 +1,127 @@
+# Pinghub validation report
+
+**Campaign in progress.** The Ubuntu follow-up sequence and cleanup are still running. Results below distinguish completed evidence from planned checks.
+
+The lab campaign exercises the migration and deployment workflows, workload telemetry, dashboard, and protocol regressions. The Desktop previews use live requests against the demo proxy. No production service was migrated or deployed.
+
+## Native builds and reliability
+
+| Platform | Evidence |
+|---|---|
+| macOS | Locked workspace suite passed 343 tests. The real gRPC fixture, TLS tunnel, mTLS client identity rotation, and OCSP fixtures passed. A native same-binary handoff continued serving the original HTTP listener after the first process exited. |
+| Windows | The native MSVC build and workspace suite passed 347 tests. The migration importers passed their targeted retest after the final preview changes. The native control-plane lab verified rejected Apply on an occupied port, disabled CI and the bounded request inspector, and Tomcat connector attachment and rollback. The Windows service fixture verified stop, disable, rollback, and restoration of delayed automatic startup. |
+| Ubuntu 26.04.1 LTS | Locked workspace suite passed 344 tests. All four native control-plane scenarios passed, including per-worker request attribution and replacement with two and four Uvicorn workers. |
+
+The native Windows Tomcat connector fixture uses a local HTTP origin. A separate native Pinghub test imported the connector of Apache Tomcat 11.0.29 and served the same JSP before and after adding the Pinghub route. Rollback preserved the running JVM. The benchmark runs Tomcat with a Java forwarding servlet.
+
+The Windows service fixture used a dedicated loopback-only test service. The 125 ms cutover probe detected no interruption in that run. A shorter gap could fall between probes.
+
+## Migration compatibility and recovery
+
+| Source | First-release scope | Lab checks |
+|---|---|---|
+| Nginx | Supported reverse proxy blocks, effective includes, listeners, host/path routing, upstreams, redirects, headers and TLS references | Compose cutover and rollback, changed source, staging failure, failed production verification, and restart recovery |
+| Caddy | Supported effective JSON, basic reverse proxy handlers, or a Caddyfile adapted by the configured Caddy executable | Compose cutover and rollback |
+| Traefik | Supported explicit entrypoints and file-provider routes, services and middleware | Compose cutover and rollback |
+| Apache HTTP Server | Dedicated proxy virtual hosts, upstreams and HTTPS when the configuration can be translated | Compose cutover and rollback |
+| Tomcat | One plain HTTP connector attached behind Pinghub | Native attachment and rollback, with the original application endpoint continuously available |
+
+The code blocks automatic takeover when source control is unverified, listeners differ, certificates are missing, or a configured feature cannot be translated. Dynamic Traefik discovery, arbitrary Caddy modules, and Apache application runtime migration remain outside automatic takeover. The operator guide specifies the supported directives and source-registration options.
+
+Estimated interruption on the reviewed loopback probe was 142 ms for Nginx, 185 ms for Caddy, 1,164 ms for Apache HTTP Server, and 1,484 ms for Traefik. The Apache fixture required `mod_unixd` for its `User` directive, then passed its targeted cutover and rollback retest.
+
+Ubuntu systemd user-service cutover and rollback also passed. The original enabled startup policy was restored. The sampling probe observed no gap in that service fixture.
+
+The Caddy TLS lab blocked the first preview for its missing certificate. After installing a valid certificate, the staged and production probes verified the private CA and an SSE stream. Cutover sampled 285 ms of interruption, and rollback restored the old HTTPS endpoint.
+
+## Deployments and workload telemetry
+
+The native lab verified connecting an existing HTTP origin, attaching its route after readiness, and publishing its workload view with engine access off. The catalog supports managed releases by image digest, Compose export, and existing service registration. Managed database configurations preserve named volumes and publish no host ports. Application versions with isolated readiness endpoints preserve the previous revision until successful route attachment.
+
+| Workload | Validation criteria |
+|---|---|
+| PostgreSQL and pgvector | Passed on Docker. SQL and vector queries succeeded. The PostgreSQL data survived container recreation. Both exposed transaction counters without publishing a host port. |
+| MySQL Community | Passed real SQL with the database kept private. |
+| Qdrant | Passed a real vector write and search over the private endpoint. |
+| Web app revisions | Passed initial revision, replacement readiness, stable host routing, and rollback to the original digest. |
+| MERN with external MongoDB | Passed the exported lockfile-based build, routed React + Express, and a real write to a separate private MongoDB container. |
+| FastAPI | Passed with two and four Uvicorn workers, worker-specific request attribution through the exporter, and process replacement. |
+| Engine access | Packaged Pinghub exported a runnable private PostgreSQL Compose bundle with engine access off. Explicit Docker access produced a healthy sibling database with no published ports and a verified SQL query. The nested rootless Podman retest is in progress. |
+
+Engine-specific metrics require a source that reports them. Pinghub obtains PostgreSQL and pgvector transaction counters from the engine when enabled. Other engines can expose counters through an approved metrics exporter. Worker request attribution requires the same upstream identity or process labels that Pinghub can observe.
+
+Generated Dockerfiles built and served real React, Vue, Nuxt, FastAPI, Express, and Angular + Express projects from pinned Linux images and language lockfiles. These builds ran on the Mac’s Linux container engine. The native supervisor also launched a real Rust HTTP workload. Pinghub served it through the configured route and reported its requests, PID, and memory.
+
+## Dashboard review
+
+Chromium passed 40 checks, including all console sections in both themes at 360 CSS pixels. WebKit and native Ubuntu Firefox opened every section. The System chart switched traffic modes, accepted keyboard navigation, gave exact readings from live samples, handled a 360-pixel touch viewport, and stopped polling while hidden. The navigation and core controls displayed a visible keyboard focus indicator. A separate check verified the four main pages at 200% zoom in both themes. The migration review and history persisted across a page refresh. The console drove a Tomcat attachment, verified approval gating, displayed the ordered activity, rolled back, and displayed a failed staging probe in both themes. Deployments rendered a private PostgreSQL bundle. Pipeline, project, site, certificate, router and access log controls ran against the local daemon. The end-to-end suite passed all 11 application checks. A killed CI worker was recorded as interrupted, an unsuccessful promotion reported failure, and retention preserved run ID monotonicity.
+
+Initial JavaScript and CSS compressed to approximately 109.2 KiB (111.8 kB), within the 120 KiB target. The browser icon is a 240-byte gzipped local SVG. The System graph uses the real one-second sample series, with visual interpolation between samples. The CPU and memory instruments read host counters. Detailed views load on demand.
+
+## Benchmark setup
+
+Ubuntu 26.04.1 LTS, Linux 7.0.0-44-generic, Intel Core i5-1235U. Docker containers used a CPU quota equivalent to two logical cores and a 768 MiB memory limit each. The load driver ran on the same host over IPv4 loopback. All proxy configurations used the same Node HTTP/1.1 origin and disabled ordinary access logging. The load consisted of 95% 256-byte and 5% 32 KiB responses. Each candidate received a 10-second warm-up and three 45-second runs at 1,500 offered requests per second, in a seeded randomized order. Figures are medians across the three runs, except memory, which is the highest sampled Docker-reported working set. CPU percentages are Docker's total for the container, where 100% equals one busy logical core.
+
+| Server | Served requests | Errors | p95 | p99 | Median CPU | Peak sampled memory |
+|---|---:|---:|---:|---:|---:|---:|
+| Pinghub | 202,500 | 0 | 2.55 ms | 2.90 ms | 56.83% | 13.46 MiB |
+| Nginx | 202,500 | 0 | 2.35 ms | 2.65 ms | 28.53% | 6.21 MiB |
+| Caddy | 202,500 | 0 | 2.55 ms | 3.10 ms | 60.86% | 18.00 MiB |
+| Traefik | 202,500 | 0 | 2.45 ms | 2.80 ms | 54.97% | 25.14 MiB |
+| Tomcat with Java forwarding servlet | 202,500 | 0 | 2.60 ms | 3.15 ms | 101.54% | 202.50 MiB |
+
+Nginx used the least CPU and memory and had the lowest p99 under this test. Pinghub had the second-lowest measured memory, with p99 between Traefik and Caddy. All five reached the offered rate. The single offered rate does not establish each server's saturation point. TLS, HTTP/2, HTTP/3, cache behavior, and high fan-out need their own comparisons. The Tomcat servlet buffers each response and is a workload comparison for Java forwarding.
+
+## Console overhead and mixed soak
+
+The scripted hidden test uses a controlled visibility change in headless Chromium. The final build tests added the latest console assets while keeping the same offered rate.
+
+The mixed soak retains the same proxy and origin processes over twelve five-minute load windows. It adds a one-second SSE session every thousandth request. The runner reconnects between windows. The test records completed requests, errors by type, p95/p99, and sampled Docker CPU, memory and I/O. Cutover, deployment and CI build effects are measured in independent windows so their effects can be compared to idle control-plane windows.
+
+### Final console build
+
+| Mode | Admin requests in 45 s | Successful requests / s | Errors | p95 | p99 |
+|---|---:|---:|---:|---:|---:|
+| Closed | 0 | 1,500.00 | 0 | 2.60 ms | 2.95 ms |
+| Visible | 14 | 1,500.00 | 0 | 2.55 ms | 2.85 ms |
+| Hidden | 0 | 1,500.00 | 0 | 2.60 ms | 2.90 ms |
+| Visible | 14 | 1,500.00 | 0 | 2.60 ms | 2.90 ms |
+| Closed | 0 | 1,500.00 | 0 | 2.65 ms | 2.95 ms |
+
+The median visible p99 changed by -2.5% compared with the median closed p99. The investigation threshold was a repeatable increase above 5%.
+
+### Mixed soak
+
+The runner recorded 60 minutes and 5,400,000 attempted requests. 54 failed (0.0010%). The load generator shed 0. Across the timed windows p95 ranged from 2.55 to 2.60 ms and p99 from 2.85 to 2.90 ms. The median sampled CPU was 56.80% and peak sampled memory was 17.79 MiB.
+
+Request errors recorded by the load generator were 54 ECONNRESET/0.
+
+| Elapsed | Requests | Errors | p95 | p99 | CPU | Peak memory |
+|---:|---:|---:|---:|---:|---:|---:|
+| 5 min | 450,000 | 0 | 2.60 ms | 2.90 ms | 57.94% | 17.04MiB |
+| 10 min | 450,000 | 0 | 2.60 ms | 2.90 ms | 57.53% | 17.02MiB |
+| 15 min | 450,000 | 0 | 2.55 ms | 2.85 ms | 56.76% | 17.52MiB |
+| 20 min | 450,000 | 54 | 2.60 ms | 2.90 ms | 56.28% | 17.72MiB |
+| 25 min | 450,000 | 0 | 2.55 ms | 2.85 ms | 57.55% | 17.62MiB |
+| 30 min | 450,000 | 0 | 2.55 ms | 2.90 ms | 56.30% | 17.53MiB |
+| 35 min | 450,000 | 0 | 2.55 ms | 2.90 ms | 56.69% | 17.58MiB |
+| 40 min | 450,000 | 0 | 2.55 ms | 2.85 ms | 56.97% | 17.58MiB |
+| 45 min | 450,000 | 0 | 2.55 ms | 2.85 ms | 56.48% | 17.4MiB |
+| 50 min | 450,000 | 0 | 2.55 ms | 2.85 ms | 56.60% | 17.57MiB |
+| 55 min | 450,000 | 0 | 2.55 ms | 2.85 ms | 57.11% | 17.79MiB |
+| 60 min | 450,000 | 0 | 2.55 ms | 2.85 ms | 56.84% | 17.71MiB |
+
+The late-run snapshot recorded 172 writable container-layer bytes and 0 restarts.
+The same snapshot counted 10 established proxy TCP connections.
+
+### Control-plane work under load
+
+The load driver exercised a stable, unrelated proxy route while each operation ran. The latency figures cover the entire 45-second window, including time after the operation finished. CPU, connection and memory samples were taken from the native Pinghub process. CPU uses 100 kernel ticks per second on this host. A fully busy logical core is 100%.
+
+| Operation | Job finished | Errors | p95 | p99 | Process CPU | Peak RSS | Peak connections | Data grew by |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| idle-before | — | 0 | 2.45 ms | 2.75 ms | 76.61% | 35.43 MiB | 24 | 0 B |
+| migration | 2.81 s | 0 | 2.45 ms | 2.75 ms | 77.59% | 38.23 MiB | 15 | 4,096 B |
+| deployment | 23.96 s | 0 | 2.40 ms | 2.75 ms | 70.94% | 39.22 MiB | 15 | 1,998 B |
+| ci | 2.81 s | 0 | 2.50 ms | 2.80 ms | 76.04% | 39.54 MiB | 15 | 4,354,774 B |
+| idle-after | — | 0 | 2.50 ms | 2.75 ms | 79.84% | 40.10 MiB | 22 | 0 B |

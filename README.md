@@ -1,0 +1,126 @@
+# Pinghub
+
+Pinghub is a reverse proxy. The data plane is [Pingora](https://github.com/cloudflare/pingora). The objects are the ones Traefik uses: entrypoints, routers, services, and ordered middleware. Certificates behave the way Caddy's do: public names get a free certificate over HTTP-01, and names that cannot be on the public internet (`localhost`, `.localhost`, `.internal`, `.local`, and IP addresses) are signed by a local CA.
+
+The admin console is served by the same process, on `127.0.0.1:9080` by default.
+
+```
+pinghubd --demo
+```
+
+That writes `data/config.yaml` if it is missing, starts a small whoami on `127.0.0.1:3000`, and prints a one-time admin password when `PINGHUB_ADMIN_PASSWORD` is unset.
+
+| Surface | Address |
+| --- | --- |
+| Console | http://127.0.0.1:9080 |
+| HTTP, redirected to HTTPS | http://127.0.0.1:8080 |
+| HTTPS for `Host(localhost)` | https://127.0.0.1:8443 |
+
+Download the local CA from the Certificates page and trust it if you want the browser to accept `https://localhost:8443`. `curl -k` works without that.
+
+## What is in this build
+
+- HTTP/1.1 and HTTP/2 on TLS entrypoints. TLS entrypoints without a client CA also support HTTP/3 over UDP on the same port.
+- Live config. Apply validates the candidate and reserves changed listeners before switching the active configuration.
+- Routers: `Host`, `Path`, `PathPrefix`, `PathRegexp`, `Method`, `Header`, `HeaderRegexp`, `Query`, `ClientIP`, with `&&`, `||`, `!`, and parentheses. `&&` binds tighter than `||`.
+- Load balancing: round robin, least connections, weighted, cookie sticky, random, address hash, first. Active HTTP health checks. If every upstream is down, the proxy still picks one.
+- Middleware: strip prefix, add prefix, replace path, scheme redirect, headers, gzip (responses with a known length up to 1 MiB), basic auth, API keys, forward auth on a fresh connection, IP allow list, in-memory rate limit with `RateLimit-*` and `Retry-After`, in-flight limit, response cache, error pages, traffic mirror, retry, chain.
+- Response cache is memory only, for GET and HEAD. A request with `Cookie` or `Authorization` is not cached. `private`, `no-store`, `no-cache`, and `Set-Cookie` are not stored. Only status 200 is stored. `X-Cache` is `HIT` or `MISS`.
+- Error pages keep the origin status in the logs and send `Cache-Control: no-store`. A generated proxy error does the same.
+- A mirror copies a percentage of requests to an `http://` address and discards that response. The client sees the primary. A request that already has a body is not copied.
+- A service can split requests across other services by weight. A pin header forces one of them. The access log names the service that was chosen.
+- Config can append a JSON access log at `data/access.jsonl`. It is off until the Config page turns it on. The file does not store `Authorization` or `Cookie`.
+- A response cache can be purged from its middleware. A log line can open Why this request. `redirectRegex` rewrites a path. `maintenance` answers 503 with `Retry-After`.
+- Routers can explain a request: the first match wins, and each clause says whether it matched. Every response carries `X-Request-Id`. Five connection failures open that peer for 15 seconds.
+- `Upgrade: websocket` is forwarded, and an idle WebSocket uses `streamTimeout` (default `1h`) instead of the 60 second HTTP read timeout.
+- A process stop or reload waits 10 seconds by default, then force-kills the tree. The project form shows that wait.
+- Overview lists a certificate that is inside 14 days or whose renewal failed. Apply can preview added, removed, and changed routers, services, and middlewares.
+- Automatic HTTPS. Renewal starts inside 30 days. A failed renewal keeps the last good certificate. The handshake never waits on ACME.
+- History of the last 20 configs, with restore.
+- Access log tail and a 15 minute status overview.
+- Projects: a process manager for grouped frontend, backend, database, worker, and cron services. The catalog is `data/projects.yaml`. Pinghubd resurrects services left online.
+
+TLS uses rustls, including on Windows. Tokio is pinned to 1.47.1 because Pingora 0.9 accepts a connection with a zero-capacity buffer that later Tokio releases reject. Keep CMake on `PATH` for Pingora's zlib-ng build. Run `npm ci` and `npm run build` from `ui/` before `cargo build --locked`. The daemon serves the embedded `ui/dist` assets.
+
+## Admin
+
+Set `PINGHUB_ADMIN_USER` and `PINGHUB_ADMIN_PASSWORD`. The password is not read from the YAML file. Five failed signs from one address lock that address for five minutes. `/metrics` is open only when the admin listener is a loopback address.
+
+Basic-auth users are stored as `name:password`. The API returns `name:***`. Applying that redacted value keeps the stored password.
+
+The Config page also shows the same proxy as an nginx file: `listen`, `server_name`, `location`, `upstream`, and `proxy_pass`. Applying that file replaces the live snapshot, and the forms edit that snapshot too. A `pinghub_*` directive keeps a Pinghub field nginx does not name.
+
+## Migration and deployments
+
+The Migration page and `pinghubctl migrate` share the job journal under `data/migrations`. Select a registered proxy or import a configuration export. Review the routes, listeners, target service, required probes, and startup changes before starting. The [operator guide](docs/operations.md) covers the supported translations, approved service controls, and recovery.
+
+Deployments offers Compose export and connection to existing services by default. Set `PINGHUB_DEPLOYMENT_ENGINE=docker` or `podman` on a host with an approved engine and Compose provider to run deployments. Database ports remain private. See the [operator guide](docs/operations.md) for deployment credentials, storage, and the containerized daemon.
+
+## Monitoring and optional CI/CD
+
+System and Workloads refresh while visible. Requests, traffic, and connections are attributed to routes. Link a managed process to its known routes with `observe.workloadRoutes`. Enable `observe.requestInspector` to keep up to 256 summaries from the last five minutes in memory.
+
+Set `PINGHUB_CICD_ENABLED=true` on the daemon and restart it to load Pipelines. `PINGHUB_CICD_RETENTION_DAYS` sets the age limit for completed run data.
+
+## Hosting
+
+The hosting listener is `http://127.0.0.1:9081`.
+
+- Sites serves a folder. A hostname on the site adds an HTTPS router on the proxy. `/s/{name}/` also works. A zip upload is capped at 200 MB and 4000 files.
+- Files is a public share at `/f/{name}/{path}`.
+- Images resizes and re-encodes to JPEG, PNG, or WebP on the URL (`?w=&h=&fmt=&q=`) and caches the result.
+- Storage is buckets and objects, with public reads at `/o/{bucket}/{key}` and an S3-style API at `/s3` using a bearer token or Signature Version 4.
+- Quotas are per project. Ceiling refuses new processes, disk, and bandwidth. Hard does that and stops a process that crosses memory or CPU. Zero means unlimited.
+- Stacks plan, apply, and roll back. Native starts processes in Pinghub. Docker Compose and Kubernetes apply when `docker` or `kubectl` is installed.
+
+The console opens on System. Its graphite Dark and warm Light themes use local assets. Workloads, Deployments, and Migration are in the main navigation.
+
+## Processes
+
+The Projects page starts, stops, and schedules programs in the same process as the proxy. A project is a group: frontend, backend, database, workers, and cron jobs that belong together. The catalog is `data/projects.yaml`, next to the proxy YAML and independent of it. On boot, Pinghubd starts a service when its desired state is online and autostart is set. Stop is remembered, so a stopped service stays stopped after a restart.
+
+- Start, stop, restart, reload, and scale.
+- Instances are a count, `max` (one per CPU), or `-1` (one less than the CPU count), capped at 32.
+- Fork and cluster both start that many operating-system processes. There is no Node cluster IPC. Put those ports behind a Pinghub router. Each process receives `NODE_APP_INSTANCE` and `PINGHUB_INSTANCE`.
+- Autorestart, a minimum uptime, a restart cap, a delay, and exponential backoff. With autorestart off, an exit stays stopped until you start it. On the next boot, a service that is still desired online and marked autostart runs again.
+- Restart when RSS crosses a limit such as `300M`.
+- `cronRestart` reloads a long-running service on a schedule. `kind: cron` runs a command and lets it exit. A later tick is skipped while that run is still going. A schedule that already matches the minute the daemon boots does not fire then.
+- Watch a working directory and reload when a file changes. `node_modules`, `.git`, `target`, `dist`, logs, and `.pinghub` are skipped.
+- An environment map, one named profile, and a list of variables to drop. Children do not inherit `PINGHUB_ADMIN_PASSWORD`.
+- Logs stay in a ring and in rotated files under `data/proc-logs`.
+- Optional ready line on stdout, then a listen timeout.
+- Reload replaces one instance at a time when more than one is running. A single instance stops, then starts.
+
+On Windows, `npm`, `npx`, `yarn`, `pnpm`, and `.cmd` / `.bat` files run through `cmd.exe`. A database service is whatever command starts that database.
+
+Not in this process manager: a PM2 Plus account, a module marketplace, source maps, the Node inspector, a systemd or launchd unit generator, and a built-in static file server. A frontend is a process you command. HTTP/3 is still not implemented.
+
+## Servers
+
+Pinghub is the process that listens on the machine. `--demo` binds `127.0.0.1` for this workstation. A first boot without `--demo` binds `0.0.0.0:80` and `0.0.0.0:443`, and leaves the console on `127.0.0.1:9080`. Add an entrypoint `[::]:443` when the host has IPv6. Port 80 needs to be allowed to bind: root, or `setcap cap_net_bind_service=+ep` on Linux.
+
+Linux reads `/proc` for process and host counters, including Alpine. Clock ticks and the page size come from `sysconf`, so a 32-bit build does not treat `long` as 64 bits. Host memory uses `MemFree` when `MemAvailable` is absent. FreeBSD, NetBSD, OpenBSD, and macOS use `ps` and `sysctl`, and also `/bin/ps` and `/sbin/sysctl` when a service manager leaves those off `PATH`. Windows Server uses the process APIs. Pingora's supported build is Linux first; this tree runs the same source on Windows. Relative paths such as `./data/certs` follow the process working directory. Set that directory in the service manager. The container image already uses `/app`.
+
+## Docker
+
+`deploy/compose.yaml` builds the console and the binary. The builder image is Rust 1.99, because the lockfile does not compile on 1.85. The image uses `tini` so the process is not PID 1. Inside the container the proxy listens on 80 and 443 and the console on 9080. The first start copies `deploy/config.yaml`. The sample upstream is `http://whoami:80`.
+
+Host ports default to `80`, `443`, and `127.0.0.1:9080`. Set `PINGHUB_HTTP_PORT`, `PINGHUB_HTTPS_PORT`, and `PINGHUB_ADMIN_PORT` when those host ports are already taken. `podman compose` and `docker compose` both run this file. On this machine the Docker client talks to Podman, because that is the engine listening on the Docker pipe. Caddy owns host 80 and 443 and the demo owns 9080, so the checked run published `18080`, `18443`, and `127.0.0.1:19080`.
+
+## Layout
+
+| Path | Role |
+| --- | --- |
+| `crates/pinghubd` | Process entry |
+| `crates/pinghub-supervisor` | Projects, cron, and child processes |
+| `crates/pinghub-proxy` | Pingora proxy, pools, health, SNI |
+| `crates/pinghub-acme` | Local CA and HTTP-01 |
+| `crates/pinghub-admin` | API and embedded console |
+| `crates/pinghub-config` | YAML model, checks, history |
+| `crates/pinghub-match` | Router rules |
+| `crates/pinghub-middleware` | Middleware steps |
+| `ui` | React console |
+
+## Later
+
+DNS-01, on-demand TLS, Docker and Kubernetes discovery, JWT, OIDC, WAF, and a shared rate-limit store are not in this build.

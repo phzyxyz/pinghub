@@ -1,0 +1,440 @@
+//! Run one job's steps on this machine. Commands come from the saved catalog.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use sha2::{Digest, Sha256};
+use tokio::process::Command;
+
+use crate::junit::{self, Counts};
+use crate::model::{relative_path, Step};
+use crate::hub::Launch;
+
+const ARTIFACT_CAP: u64 = 32 * 1024 * 1024;
+
+pub async fn execute(hub: &crate::Hub, launch: Launch) {
+    let mut failed: Option<String> = None;
+    for (index, step) in launch.steps.iter().enumerate() {
+        if hub.job_should_stop(&launch.run_id) {
+            hub.finish_job(&launch, End::Stopped);
+            return;
+        }
+        let label = step_label(step);
+        hub.mark_step(&launch.run_id, &launch.job, index, StepMark::Running, "");
+        let _ = append(&launch.log_path, &format!("--- {label} ---\n"));
+        match perform(hub, &launch, step).await {
+            Ok(detail) => hub.mark_step(&launch.run_id, &launch.job, index, StepMark::Success, &detail),
+            Err(error) => {
+                let _ = append(&launch.log_path, &format!("{error}\n"));
+                hub.mark_step(&launch.run_id, &launch.job, index, StepMark::Failed, &error);
+                failed = Some(error);
+                break;
+            }
+        }
+    }
+    match failed {
+        Some(_) => hub.finish_job(&launch, End::Failed),
+        None => hub.finish_job(&launch, End::Success),
+    }
+}
+
+#[derive(Clone, Copy)]
+pub enum StepMark {
+    Running,
+    Success,
+    Failed,
+}
+
+#[derive(Clone, Copy)]
+pub enum End {
+    Success,
+    Failed,
+    Stopped,
+}
+
+async fn perform(hub: &crate::Hub, launch: &Launch, step: &Step) -> Result<String, String> {
+    match step {
+        Step::Checkout => checkout(launch).await,
+        Step::Run { name, command, cwd } => {
+            let dir = if cwd.is_empty() {
+                launch.workspace.clone()
+            } else {
+                joined(&launch.workspace, cwd)?
+            };
+            let title = if name.is_empty() { "run" } else { name.as_str() };
+            run_shell(hub, launch, &dir, command, title).await
+        }
+        Step::RestoreCache { key, paths } => cache_restore(launch, key, paths),
+        Step::SaveCache { key, paths } => cache_save(launch, key, paths),
+        Step::StoreArtifacts { path } => store_artifacts(hub, launch, path),
+        Step::StoreTestResults { path } => store_tests(hub, launch, path),
+        Step::PersistToWorkspace { paths } => persist(launch, paths),
+        Step::AttachWorkspace => attach(launch),
+        Step::Promote { project, service } => {
+            hub.note_promotion(&launch.run_id, project, service);
+            Ok(format!("will start {project}/{service} after the workflow succeeds"))
+        }
+    }
+}
+
+async fn checkout(launch: &Launch) -> Result<String, String> {
+    match &launch.source {
+        crate::model::Source::Path { path } => {
+            let workspace = PathBuf::from(path);
+            if !workspace.is_dir() {
+                return Err(format!("source path {} is not a directory", workspace.display()));
+            }
+            Ok(format!("using {}", workspace.display()))
+        }
+        crate::model::Source::Git { url, branch } => {
+            let branch = if launch.branch.is_empty() { branch.clone() } else { launch.branch.clone() };
+            if !crate::model::valid_branch(&branch) {
+                return Err("branch is not allowed".into());
+            }
+            if url.starts_with('-') || url.chars().any(|c| c.is_whitespace()) {
+                return Err("git url is not allowed".into());
+            }
+            if launch.workspace.join(".git").exists() {
+                return Ok(format!("already checked out {branch}"));
+            }
+            if let Some(parent) = launch.workspace.parent() {
+                fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+            }
+            let log = append_file(&launch.log_path)?;
+            let mut command = Command::new("git");
+            command
+                .arg("clone")
+                .arg("--depth")
+                .arg("1")
+                .arg("--branch")
+                .arg(&branch)
+                .arg("--")
+                .arg(url)
+                .arg(&launch.workspace)
+                .stdout(log.try_clone().map_err(|error| error.to_string())?)
+                .stderr(log)
+                .kill_on_drop(true);
+            let status = command.status().await.map_err(|error| {
+                if error.kind() == std::io::ErrorKind::NotFound {
+                    "git is not installed".into()
+                } else {
+                    error.to_string()
+                }
+            })?;
+            if status.success() {
+                Ok(format!("checked out {branch}"))
+            } else {
+                Err(format!("git clone failed ({})", status.code().unwrap_or(-1)))
+            }
+        }
+    }
+}
+
+async fn run_shell(hub: &crate::Hub, launch: &Launch, dir: &Path, command: &str, title: &str) -> Result<String, String> {
+    fs::create_dir_all(dir).map_err(|error| error.to_string())?;
+    let log = append_file(&launch.log_path)?;
+    let stdout = log.try_clone().map_err(|error| error.to_string())?;
+    let mut cmd = Command::new(shell());
+    cmd.arg(shell_flag()).arg(command).current_dir(dir).stdout(stdout).stderr(log).kill_on_drop(true);
+    for (key, value) in &launch.env {
+        cmd.env(key, value);
+    }
+    cmd.env("PINGHUB_PIPELINE", &launch.pipeline);
+    cmd.env("PINGHUB_RUN", &launch.run_id);
+    cmd.env("PINGHUB_JOB", &launch.job);
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.as_std_mut().process_group(0);
+    }
+    let mut child = cmd.spawn().map_err(|error| error.to_string())?;
+    let pid = child.id();
+    if let Some(pid) = pid {
+        hub.note_pid(&launch.run_id, &launch.job, pid);
+    }
+    let result = tokio::time::timeout(launch.timeout, child.wait()).await;
+    hub.clear_pid(&launch.run_id, &launch.job);
+    match result {
+        Err(_) => {
+            if let Some(pid) = pid {
+                kill_tree(pid);
+            }
+            let _ = child.start_kill();
+            Err(format!("{title} timed out"))
+        }
+        Ok(Err(error)) => Err(error.to_string()),
+        Ok(Ok(status)) if status.success() => Ok(format!("{title} finished")),
+        Ok(Ok(status)) => Err(format!("{title} exit {}", status.code().unwrap_or(-1))),
+    }
+}
+
+fn cache_restore(launch: &Launch, key: &str, paths: &[String]) -> Result<String, String> {
+    let dir = cache_dir(launch, key)?;
+    if !dir.exists() {
+        return Ok("cache miss".into());
+    }
+    for path in paths {
+        let from = joined(&dir, path)?;
+        if !from.exists() {
+            continue;
+        }
+        let to = joined(&launch.workspace, path)?;
+        copy_tree(&from, &to, &mut 0, u64::MAX)?;
+    }
+    Ok("cache restored".into())
+}
+
+fn cache_save(launch: &Launch, key: &str, paths: &[String]) -> Result<String, String> {
+    let dir = cache_dir(launch, key)?;
+    if dir.exists() {
+        fs::remove_dir_all(&dir).map_err(|error| error.to_string())?;
+    }
+    fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
+    for path in paths {
+        let from = joined(&launch.workspace, path)?;
+        if !from.exists() {
+            return Err(format!("cache path `{path}` is missing"));
+        }
+        copy_tree(&from, &joined(&dir, path)?, &mut 0, u64::MAX)?;
+    }
+    fs::write(dir.join("key.txt"), expand_key(key, &launch.workspace)?).map_err(|error| error.to_string())?;
+    Ok("cache saved".into())
+}
+
+fn store_artifacts(hub: &crate::Hub, launch: &Launch, path: &str) -> Result<String, String> {
+    let from = joined(&launch.workspace, path)?;
+    if !from.exists() {
+        return Err(format!("artifact `{path}` is missing"));
+    }
+    let dest_root = launch.artifact_root.clone();
+    fs::create_dir_all(&dest_root).map_err(|error| error.to_string())?;
+    let mut used = dir_size(&dest_root);
+    let to = joined(&dest_root, path)?;
+    copy_tree(&from, &to, &mut used, ARTIFACT_CAP)?;
+    let mut names = Vec::new();
+    collect_files(&dest_root, &dest_root, &mut names)?;
+    hub.note_artifacts(&launch.run_id, &launch.job, names);
+    Ok(format!("stored {path}"))
+}
+
+fn store_tests(hub: &crate::Hub, launch: &Launch, path: &str) -> Result<String, String> {
+    let from = joined(&launch.workspace, path)?;
+    let mut counts = Counts::default();
+    read_junit(&from, &mut counts)?;
+    hub.note_tests(&launch.run_id, &launch.job, counts);
+    Ok(format!("{} tests, {} failures, {} errors", counts.tests, counts.failures, counts.errors))
+}
+
+fn persist(launch: &Launch, paths: &[String]) -> Result<String, String> {
+    fs::create_dir_all(&launch.handoff).map_err(|error| error.to_string())?;
+    for path in paths {
+        let from = joined(&launch.workspace, path)?;
+        if !from.exists() {
+            return Err(format!("workspace path `{path}` is missing"));
+        }
+        copy_tree(&from, &joined(&launch.handoff, path)?, &mut 0, ARTIFACT_CAP)?;
+    }
+    Ok("persisted to the workspace".into())
+}
+
+fn attach(launch: &Launch) -> Result<String, String> {
+    if !launch.handoff.exists() {
+        return Ok("nothing to attach".into());
+    }
+    copy_tree(&launch.handoff, &launch.workspace, &mut 0, ARTIFACT_CAP)?;
+    Ok("workspace attached".into())
+}
+
+fn cache_dir(launch: &Launch, key: &str) -> Result<PathBuf, String> {
+    let expanded = expand_key(key, &launch.workspace)?;
+    let mut hasher = Sha256::new();
+    hasher.update(expanded.as_bytes());
+    Ok(launch.cache_root.join(hex(&hasher.finalize())))
+}
+
+pub fn expand_key(key: &str, workspace: &Path) -> Result<String, String> {
+    let mut out = String::new();
+    let mut rest = key;
+    while let Some(start) = rest.find("{{") {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 2..];
+        let end = after.find("}}").ok_or_else(|| "cache key has an unclosed {{".to_string())?;
+        let expr = after[..end].trim();
+        let value = if let Some(inner) = expr.strip_prefix("checksum") {
+            let inner = inner.trim().trim_matches('"').trim();
+            relative_path(inner)?;
+            let path = joined(workspace, inner)?;
+            if !path.is_file() {
+                "missing".into()
+            } else {
+                let bytes = fs::read(&path).map_err(|error| error.to_string())?;
+                let mut hasher = Sha256::new();
+                hasher.update(bytes);
+                hex(&hasher.finalize())
+            }
+        } else {
+            return Err(format!("unsupported cache expression `{expr}`"));
+        };
+        out.push_str(&value);
+        rest = &after[end + 2..];
+    }
+    out.push_str(rest);
+    Ok(out)
+}
+
+fn read_junit(path: &Path, counts: &mut Counts) -> Result<(), String> {
+    if path.is_file() {
+        let text = fs::read_to_string(path).map_err(|error| error.to_string())?;
+        let parsed = junit::parse_junit(&text);
+        counts.tests += parsed.tests;
+        counts.failures += parsed.failures;
+        counts.errors += parsed.errors;
+        return Ok(());
+    }
+    if path.is_dir() {
+        for entry in fs::read_dir(path).map_err(|error| error.to_string())? {
+            let entry = entry.map_err(|error| error.to_string())?;
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if entry.path().is_dir() || name.ends_with(".xml") {
+                read_junit(&entry.path(), counts)?;
+            }
+        }
+        return Ok(());
+    }
+    Err(format!("test results `{}` are missing", path.display()))
+}
+
+fn copy_tree(from: &Path, to: &Path, used: &mut u64, cap: u64) -> Result<(), String> {
+    let meta = fs::symlink_metadata(from).map_err(|error| error.to_string())?;
+    if meta.file_type().is_symlink() {
+        return Err(format!("refusing to copy symlink {}", from.display()));
+    }
+    if meta.is_file() {
+        *used = used.saturating_add(meta.len());
+        if *used > cap {
+            return Err("the copy is over the 32 MiB cap".into());
+        }
+        if let Some(parent) = to.parent() {
+            fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+        }
+        fs::copy(from, to).map_err(|error| error.to_string())?;
+        return Ok(());
+    }
+    if meta.is_dir() {
+        fs::create_dir_all(to).map_err(|error| error.to_string())?;
+        for entry in fs::read_dir(from).map_err(|error| error.to_string())? {
+            let entry = entry.map_err(|error| error.to_string())?;
+            copy_tree(&entry.path(), &to.join(entry.file_name()), used, cap)?;
+        }
+        return Ok(());
+    }
+    Err(format!("cannot copy {}", from.display()))
+}
+
+fn collect_files(root: &Path, dir: &Path, names: &mut Vec<String>) -> Result<(), String> {
+    for entry in fs::read_dir(dir).map_err(|error| error.to_string())? {
+        let entry = entry.map_err(|error| error.to_string())?;
+        let path = entry.path();
+        if path.is_dir() {
+            collect_files(root, &path, names)?;
+        } else if path.is_file() {
+            if let Ok(rel) = path.strip_prefix(root) {
+                names.push(rel.to_string_lossy().replace('\\', "/"));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn dir_size(path: &Path) -> u64 {
+    if path.is_file() {
+        return fs::metadata(path).map(|meta| meta.len()).unwrap_or(0);
+    }
+    let mut total: u64 = 0;
+    if let Ok(entries) = fs::read_dir(path) {
+        for entry in entries.flatten() {
+            total = total.saturating_add(dir_size(&entry.path()));
+        }
+    }
+    total
+}
+
+pub fn joined(root: &Path, rel: &str) -> Result<PathBuf, String> {
+    relative_path(rel)?;
+    Ok(root.join(rel))
+}
+
+fn append(path: &Path, text: &str) -> Result<(), String> {
+    use std::io::Write;
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+    }
+    let mut file = append_file(path)?;
+    file.write_all(text.as_bytes()).map_err(|error| error.to_string())
+}
+
+fn append_file(path: &Path) -> Result<fs::File, String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+    }
+    fs::OpenOptions::new().create(true).append(true).open(path).map_err(|error| error.to_string())
+}
+
+fn shell() -> &'static str {
+    if cfg!(windows) {
+        "cmd"
+    } else {
+        "sh"
+    }
+}
+
+fn shell_flag() -> &'static str {
+    if cfg!(windows) {
+        "/C"
+    } else {
+        "-c"
+    }
+}
+
+pub(crate) fn kill_tree(pid: u32) {
+    #[cfg(unix)]
+    {
+        let _ = std::process::Command::new("kill").args(["-KILL", &format!("-{pid}")]).status();
+        let _ = std::process::Command::new("kill").args(["-KILL", &pid.to_string()]).status();
+    }
+    #[cfg(windows)]
+    {
+        let _ = std::process::Command::new("taskkill").args(["/F", "/T", "/PID", &pid.to_string()]).status();
+    }
+}
+
+pub fn hex(bytes: &[u8]) -> String {
+    const H: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        out.push(H[(byte >> 4) as usize] as char);
+        out.push(H[(byte & 0xf) as usize] as char);
+    }
+    out
+}
+
+fn step_label(step: &Step) -> String {
+    match step {
+        Step::Checkout => "checkout".into(),
+        Step::Run { name, command, .. } => {
+            if name.is_empty() {
+                format!("run {command}")
+            } else {
+                format!("run {name}")
+            }
+        }
+        Step::RestoreCache { key, .. } => format!("restore cache {key}"),
+        Step::SaveCache { key, .. } => format!("save cache {key}"),
+        Step::StoreArtifacts { path } => format!("store artifacts {path}"),
+        Step::StoreTestResults { path } => format!("store test results {path}"),
+        Step::PersistToWorkspace { .. } => "persist to workspace".into(),
+        Step::AttachWorkspace => "attach workspace".into(),
+        Step::Promote { project, service } => format!("promote {project}/{service}"),
+    }
+}

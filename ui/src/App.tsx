@@ -1,0 +1,851 @@
+import { Children, lazy, Suspense, useEffect, useState, type ReactNode } from "react";
+import {
+  api,
+  type AccessEvent,
+  type Certificate,
+  type ConfigDiff,
+  type ConfigView,
+  type ExplainView,
+  type EntryPoint,
+  type HistoryItem,
+  type Middleware,
+  type PingConfig,
+  type Router,
+  type Service,
+} from "./api";
+import { FilesPage } from "./pages/Files";
+import { ImagesPage } from "./pages/Images";
+import { SystemPage } from "./pages/System";
+import { useLiveEvents } from "./live";
+import { ProjectsPage } from "./pages/Projects";
+import { QuotasPage } from "./pages/Quotas";
+import { SitesPage } from "./pages/Sites";
+import { StacksPage } from "./pages/Stacks";
+import { StoragePage } from "./pages/Storage";
+
+const InsightsPage = lazy(() => import("./pages/Insights").then((page) => ({ default: page.InsightsPage })));
+const PipelinesPage = lazy(() => import("./pages/Pipelines").then((page) => ({ default: page.PipelinesPage })));
+const MigrationPage = lazy(() => import("./pages/Migration").then((page) => ({ default: page.MigrationPage })));
+const DeploymentsPage = lazy(() => import("./pages/Deployments").then((page) => ({ default: page.DeploymentsPage })));
+const WorkloadsPage = lazy(() => import("./pages/Workloads").then((page) => ({ default: page.WorkloadsPage })));
+
+const RUN = [
+  ["overview", "System", "System instruments"],
+  ["workloads", "Workloads", "Workload metrics"],
+  ["deployments", "Deployments", "Deployment catalog"],
+  ["migration", "Migration", "Migration jobs"],
+  ["projects", "Projects", "Processes"],
+  ["insights", "Insights", "Cockpit"],
+] as const;
+
+const DELIVER = [
+  ["sites", "Sites", "Static"],
+  ["images", "Image CDN", "Library"],
+  ["files", "File CDN", "Versions"],
+  ["storage", "Storage", "Buckets"],
+] as const;
+
+const OPERATE = [
+  ["quotas", "Quotas", "Caps"],
+  ["stacks", "Stacks", "Apply"],
+  ["logs", "Logs", "Access"],
+] as const;
+
+const SHIP = [
+  ["pipelines", "Pipelines", "Workflows"],
+] as const;
+
+const PROXY = [
+  ["topology", "Topology", "Map"],
+  ["entrypoints", "Entrypoints", "Listen"],
+  ["routers", "Routers", "Rules"],
+  ["services", "Services", "Upstreams"],
+  ["middlewares", "Middlewares", "Chain"],
+  ["certificates", "Certificates", "TLS"],
+  ["config", "Config", "YAML"],
+] as const;
+
+const PRIMARY = new Set(["overview", "workloads", "deployments", "migration"]);
+
+const NAV = [...RUN, ...DELIVER, ...OPERATE, ...SHIP, ...PROXY];
+
+function readRoute() {
+  const hash = window.location.hash.replace(/^#\/?/, "");
+  return NAV.some(([id]) => id === hash) ? hash : "overview";
+}
+
+export function App() {
+  const [authed, setAuthed] = useState<boolean | null>(null);
+  const [user, setUser] = useState("");
+  const [pipelines, setPipelines] = useState(false);
+  const [route, setRoute] = useState(readRoute);
+  const [view, setView] = useState<ConfigView | null>(null);
+  const [error, setError] = useState("");
+
+  useEffect(() => {
+    api.session().then((session) => {
+      setAuthed(session.authenticated);
+      setUser(session.user);
+      setPipelines(session.cicdEnabled);
+    }).catch(() => setAuthed(false));
+  }, []);
+
+  useEffect(() => {
+    const onHash = () => setRoute(readRoute());
+    window.addEventListener("hashchange", onHash);
+    return () => window.removeEventListener("hashchange", onHash);
+  }, []);
+
+  useEffect(() => {
+    if (!authed) return;
+    api.config().then(setView).catch((reason: Error) => setError(reason.message));
+  }, [authed]);
+
+  if (authed === null) return <main className="login"><p className="sub">Opening the console…</p></main>;
+  if (!authed) return <Login onIn={(name, enabled) => { setUser(name); setPipelines(enabled); setAuthed(true); }} />;
+
+  const active = route === "pipelines" && !pipelines ? "overview" : route;
+  const groups = [
+    { name: "Runtime", items: [...RUN.filter(([id]) => !PRIMARY.has(id)), ...OPERATE] },
+    { name: "Hosting", items: DELIVER },
+    { name: "Proxy", items: PROXY },
+  ] as const;
+  const navigationLink = ([id, label]: readonly [string, string, string]) =>
+    <a key={id} href={"#/" + id} aria-current={active === id ? "page" : undefined}>{label}</a>;
+
+  return (
+    <div className="shell">
+      <header className="console-bar">
+        <a href="#/overview" className="brand" aria-label="Pinghub System"><BrandGlyph /><strong>Pinghub</strong></a>
+        <nav className="console-nav" aria-label="Console">{RUN.filter(([id]) => PRIMARY.has(id)).map(navigationLink)}
+          {pipelines && SHIP.map(navigationLink)}
+        </nav>
+        <div className="console-controls"><ThemeSwitch />
+          <button className="btn ghost" type="button" title={user} onClick={() => api.logout().then(() => setAuthed(false))}>Sign out</button>
+        </div>
+      </header>
+      <nav className="console-tools" aria-label="Management">
+        {groups.map(({ name, items }) => <details key={name} open={items.some(([id]) => id === active)}>
+          <summary>{name}</summary><div>{items.map(navigationLink)}</div>
+        </details>)}
+      </nav>
+      <main className="main" id="main">
+        <Suspense fallback={<p className="sub" role="status">Opening view…</p>}>
+        {error && <p className="error">{error}</p>}
+        {view?.warnings?.length ? <div className="warn">{view.warnings.join(" ")}</div> : null}
+        {active === "overview" && <SystemPage />}
+        {active === "workloads" && <WorkloadsPage />}
+        {active === "deployments" && <DeploymentsPage />}
+        {active === "migration" && <MigrationPage />}
+        {active === "projects" && <ProjectsPage />}
+        {active === "sites" && <SitesPage />}
+        {active === "files" && <FilesPage />}
+        {active === "insights" && <InsightsPage />}
+        {active === "images" && <ImagesPage />}
+        {active === "storage" && <StoragePage />}
+        {active === "quotas" && <QuotasPage />}
+        {active === "stacks" && <StacksPage />}
+        {active === "pipelines" && <PipelinesPage />}
+        {active === "topology" && <Topology config={view?.config} />}
+        {active === "entrypoints" && <Entrypoints view={view} setView={setView} />}
+        {active === "routers" && <Routers view={view} setView={setView} />}
+        {active === "services" && <Services view={view} setView={setView} />}
+        {active === "middlewares" && <Middlewares view={view} setView={setView} />}
+        {active === "certificates" && <Certificates />}
+        {active === "logs" && <Logs />}
+        {active === "config" && <ConfigPage view={view} setView={setView} />}
+        </Suspense>
+      </main>
+    </div>
+  );
+}
+
+function BrandGlyph() {
+  return <span className="brand-glyph" aria-hidden="true" />;
+}
+
+function ThemeSwitch() {
+  const [theme, setTheme] = useState(document.documentElement.dataset.theme === "aurora" ? "aurora" : "clean");
+  const pick = (next: "clean" | "aurora") => {
+    document.documentElement.dataset.theme = next;
+    localStorage.setItem("pinghub-theme", next);
+    setTheme(next);
+  };
+  return (
+    <div className="themes">
+      <button type="button" className={theme === "clean" ? "on" : ""} aria-pressed={theme === "clean"} onClick={() => pick("clean")}>Light</button>
+      <button type="button" className={theme === "aurora" ? "on" : ""} aria-pressed={theme === "aurora"} onClick={() => pick("aurora")}>Dark</button>
+    </div>
+  );
+}
+
+function Login({ onIn }: { onIn: (user: string, enabled: boolean) => void }) {
+  const [user, setUser] = useState("admin");
+  const [password, setPassword] = useState("");
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
+  return (
+    <main className="login">
+      <form
+        className="login-card"
+        onSubmit={(event) => {
+          event.preventDefault();
+          setBusy(true);
+          setError("");
+          api.login(user, password).then((session) => onIn(user, session.cicdEnabled)).catch((reason: Error) => setError(reason.message)).finally(() => setBusy(false));
+        }}
+      >
+        <div className="mark"><BrandGlyph /> Pinghub</div>
+        <h1>Sign in</h1>
+        <label><span>User</span><input value={user} onChange={(event) => setUser(event.target.value)} autoComplete="username" /></label>
+        <label><span>Password</span><input type="password" value={password} onChange={(event) => setPassword(event.target.value)} autoComplete="current-password" /></label>
+        {error && <p className="error">{error}</p>}
+        <button className="btn" disabled={busy}>{busy ? "Checking…" : "Enter"}</button>
+      </form>
+    </main>
+  );
+}
+
+function Topology({ config }: { config?: PingConfig }) {
+  if (!config) return <p className="sub">Loading the map…</p>;
+  return (
+    <>
+      <header className="top"><div><h1>Topology</h1><p className="lede">Entrypoints feed routers. Routers pick a service. Services own the upstreams.</p></div></header>
+      <div className="flow">
+        <article className="card">
+          <h2>Entrypoints</h2>
+          {Object.entries(config.entryPoints).map(([name, entry]) => (
+            <div key={name} className="flow-item">
+              <strong>{name}</strong>
+              <div className="mono">{entry.address}{entry.tcp ? ` · tunnel → ${entry.tcp.target}` : entry.http.tls ? " · tls" : ""}</div>
+              {entry.http.redirections?.entryPoint && <div className="sub">redirect → {entry.http.redirections.entryPoint.to}</div>}
+            </div>
+          ))}
+        </article>
+        <article className="card">
+          <h2>Routers</h2>
+          {Object.entries(config.http.routers).map(([name, router]) => (
+            <div key={name} className="flow-item">
+              <strong>{name}</strong>
+              <div className="mono">{router.rule}</div>
+              <div className="sub">→ {router.service}</div>
+            </div>
+          ))}
+        </article>
+        <article className="card">
+          <h2>Services</h2>
+          {Object.entries(config.http.services).map(([name, service]) => (
+            <div key={name} className="flow-item">
+              <strong>{name}</strong>
+              <div>{service.weighted ? service.weighted.services.map((item) => <span className="pill" key={item.name}>{item.name} {item.weight}</span>) : service.loadBalancer.servers.map((server) => <span className="pill" key={server.url}>{server.url}</span>)}</div>
+            </div>
+          ))}
+        </article>
+      </div>
+    </>
+  );
+}
+
+function Entrypoints({ view, setView }: { view: ConfigView | null; setView: (view: ConfigView) => void }) {
+  const names = Object.keys(view?.config.entryPoints ?? {});
+  const [selected, setSelected] = useState(names[0] ?? "");
+  const current = view?.config.entryPoints[selected];
+  const [draft, setDraft] = useState<EntryPoint | null>(current ?? null);
+  const [name, setName] = useState(selected);
+  const [error, setError] = useState("");
+  useEffect(() => {
+    if (!selected && names[0]) setSelected(names[0]);
+  }, [names, selected]);
+  useEffect(() => {
+    const next = view?.config.entryPoints[selected];
+    if (next) { setDraft(structuredClone(next)); setName(selected); }
+  }, [selected, view]);
+  if (!view || !draft) return <p className="sub">No entrypoints yet.</p>;
+  const save = () => {
+    setError("");
+    api.putEntrypoint(name, draft).then(setView).catch((reason: Error) => setError(reason.message));
+  };
+  return (
+    <Editor title="Entrypoints" lede="A listener. Changing the address applies with the config: new connections move, and a request that is already open finishes. A byte tunnel copies the raw connection to a local database. PROXY protocol is accepted only from the networks you list." names={names} selected={selected} onSelect={setSelected} onCreate={() => { setSelected(""); setName("web"); setDraft({ address: "127.0.0.1:8080", tcp: null, proxyProtocol: null, http: { maxBodyBytes: 32 * 1024 * 1024, tls: null, redirections: null } }); }}>
+      {error && <p className="error">{error}</p>}
+      <div className="form-grid">
+        <label><span>Name</span><input value={name} onChange={(event) => setName(event.target.value)} /></label>
+        <label><span>Address</span><input value={draft.address} onChange={(event) => setDraft({ ...draft, address: event.target.value })} /></label>
+      </div>
+      <label className="check"><input type="checkbox" checked={!!draft.http.tls} onChange={(event) => setDraft({ ...draft, http: { ...draft.http, tls: event.target.checked ? { clientCaPem: draft.http.tls?.clientCaPem ?? "" } : null } })} /> TLS listener</label>
+      <label className="check"><input type="checkbox" checked={!!draft.tcp} onChange={(event) => setDraft({ ...draft, tcp: event.target.checked ? { target: draft.tcp?.target || "127.0.0.1:5432" } : null, http: { ...draft.http, tls: event.target.checked ? { clientCaPem: draft.http.tls?.clientCaPem ?? "" } : draft.http.tls, redirections: event.target.checked ? null : draft.http.redirections } })} /> TLS byte tunnel</label>
+      {draft.http.tls && <label><span>Client CA</span><textarea value={draft.http.tls.clientCaPem ?? ""} onChange={(event) => setDraft({ ...draft, http: { ...draft.http, tls: { clientCaPem: event.target.value } } })} placeholder="PEM certificate. When set, clients must present a certificate this CA signed." /></label>}
+      {draft.tcp && (
+        <div className="form-grid">
+          <label><span>Database address</span><input value={draft.tcp.target} onChange={(event) => setDraft({ ...draft, tcp: { target: event.target.value } })} /></label>
+        </div>
+      )}
+      <label><span>PROXY protocol</span><input value={(draft.proxyProtocol?.trusted ?? []).join(", ")} onChange={(event) => { const trusted = event.target.value.split(",").map((item) => item.trim()).filter(Boolean); setDraft({ ...draft, proxyProtocol: trusted.length ? { trusted } : null }); }} placeholder="10.0.0.0/8, 127.0.0.1/32" /></label>
+      {!draft.tcp && <label className="check"><input type="checkbox" checked={!!draft.http.redirections?.entryPoint} onChange={(event) => setDraft({ ...draft, http: { ...draft.http, redirections: event.target.checked ? { entryPoint: { to: "websecure", scheme: "https", permanent: true } } : null } })} /> Redirect this entrypoint</label>}
+      {!draft.tcp && draft.http.redirections?.entryPoint && (
+        <div className="form-grid">
+          <label><span>To</span><input value={draft.http.redirections.entryPoint.to} onChange={(event) => setDraft({ ...draft, http: { ...draft.http, redirections: { entryPoint: { ...draft.http.redirections!.entryPoint!, to: event.target.value } } } })} /></label>
+          <label><span>Scheme</span><input value={draft.http.redirections.entryPoint.scheme} onChange={(event) => setDraft({ ...draft, http: { ...draft.http, redirections: { entryPoint: { ...draft.http.redirections!.entryPoint!, scheme: event.target.value } } } })} /></label>
+        </div>
+      )}
+      <div className="row">
+        <button className="btn" onClick={save}>Save</button>
+        {selected && <button className="btn danger" onClick={() => api.deleteEntrypoint(selected).then((next) => { setView(next); setSelected(Object.keys(next.config.entryPoints)[0] ?? ""); }).catch((reason: Error) => setError(reason.message))}>Delete</button>}
+      </div>
+    </Editor>
+  );
+}
+
+function Routers({ view, setView }: { view: ConfigView | null; setView: (view: ConfigView) => void }) {
+  const config = view?.config;
+  const names = Object.keys(config?.http.routers ?? {});
+  const [selected, setSelected] = useState(names[0] ?? "");
+  const [name, setName] = useState(selected);
+  const [draft, setDraft] = useState<Router | null>(null);
+  const [error, setError] = useState("");
+  useEffect(() => { if (!selected && names[0]) setSelected(names[0]); }, [names, selected]);
+  useEffect(() => {
+    const next = config?.http.routers[selected];
+    if (next) { setDraft(structuredClone(next)); setName(selected); }
+  }, [selected, config]);
+  if (!config) return null;
+  const blank = (): Router => ({ rule: "Host(`localhost`)", entryPoints: [], middlewares: [], service: Object.keys(config.http.services)[0] ?? "", priority: null, tls: null });
+  return (
+    <div className="cluster">
+    <ExplainBox entries={Object.keys(config.entryPoints)} />
+    <Editor title="Routers" lede="The first matching rule wins. Host length and an exact path raise the score. Try a request below when a call 404s and you cannot see why." names={names} selected={selected} detail={config.http.routers[selected]?.rule} onSelect={setSelected} onCreate={() => { setSelected(""); setName("app"); setDraft(blank()); }}>
+      {error && <p className="error">{error}</p>}
+      {draft && (
+        <>
+          <div className="form-grid">
+            <label><span>Name</span><input value={name} onChange={(event) => setName(event.target.value)} /></label>
+            <label><span>Service</span>
+              <select value={draft.service} onChange={(event) => setDraft({ ...draft, service: event.target.value })}>
+                {Object.keys(config.http.services).map((service) => <option key={service}>{service}</option>)}
+              </select>
+            </label>
+          </div>
+          <label><span>Rule</span><input className="mono" value={draft.rule} onChange={(event) => setDraft({ ...draft, rule: event.target.value })} /></label>
+          <label><span>Entrypoints</span>
+            <select multiple value={draft.entryPoints} onChange={(event) => setDraft({ ...draft, entryPoints: [...event.target.selectedOptions].map((option) => option.value) })}>
+              {Object.keys(config.entryPoints).map((entry) => <option key={entry}>{entry}</option>)}
+            </select>
+          </label>
+          <label><span>Middlewares</span>
+            <select multiple value={draft.middlewares} onChange={(event) => setDraft({ ...draft, middlewares: [...event.target.selectedOptions].map((option) => option.value) })}>
+              {Object.keys(config.http.middlewares).map((item) => <option key={item}>{item}</option>)}
+            </select>
+          </label>
+          <label><span>Certificate resolver</span>
+            <select value={draft.tls?.certResolver ?? ""} onChange={(event) => setDraft({ ...draft, tls: event.target.value ? { certResolver: event.target.value } : null })}>
+              <option value="">none</option>
+              {Object.keys(config.certificatesResolvers).map((item) => <option key={item}>{item}</option>)}
+            </select>
+          </label>
+          <div className="row">
+            <button className="btn" onClick={() => api.putRouter(name, draft).then((next) => { setView(next); setSelected(name); }).catch((reason: Error) => setError(reason.message))}>Save</button>
+            {selected && <button className="btn danger" onClick={() => api.deleteRouter(selected).then((next) => { setView(next); setSelected(Object.keys(next.config.http.routers)[0] ?? ""); }).catch((reason: Error) => setError(reason.message))}>Delete</button>}
+          </div>
+        </>
+      )}
+    </Editor>
+    </div>
+  );
+}
+
+function ExplainBox({ entries }: { entries: string[] }) {
+  const [method, setMethod] = useState("GET");
+  const [host, setHost] = useState("localhost");
+  const [path, setPath] = useState("/");
+  const [entry, setEntry] = useState("");
+  const [result, setResult] = useState<ExplainView | null>(null);
+  const [error, setError] = useState("");
+  useEffect(() => {
+    const raw = sessionStorage.getItem("pinghub-explain");
+    if (!raw) return;
+    sessionStorage.removeItem("pinghub-explain");
+    try {
+      const parsed = JSON.parse(raw) as { method?: string; host?: string; path?: string; entryPoint?: string };
+      const method = parsed.method || "GET";
+      const host = parsed.host || "";
+      const path = parsed.path || "/";
+      const entryPoint = parsed.entryPoint || "";
+      setMethod(method);
+      setHost(host);
+      setPath(path);
+      setEntry(entryPoint);
+      api.explain({ method, host, path, entryPoint }).then(setResult).catch((reason: Error) => setError(reason.message));
+    } catch {
+      setError("Could not read the log line.");
+    }
+  }, []);
+  return (
+    <article className="card">
+      <h2>Why this request</h2>
+      <p className="hint">Shows which clause matched. A typo in a host rule is the usual reason a call never reaches the app.</p>
+      <div className="cluster">
+      <form className="form-grid" onSubmit={(event) => {
+        event.preventDefault();
+        setError("");
+        api.explain({ method, host, path, entryPoint: entry }).then(setResult).catch((reason: Error) => setError(reason.message));
+      }}>
+        <label><span>Method</span><input value={method} onChange={(event) => setMethod(event.target.value)} /></label>
+        <label><span>Host</span><input value={host} onChange={(event) => setHost(event.target.value)} /></label>
+        <label><span>Path</span><input value={path} onChange={(event) => setPath(event.target.value)} /></label>
+        <label><span>Entrypoint</span>
+          <select value={entry} onChange={(event) => setEntry(event.target.value)}>
+            <option value="">any</option>
+            {entries.map((item) => <option key={item}>{item}</option>)}
+          </select>
+        </label>
+        <button className="btn" type="submit">Explain</button>
+      </form>
+      {error && <p className="error">{error}</p>}
+      {result && (
+        <div>
+          <p className="hint">{result.winner ? `Winner: ${result.winner}` : "No router matches. The proxy answers 404."}</p>
+          {result.routers.map((router) => (
+            <div key={router.name} className="svc">
+              <strong>{router.name}</strong> <span className={`tag ${router.winner ? "online" : router.matched ? "launching" : "stopped"}`}>{router.winner ? "wins" : router.matched ? "also matches" : "miss"}</span>
+              <div className="mono">{router.rule}</div>
+              {router.clauses.map((clause) => (
+                <div key={clause.text} className="hint">{clause.matched ? "yes" : "no"} · {clause.text}</div>
+              ))}
+            </div>
+          ))}
+        </div>
+      )}
+      </div>
+    </article>
+  );
+}
+
+function Services({ view, setView }: { view: ConfigView | null; setView: (view: ConfigView) => void }) {
+  const config = view?.config;
+  const names = Object.keys(config?.http.services ?? {});
+  const [selected, setSelected] = useState(names[0] ?? "");
+  const [name, setName] = useState(selected);
+  const [draft, setDraft] = useState<Service | null>(null);
+  const [error, setError] = useState("");
+  useEffect(() => { if (!selected && names[0]) setSelected(names[0]); }, [names, selected]);
+  useEffect(() => {
+    const next = config?.http.services[selected];
+    if (next) { setDraft(structuredClone(next)); setName(selected); }
+  }, [selected, config]);
+  if (!config) return null;
+  const blank = (): Service => ({
+    loadBalancer: { strategy: "roundRobin", passHostHeader: true, retries: 1, responseTimeout: "60s", streamTimeout: "1h", dialTimeout: "3s", maxConnections: 128, maxResponseBytes: 0, proxyProtocol: false, servers: [{ url: "http://127.0.0.1:3000", weight: 1 }], healthCheck: null, sticky: null, tls: null },
+  });
+  const lb = draft?.loadBalancer;
+  return (
+    <Editor title="Services" lede="Round robin, least connections, server weights, cookie, random, address hash, or first. Split across services sends a share of requests to each named service. A pin header forces one of them. Five connection failures open a 15 second circuit." names={names} selected={selected} onSelect={setSelected} onCreate={() => { setSelected(""); setName("app"); setDraft(blank()); }}>
+      {error && <p className="error">{error}</p>}
+      {draft && lb && (
+        <div className="cluster">
+          <div>
+          <div className="form-grid">
+            <label><span>Name</span><input value={name} onChange={(event) => setName(event.target.value)} /></label>
+            <label><span>Strategy</span>
+              <select value={lb.strategy} onChange={(event) => setDraft({ ...draft, loadBalancer: { ...lb, strategy: event.target.value } })}>
+                {["roundRobin", "leastConnections", "weighted", "cookie", "random", "ipHash", "first"].map((item) => <option key={item}>{item}</option>)}
+              </select>
+            </label>
+            <label><span>Retries</span><input type="number" value={lb.retries} onChange={(event) => setDraft({ ...draft, loadBalancer: { ...lb, retries: Number(event.target.value) } })} /></label>
+            <label><span>Response timeout</span><input value={lb.responseTimeout} onChange={(event) => setDraft({ ...draft, loadBalancer: { ...lb, responseTimeout: event.target.value } })} /></label>
+            <label><span>WebSocket timeout</span><input value={lb.streamTimeout ?? "1h"} onChange={(event) => setDraft({ ...draft, loadBalancer: { ...lb, streamTimeout: event.target.value } })} /></label>
+            <label><span>Dial timeout</span><input value={lb.dialTimeout ?? "3s"} onChange={(event) => setDraft({ ...draft, loadBalancer: { ...lb, dialTimeout: event.target.value } })} /></label>
+            <label><span>Connections per server</span><input type="number" min={1} value={lb.maxConnections ?? 128} onChange={(event) => setDraft({ ...draft, loadBalancer: { ...lb, maxConnections: Number(event.target.value) } })} /></label>
+            <label><span>Max response bytes</span><input type="number" min={0} value={lb.maxResponseBytes ?? 0} onChange={(event) => setDraft({ ...draft, loadBalancer: { ...lb, maxResponseBytes: Number(event.target.value) } })} /></label>
+          </div>
+          <p className="hint">An idle WebSocket stays up for the WebSocket timeout. Ordinary HTTP still uses the response timeout. Max response bytes is 0 for no cap. WebSocket, SSE, and gRPC are not capped.</p>
+          <label className="check"><input type="checkbox" checked={lb.passHostHeader} onChange={(event) => setDraft({ ...draft, loadBalancer: { ...lb, passHostHeader: event.target.checked } })} /> Pass the client Host header</label>
+          {!draft.weighted && <label className="check"><input type="checkbox" checked={!!lb.proxyProtocol} onChange={(event) => setDraft({ ...draft, loadBalancer: { ...lb, proxyProtocol: event.target.checked } })} /> Send the client address with PROXY protocol</label>}
+          <label className="check"><input type="checkbox" checked={!!draft.weighted} onChange={(event) => {
+            if (event.target.checked) setDraft({ ...draft, weighted: { services: [{ name: names.find((item) => item !== name) || "", weight: 1 }], pin: null }, loadBalancer: { ...lb, servers: [] } });
+            else setDraft({ ...draft, weighted: null, loadBalancer: { ...lb, servers: lb.servers.length ? lb.servers : [{ url: "http://127.0.0.1:3000", weight: 1 }] } });
+          }} /> Split across services</label>
+          {draft.weighted && (
+            <>
+              <h2>Services</h2>
+              {draft.weighted.services.map((member, index) => (
+                <div className="server" key={index}>
+                  <input value={member.name} onChange={(event) => {
+                    const services = draft.weighted!.services.slice();
+                    services[index] = { ...member, name: event.target.value };
+                    setDraft({ ...draft, weighted: { ...draft.weighted!, services } });
+                  }} />
+                  <input type="number" value={member.weight} onChange={(event) => {
+                    const services = draft.weighted!.services.slice();
+                    services[index] = { ...member, weight: Number(event.target.value) };
+                    setDraft({ ...draft, weighted: { ...draft.weighted!, services } });
+                  }} />
+                  <button className="btn ghost" type="button" onClick={() => setDraft({ ...draft, weighted: { ...draft.weighted!, services: draft.weighted!.services.filter((_, item) => item !== index) } })}>Remove</button>
+                </div>
+              ))}
+              <button className="btn ghost" type="button" onClick={() => setDraft({ ...draft, weighted: { ...draft.weighted!, services: [...draft.weighted!.services, { name: "", weight: 1 }] } })}>Add service</button>
+              <div className="form-grid">
+                <label><span>Pin header</span><input value={draft.weighted.pin?.header ?? ""} onChange={(event) => setDraft({ ...draft, weighted: { ...draft.weighted!, pin: { header: event.target.value, value: draft.weighted!.pin?.value ?? "yes", service: draft.weighted!.pin?.service ?? "" } } })} /></label>
+                <label><span>Pin value</span><input value={draft.weighted.pin?.value ?? ""} onChange={(event) => setDraft({ ...draft, weighted: { ...draft.weighted!, pin: { header: draft.weighted!.pin?.header ?? "X-Canary", value: event.target.value, service: draft.weighted!.pin?.service ?? "" } } })} /></label>
+                <label><span>Pin service</span><input value={draft.weighted.pin?.service ?? ""} onChange={(event) => setDraft({ ...draft, weighted: { ...draft.weighted!, pin: { header: draft.weighted!.pin?.header ?? "X-Canary", value: draft.weighted!.pin?.value ?? "yes", service: event.target.value } } })} /></label>
+              </div>
+              <p className="hint">Leave the pin header empty for weights only. A matching header sends every request to the pin service.</p>
+            </>
+          )}
+          {!draft.weighted && <h2>Servers</h2>}
+          {!draft.weighted && lb.servers.map((server, index) => (
+            <div className="server" key={index}>
+              <input value={server.url} onChange={(event) => {
+                const servers = lb.servers.slice();
+                servers[index] = { ...server, url: event.target.value };
+                setDraft({ ...draft, loadBalancer: { ...lb, servers } });
+              }} />
+              <input type="number" value={server.weight} onChange={(event) => {
+                const servers = lb.servers.slice();
+                servers[index] = { ...server, weight: Number(event.target.value) };
+                setDraft({ ...draft, loadBalancer: { ...lb, servers } });
+              }} />
+              <button className="btn ghost" onClick={() => setDraft({ ...draft, loadBalancer: { ...lb, servers: lb.servers.filter((_, item) => item !== index) } })}>Remove</button>
+            </div>
+          ))}
+          {!draft.weighted && <button className="btn ghost" onClick={() => setDraft({ ...draft, loadBalancer: { ...lb, servers: [...lb.servers, { url: "http://127.0.0.1:3000", weight: 1 }] } })}>Add server</button>}
+          {!draft.weighted && <label className="check"><input type="checkbox" checked={!!lb.tls} onChange={(event) => setDraft({ ...draft, loadBalancer: { ...lb, tls: event.target.checked ? { caPem: "", certPem: "", keyPem: "", serverName: "" } : null } })} /> Client certificate for HTTPS backends</label>}
+          {!draft.weighted && lb.tls && (
+            <div className="form-grid">
+              <label><span>Server name</span><input value={lb.tls.serverName} onChange={(event) => setDraft({ ...draft, loadBalancer: { ...lb, tls: { ...lb.tls!, serverName: event.target.value } } })} placeholder="backend.internal" /></label>
+              <label><span>CA</span><textarea value={lb.tls.caPem} onChange={(event) => setDraft({ ...draft, loadBalancer: { ...lb, tls: { ...lb.tls!, caPem: event.target.value } } })} placeholder="PEM certificate" /></label>
+              <label><span>Client certificate</span><textarea value={lb.tls.certPem} onChange={(event) => setDraft({ ...draft, loadBalancer: { ...lb, tls: { ...lb.tls!, certPem: event.target.value } } })} placeholder="PEM certificate, leaf first" /></label>
+              <label><span>Client key</span><textarea value={lb.tls.keyPem} onChange={(event) => setDraft({ ...draft, loadBalancer: { ...lb, tls: { ...lb.tls!, keyPem: event.target.value } } })} placeholder="PEM private key" /></label>
+            </div>
+          )}
+          {!draft.weighted && lb.tls && <p className="hint">The proxy trusts this CA and presents this certificate to https servers. After save the key is shown as ***.</p>}
+          {!draft.weighted && <label className="check"><input type="checkbox" checked={!!lb.healthCheck} onChange={(event) => setDraft({ ...draft, loadBalancer: { ...lb, healthCheck: event.target.checked ? { path: "/", interval: "10s", timeout: "2s", fails: 2 } : null } })} /> Active health check</label>}
+          {!draft.weighted && lb.healthCheck && (
+            <div className="form-grid">
+              <label><span>Path</span><input value={lb.healthCheck.path} onChange={(event) => setDraft({ ...draft, loadBalancer: { ...lb, healthCheck: { ...lb.healthCheck!, path: event.target.value } } })} /></label>
+              <label><span>Interval</span><input value={lb.healthCheck.interval} onChange={(event) => setDraft({ ...draft, loadBalancer: { ...lb, healthCheck: { ...lb.healthCheck!, interval: event.target.value } } })} /></label>
+            </div>
+          )}
+          </div>
+          <div className="row">
+            <button className="btn" onClick={() => {
+              const weighted = draft.weighted && !draft.weighted.pin?.header ? { ...draft.weighted, pin: null } : draft.weighted;
+              api.putService(name, { ...draft, weighted }).then((next) => { setView(next); setSelected(name); }).catch((reason: Error) => setError(reason.message));
+            }}>Save</button>
+            {selected && <button className="btn danger" onClick={() => api.deleteService(selected).then((next) => { setView(next); setSelected(Object.keys(next.config.http.services)[0] ?? ""); }).catch((reason: Error) => setError(reason.message))}>Delete</button>}
+          </div>
+        </div>
+      )}
+    </Editor>
+  );
+}
+
+const KINDS = ["stripPrefix", "addPrefix", "replacePath", "redirectScheme", "redirectRegex", "headers", "compress", "basicAuth", "apiKey", "forwardAuth", "ipAllowList", "rateLimit", "inFlightReq", "responseCache", "errors", "mirror", "maintenance", "retry", "chain"];
+
+function blankMiddleware(kind: string): Middleware {
+  switch (kind) {
+    case "stripPrefix": return { stripPrefix: { prefixes: ["/api"] } };
+    case "addPrefix": return { addPrefix: { prefix: "/api" } };
+    case "replacePath": return { replacePath: { path: "/" } };
+    case "redirectScheme": return { redirectScheme: { scheme: "https", permanent: true, port: null } };
+    case "redirectRegex": return { redirectRegex: { pattern: "^/old/(.*)$", replacement: "/new/$1", permanent: true } };
+    case "maintenance": return { maintenance: { retryAfter: 60, body: "" } };
+    case "headers": return { headers: { customRequestHeaders: {}, customResponseHeaders: {}, contentTypeNosniff: true, frameDeny: false, accessControlAllowOriginList: [], accessControlAllowMethods: [], accessControlAllowHeaders: [] } };
+    case "basicAuth": return { basicAuth: { users: ["ada:secret"] } };
+    case "forwardAuth": return { forwardAuth: { address: "http://127.0.0.1:9091/verify", authResponseHeaders: ["remote-user"] } };
+    case "apiKey": return { apiKey: { header: "x-api-key", keys: ["replace-me"] } };
+    case "responseCache": return { responseCache: { ttlSeconds: 30, maxObjectBytes: 262144, maxEntries: 128 } };
+    case "errors": return { errors: { status: ["502", "503", "504"], body: "" } };
+    case "mirror": return { mirror: { address: "http://127.0.0.1:4000/shadow", percent: 10, includeBody: false } };
+    case "ipAllowList": return { ipAllowList: { sourceRange: ["127.0.0.1/32"] } };
+    case "rateLimit": return { rateLimit: { average: 10, burst: 20 } };
+    case "inFlightReq": return { inFlightReq: { amount: 20 } };
+    case "retry": return { retry: { attempts: 2 } };
+    case "chain": return { chain: { middlewares: [] } };
+    default: return { compress: {} };
+  }
+}
+
+function Middlewares({ view, setView }: { view: ConfigView | null; setView: (view: ConfigView) => void }) {
+  const config = view?.config;
+  const names = Object.keys(config?.http.middlewares ?? {});
+  const [selected, setSelected] = useState(names[0] ?? "");
+  const [name, setName] = useState(selected);
+  const [draft, setDraft] = useState<Middleware | null>(null);
+  const [error, setError] = useState("");
+  useEffect(() => { if (!selected && names[0]) setSelected(names[0]); }, [names, selected]);
+  useEffect(() => {
+    const next = config?.http.middlewares[selected];
+    if (next) { setDraft(structuredClone(next)); setName(selected); }
+  }, [selected, config]);
+  if (!config) return null;
+  const kind = draft ? Object.keys(draft)[0] : "compress";
+  return (
+    <Editor title="Middlewares" lede="Ordered steps. A chain expands in place. Passwords and API keys come back redacted. Put a rate limit before a response cache if cache hits should count." names={names} selected={selected} detail={selected ? Object.keys(config.http.middlewares[selected] ?? {})[0] : undefined} onSelect={setSelected} onCreate={() => { setSelected(""); setName("secure"); setDraft(blankMiddleware("headers")); }}>
+      {error && <p className="error">{error}</p>}
+      {draft && (
+        <>
+          <div className="form-grid">
+            <label><span>Name</span><input value={name} onChange={(event) => setName(event.target.value)} /></label>
+            <label><span>Kind</span>
+              <select value={kind} onChange={(event) => setDraft(blankMiddleware(event.target.value))}>
+                {KINDS.map((item) => <option key={item}>{item}</option>)}
+              </select>
+            </label>
+          </div>
+          <MiddlewareFields draft={draft} setDraft={setDraft} names={Object.keys(config.http.middlewares)} current={selected} />
+          <div className="row">
+            <button className="btn" onClick={() => api.putMiddleware(name, draft).then((next) => { setView(next); setSelected(name); }).catch((reason: Error) => setError(reason.message))}>Save</button>
+            {selected && <button className="btn danger" onClick={() => api.deleteMiddleware(selected).then((next) => { setView(next); setSelected(Object.keys(next.config.http.middlewares)[0] ?? ""); }).catch((reason: Error) => setError(reason.message))}>Delete</button>}
+          </div>
+        </>
+      )}
+    </Editor>
+  );
+}
+
+function MiddlewareFields({ draft, setDraft, names, current }: { draft: Middleware; setDraft: (next: Middleware) => void; names: string[]; current: string }) {
+  const kind = Object.keys(draft)[0];
+  const body = (draft[kind] ?? {}) as Record<string, unknown>;
+  const set = (next: Record<string, unknown>) => setDraft({ [kind]: next });
+  if (kind === "stripPrefix") return <label><span>Prefixes</span><input value={((body.prefixes as string[]) ?? []).join(", ")} onChange={(event) => set({ prefixes: event.target.value.split(",").map((item) => item.trim()).filter(Boolean) })} /></label>;
+  if (kind === "addPrefix") return <label><span>Prefix</span><input value={String(body.prefix ?? "")} onChange={(event) => set({ prefix: event.target.value })} /></label>;
+  if (kind === "replacePath") return <label><span>Path</span><input value={String(body.path ?? "")} onChange={(event) => set({ path: event.target.value })} /></label>;
+  if (kind === "redirectScheme") return <div className="form-grid"><label><span>Scheme</span><input value={String(body.scheme ?? "https")} onChange={(event) => set({ ...body, scheme: event.target.value })} /></label><label><span>Port</span><input value={body.port == null ? "" : String(body.port)} onChange={(event) => set({ ...body, port: event.target.value ? Number(event.target.value) : null })} /></label></div>;
+  if (kind === "redirectRegex") return <div className="form-grid"><label><span>Pattern</span><input value={String(body.pattern ?? "")} onChange={(event) => set({ ...body, pattern: event.target.value })} /></label><label><span>Replacement</span><input value={String(body.replacement ?? "")} onChange={(event) => set({ ...body, replacement: event.target.value })} /></label><label className="check"><input type="checkbox" checked={body.permanent !== false} onChange={(event) => set({ ...body, permanent: event.target.checked })} /> Permanent</label></div>;
+  if (kind === "maintenance") return <div className="form-grid"><label><span>Retry after seconds</span><input type="number" value={Number(body.retryAfter ?? 60)} onChange={(event) => set({ ...body, retryAfter: Number(event.target.value) })} /></label><label><span>Page</span><textarea value={String(body.body ?? "")} onChange={(event) => set({ ...body, body: event.target.value })} /></label><p className="hint">Answers 503 with Retry-After and Cache-Control: no-store. {"{retry}"} is the delay. Put this step first.</p></div>;
+  if (kind === "basicAuth") return <label><span>Users</span><textarea value={((body.users as string[]) ?? []).join("\n")} onChange={(event) => set({ users: event.target.value.split("\n").map((item) => item.trim()).filter(Boolean) })} /></label>;
+  if (kind === "forwardAuth") return <div className="form-grid"><label><span>Auth URL</span><input value={String(body.address ?? "")} onChange={(event) => set({ ...body, address: event.target.value })} /></label><label><span>Headers to trust from the auth response</span><input value={((body.authResponseHeaders as string[]) ?? []).join(", ")} onChange={(event) => set({ ...body, authResponseHeaders: event.target.value.split(",").map((item) => item.trim()).filter(Boolean) })} /></label></div>;
+  if (kind === "apiKey") return <div className="form-grid"><label><span>Header</span><input value={String(body.header ?? "x-api-key")} onChange={(event) => set({ ...body, header: event.target.value })} /></label><label><span>Keys</span><textarea value={((body.keys as string[]) ?? []).join("\n")} onChange={(event) => set({ ...body, keys: event.target.value.split("\n").map((item) => item.trim()).filter(Boolean) })} /></label><p className="hint">Use header authorization to accept Bearer tokens. A saved key comes back as its first four characters.</p></div>;
+  if (kind === "responseCache") return <div className="form-grid"><label><span>TTL seconds</span><input type="number" value={Number(body.ttlSeconds ?? 30)} onChange={(event) => set({ ...body, ttlSeconds: Number(event.target.value) })} /></label><label><span>Max object bytes</span><input type="number" value={Number(body.maxObjectBytes ?? 262144)} onChange={(event) => set({ ...body, maxObjectBytes: Number(event.target.value) })} /></label><label><span>Max entries</span><input type="number" value={Number(body.maxEntries ?? 128)} onChange={(event) => set({ ...body, maxEntries: Number(event.target.value) })} /></label><p className="hint">GET and HEAD only. A Cookie or Authorization header is not cached. private, no-store, no-cache, and Set-Cookie stay uncached. Only status 200 is stored. The response says X-Cache HIT or MISS.</p><button className="btn ghost" type="button" disabled={!current} onClick={() => api.purgeMiddleware(current).catch(() => undefined)}>Purge this cache</button></div>;
+  if (kind === "errors") return <div className="form-grid"><label><span>Statuses</span><textarea value={((body.status as string[]) ?? []).join("\n")} onChange={(event) => set({ ...body, status: event.target.value.split("\n").map((item) => item.trim()).filter(Boolean) })} /></label><label><span>Page</span><textarea value={String(body.body ?? "")} onChange={(event) => set({ ...body, body: event.target.value })} /></label><p className="hint">The status in the logs stays the origin status. The page is not stored by caches. {"{status}"} is replaced. Put this step before the ones that answer.</p></div>;
+  if (kind === "mirror") return <div className="form-grid"><label><span>Address</span><input value={String(body.address ?? "")} onChange={(event) => set({ ...body, address: event.target.value })} /></label><label><span>Percent</span><input type="number" value={Number(body.percent ?? 100)} onChange={(event) => set({ ...body, percent: Number(event.target.value) })} /></label><label className="check"><input type="checkbox" checked={!!body.includeBody} onChange={(event) => set({ ...body, includeBody: event.target.checked })} /> Include a body when the request has none</label><p className="hint">The client still sees the primary response. The copy opens its own connection. A request that already has a body is not copied.</p></div>;
+  if (kind === "ipAllowList") return <label><span>Source ranges</span><textarea value={((body.sourceRange as string[]) ?? []).join("\n")} onChange={(event) => set({ sourceRange: event.target.value.split("\n").map((item) => item.trim()).filter(Boolean) })} /></label>;
+  if (kind === "rateLimit") return <div className="form-grid"><label><span>Average / s</span><input type="number" value={Number(body.average ?? 0)} onChange={(event) => set({ ...body, average: Number(event.target.value) })} /></label><label><span>Burst</span><input type="number" value={Number(body.burst ?? 0)} onChange={(event) => set({ ...body, burst: Number(event.target.value) })} /></label><p className="hint">Every response carries RateLimit-Limit, RateLimit-Remaining, and RateLimit-Reset. A limited request is 429 with Retry-After.</p></div>;
+  if (kind === "inFlightReq") return <label><span>Amount</span><input type="number" value={Number(body.amount ?? 1)} onChange={(event) => set({ amount: Number(event.target.value) })} /></label>;
+  if (kind === "retry") return <label><span>Attempts</span><input type="number" value={Number(body.attempts ?? 1)} onChange={(event) => set({ attempts: Number(event.target.value) })} /></label>;
+  if (kind === "chain") return <label><span>Middlewares</span><select multiple value={(body.middlewares as string[]) ?? []} onChange={(event) => set({ middlewares: [...event.target.selectedOptions].map((option) => option.value) })}>{names.map((item) => <option key={item}>{item}</option>)}</select></label>;
+  if (kind === "headers") {
+    const response = (body.customResponseHeaders as Record<string, string>) ?? {};
+    return (
+      <>
+        <label className="check"><input type="checkbox" checked={!!body.contentTypeNosniff} onChange={(event) => set({ ...body, contentTypeNosniff: event.target.checked })} /> X-Content-Type-Options: nosniff</label>
+        <label className="check"><input type="checkbox" checked={!!body.frameDeny} onChange={(event) => set({ ...body, frameDeny: event.target.checked })} /> X-Frame-Options: DENY</label>
+        <label><span>HSTS seconds</span><input value={body.stsSeconds == null ? "" : String(body.stsSeconds)} onChange={(event) => set({ ...body, stsSeconds: event.target.value ? Number(event.target.value) : null })} /></label>
+        <label><span>Response headers</span><textarea value={Object.entries(response).map(([key, value]) => `${key}: ${value}`).join("\n")} onChange={(event) => {
+          const customResponseHeaders: Record<string, string> = {};
+          for (const line of event.target.value.split("\n")) {
+            const split = line.indexOf(":");
+            if (split > 0) customResponseHeaders[line.slice(0, split).trim()] = line.slice(split + 1).trim();
+          }
+          set({ ...body, customResponseHeaders });
+        }} /></label>
+      </>
+    );
+  }
+  return <p className="sub">No extra fields.</p>;
+}
+
+function Certificates() {
+  const [rows, setRows] = useState<Certificate[]>([]);
+  const [error, setError] = useState("");
+  const [name, setName] = useState("");
+  const [certPem, setCertPem] = useState("");
+  const [keyPem, setKeyPem] = useState("");
+  const [busy, setBusy] = useState(false);
+  const load = () => api.certificates().then(setRows).catch((reason: Error) => setError(reason.message));
+  useEffect(() => { load(); }, []);
+  const readFile = (file: File | undefined, set: (text: string) => void) => {
+    if (!file) return;
+    file.text().then(set).catch((reason: Error) => setError(reason.message));
+  };
+  return (
+    <>
+      <header className="top">
+        <div><h1>Certificates</h1><p className="lede">Public names get a free Let’s Encrypt certificate. Names that stay off the public internet are signed by the local CA. A certificate you already have is used as-is and is not renewed.</p></div>
+        <a className="btn ghost" href="/api/ca">Download CA</a>
+      </header>
+      {error && <p className="error">{error}</p>}
+      <div className="cluster">
+        <article className="sheet">
+          <h2>Install your certificate</h2>
+          <p className="hint">The name is the hostname on the router. Extra names inside the certificate are served too. The key must match the certificate.</p>
+          <div className="form-grid">
+            <label><span>Hostname</span><input value={name} onChange={(event) => setName(event.target.value)} placeholder="app.example.com" /></label>
+            <label><span>Certificate file</span><input type="file" accept=".pem,.crt,.cer" onChange={(event) => readFile(event.target.files?.[0], setCertPem)} /></label>
+            <label><span>Certificate PEM</span><textarea value={certPem} onChange={(event) => setCertPem(event.target.value)} placeholder="-----BEGIN CERTIFICATE-----" /></label>
+            <label><span>Private key file</span><input type="file" accept=".pem,.key" onChange={(event) => readFile(event.target.files?.[0], setKeyPem)} /></label>
+            <label><span>Private key PEM</span><textarea value={keyPem} onChange={(event) => setKeyPem(event.target.value)} placeholder="-----BEGIN PRIVATE KEY-----" /></label>
+          </div>
+          <button className="btn" type="button" disabled={busy} onClick={() => {
+            setBusy(true);
+            setError("");
+            api.installCertificate(name.trim(), certPem, keyPem)
+              .then((next) => { setRows(next); setCertPem(""); setKeyPem(""); })
+              .catch((reason: Error) => setError(reason.message))
+              .finally(() => setBusy(false));
+          }}>{busy ? "Installing…" : "Install"}</button>
+        </article>
+        <article className="card">
+          <table>
+            <thead><tr><th>Name</th><th>Issuer</th><th>Status</th><th>Expires</th><th></th></tr></thead>
+            <tbody>
+              {rows.map((row) => (
+                <tr key={row.name}>
+                  <td>{row.name}<div className="mono">{row.error ?? ""}</div></td>
+                  <td>{row.issuer === "provided" ? "Your certificate" : row.issuer}</td>
+                  <td>{row.status}</td>
+                  <td>{row.notAfterUnix ? new Date(row.notAfterUnix * 1000).toLocaleString() : "—"}</td>
+                  <td>{row.issuer === "provided"
+                    ? <span className="hint">Upload a replacement</span>
+                    : <button className="btn ghost" onClick={() => api.renew(row.name).then(load).catch((reason: Error) => setError(reason.message))}>Renew</button>}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+          {!rows.length && <p className="sub">Nothing issued yet. A router with a certificate resolver will request one, or install a certificate you already have.</p>}
+        </article>
+      </div>
+    </>
+  );
+}
+
+function Logs() {
+  const [lines, setLines] = useState<AccessEvent[]>([]);
+  const [paused, setPaused] = useState(false);
+  useLiveEvents(paused ? "" : "/api/logs", "message", (raw) => {
+    const row = JSON.parse(raw) as AccessEvent;
+    setLines((current) => [row, ...current].slice(0, 200));
+  });
+  return (
+    <>
+      <header className="top">
+        <div><h1>Logs</h1><p className="lede">Access events from this process. The tail holds 200 lines.</p></div>
+        <button className="btn ghost" onClick={() => setPaused((value) => !value)}>{paused ? "Resume" : "Pause"}</button>
+      </header>
+      <div className="log">
+        {lines.map((line, index) => (
+          <div key={index} className={line.status >= 500 ? "st5" : line.status >= 400 ? "st4" : line.status >= 300 ? "st3" : "st2"}>
+            {new Date(line.atUnixMs).toLocaleTimeString()} {line.requestId} {line.status} {line.durationMs}ms {line.method} {line.host}{line.path} {line.router} {line.upstream} {line.clientIp} <button className="btn ghost" type="button" onClick={() => { sessionStorage.setItem("pinghub-explain", JSON.stringify({ method: line.method, host: line.host, path: line.path, entryPoint: "" })); window.location.hash = "#/routers"; }}>Why</button>
+          </div>
+        ))}
+        {!lines.length && <div>Waiting for traffic.</div>}
+      </div>
+    </>
+  );
+}
+
+function ConfigPage({ view, setView }: { view: ConfigView | null; setView: (view: ConfigView) => void }) {
+  const [mode, setMode] = useState<"yaml" | "nginx">("yaml");
+  const [yaml, setYaml] = useState(view?.yaml ?? "");
+  const [nginx, setNginx] = useState("");
+  const [history, setHistory] = useState<HistoryItem[]>([]);
+  const [error, setError] = useState("");
+  const [note, setNote] = useState("");
+  const [diff, setDiff] = useState<ConfigDiff | null>(null);
+  useEffect(() => { if (view) setYaml(view.yaml); }, [view]);
+  useEffect(() => { api.history().then(setHistory).catch(() => undefined); }, [view]);
+  useEffect(() => {
+    if (mode !== "nginx") return;
+    api.nginx().then((body) => setNginx(body.nginx)).catch((reason: Error) => setError(reason.message));
+  }, [mode, view?.version]);
+  return (
+    <>
+      <header className="top">
+        <div>
+          <h1>Config</h1>
+          <p className="lede">Version {view?.version ?? "—"}. YAML and nginx edit the same proxy. Apply replaces the live snapshot. The forms on the other pages edit it too. Basic-auth lines that still say *** keep the stored password.</p>
+        </div>
+        <div className="themes">
+          <label className="check"><input type="checkbox" checked={!!view?.config.observe?.accessLog} onChange={(event) => api.setAccessLog(event.target.checked).then(setView).catch((reason: Error) => setError(reason.message))} /> JSON access log</label>
+          <label><span>Traces</span><input defaultValue={view?.config.observe?.traces ?? ""} placeholder="http://127.0.0.1:4318/v1/traces" onBlur={(event) => { if (event.target.value !== (view?.config.observe?.traces ?? "")) api.setTraces(event.target.value).then(setView).catch((reason: Error) => setError(reason.message)); }} /></label>
+          <button className={mode === "yaml" ? "on" : ""} type="button" onClick={() => setMode("yaml")}>YAML</button>
+          <button className={mode === "nginx" ? "on" : ""} type="button" onClick={() => setMode("nginx")}>nginx</button>
+        </div>
+      </header>
+      {error && <p className="error">{error}</p>}
+      {note && <p className="sub">{note}</p>}
+      <div className="cluster">
+      {mode === "yaml" ? (
+        <textarea className="yaml" value={yaml} onChange={(event) => setYaml(event.target.value)} spellCheck={false} />
+      ) : (
+        <textarea className="yaml" value={nginx} onChange={(event) => setNginx(event.target.value)} spellCheck={false} />
+      )}
+      <div className="row">
+        <button className="btn ghost" onClick={() => {
+          setError("");
+          const work = mode === "yaml" ? api.validate(yaml) : api.validateNginx(nginx);
+          work.then(() => setNote("Valid.")).catch((reason: Error) => setError(reason.message));
+        }}>Validate</button>
+        <button className="btn ghost" onClick={() => {
+          setError("");
+          const work = mode === "yaml" ? api.diff(yaml) : api.diffNginx(nginx);
+          work.then((next) => { setDiff(next); setNote("Changes below. Apply replaces the live snapshot."); }).catch((reason: Error) => setError(reason.message));
+        }}>What will change</button>
+        <button className="btn" onClick={() => {
+          setError("");
+          const work = mode === "yaml" ? api.apply(yaml) : api.applyNginx(nginx);
+          work.then((next) => { setView(next); setNote("Applied."); }).catch((reason: Error) => setError(reason.message));
+        }}>Apply</button>
+      </div>
+      {diff && (
+        <article className="card">
+          <h2>Changes</h2>
+          {!diff.added.length && !diff.removed.length && !diff.changed.length && <p className="hint">Nothing in routers, services, or middlewares changes.</p>}
+          {diff.added.map((item) => <p key={`a-${item}`}>add {item}</p>)}
+          {diff.removed.map((item) => <p key={`r-${item}`}>remove {item}</p>)}
+          {diff.changed.map((item) => <p key={`c-${item}`}>change {item}</p>)}
+        </article>
+      )}
+      <article className="card">
+        <h2>History</h2>
+        <table>
+          <tbody>
+            {history.slice().reverse().map((item) => (
+              <tr key={item.id}>
+                <td className="mono">#{item.id}</td>
+                <td>{item.savedAtUnix ? new Date(item.savedAtUnix * 1000).toLocaleString() : ""}</td>
+                <td><button className="btn ghost" onClick={() => api.restore(item.id).then((next) => { setView(next); setNote(`Restored #${item.id}.`); }).catch((reason: Error) => setError(reason.message))}>Restore</button></td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </article>
+      </div>
+    </>
+  );
+}
+
+function Editor({ title, lede, names, selected, detail, onSelect, onCreate, children }: {
+  title: string;
+  lede: string;
+  names: string[];
+  selected: string;
+  detail?: string;
+  onSelect: (name: string) => void;
+  onCreate: () => void;
+  children: ReactNode;
+}) {
+  return (
+    <div>
+      <header className="top">
+        <div><h1>{title}</h1><p className="lede">{lede}</p></div>
+        <button className="btn" onClick={onCreate}>New</button>
+      </header>
+      <div className="split">
+        <div className="list card">
+          {names.map((name) => (
+            <button key={name} className={name === selected ? "item on" : "item"} onClick={() => onSelect(name)}>
+              {name}
+              {detail && name === selected ? <small>{detail}</small> : null}
+            </button>
+          ))}
+          {!names.length && <p className="sub">Nothing here yet.</p>}
+        </div>
+        <div className="card">
+          {Children.toArray(children).some(Boolean) ? children : <p className="sub">Nothing selected. Press New to add one.</p>}
+        </div>
+      </div>
+    </div>
+  );
+}

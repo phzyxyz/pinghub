@@ -1,0 +1,172 @@
+//! File configuration: Traefik's nouns, Caddy's defaults.
+
+mod compile;
+mod history;
+mod model;
+mod nginx;
+mod validate;
+
+pub use compile::{
+    compile, CompiledEntry, CompiledHealth, CompiledRedirect, CompiledRouter, CompiledServer,
+    CompiledService, CompiledSnapshot,
+};
+pub use history::{write_atomic, HistoryItem, HistoryStore};
+pub use model::*;
+pub use nginx::{from_nginx, from_nginx_import, nginx_certificate_references, partial_nginx_import, to_nginx};
+pub use pinghub_match::{Expr, ParseError};
+pub use validate::{load_yaml, parse_listen, parse_status_ranges, parse_trace_endpoint, parse_upstream, validate, UpstreamTarget, ValidationError};
+
+/// Names that Apply would add, remove, or change. Secrets are compared after redaction.
+pub fn diff_configs(current: &Config, next: &Config) -> ConfigDiff {
+    let current = redacted_config(current);
+    let next = redacted_config(next);
+    let mut report = ConfigDiff::default();
+    push_diff("router", &current.http.routers, &next.http.routers, &mut report);
+    push_diff("service", &current.http.services, &next.http.services, &mut report);
+    push_diff("middleware", &current.http.middlewares, &next.http.middlewares, &mut report);
+    report
+}
+
+pub fn redact(config: &Config) -> Config {
+    redacted_config(config)
+}
+
+fn redacted_config(config: &Config) -> Config {
+    let mut clone = config.clone();
+    for middleware in clone.http.middlewares.values_mut() {
+        *middleware = middleware.redacted();
+    }
+    for service in clone.http.services.values_mut() {
+        if let Some(tls) = &mut service.load_balancer.tls {
+            if !tls.key_pem.is_empty() {
+                tls.key_pem = "***".into();
+            }
+        }
+    }
+    clone
+}
+
+fn push_diff<T: PartialEq>(
+    kind: &str,
+    current: &std::collections::BTreeMap<String, T>,
+    next: &std::collections::BTreeMap<String, T>,
+    report: &mut ConfigDiff,
+) {
+    for name in current.keys() {
+        if !next.contains_key(name) {
+            report.removed.push(format!("{kind} {name}"));
+        } else if current.get(name) != next.get(name) {
+            report.changed.push(format!("{kind} {name}"));
+        }
+    }
+    for name in next.keys() {
+        if !current.contains_key(name) {
+            report.added.push(format!("{kind} {name}"));
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConfigDiff {
+    pub added: Vec<String>,
+    pub removed: Vec<String>,
+    pub changed: Vec<String>,
+}
+
+use std::time::Duration;
+
+/// Parse `10s`, `500ms`, `2m`, or a bare number of seconds.
+pub fn parse_duration(raw: &str) -> Result<Duration, String> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Err("duration is empty".into());
+    }
+    if let Some(value) = raw.strip_suffix('h') {
+        if !value.ends_with('m') && !value.ends_with('s') {
+            let hours: u64 = value
+                .trim()
+                .parse()
+                .map_err(|_| format!("invalid duration `{raw}`"))?;
+            return Ok(Duration::from_secs(hours.saturating_mul(3600)));
+        }
+    }
+    if let Some(value) = raw.strip_suffix("ms") {
+        let millis: u64 = value
+            .trim()
+            .parse()
+            .map_err(|_| format!("invalid duration `{raw}`"))?;
+        return Ok(Duration::from_millis(millis));
+    }
+    if let Some(value) = raw.strip_suffix('m') {
+        if !value.ends_with('s') {
+            let minutes: u64 = value
+                .trim()
+                .parse()
+                .map_err(|_| format!("invalid duration `{raw}`"))?;
+            return Ok(Duration::from_secs(minutes.saturating_mul(60)));
+        }
+    }
+    if let Some(value) = raw.strip_suffix('s') {
+        let seconds: u64 = value
+            .trim()
+            .parse()
+            .map_err(|_| format!("invalid duration `{raw}`"))?;
+        return Ok(Duration::from_secs(seconds));
+    }
+    let seconds: u64 = raw
+        .parse()
+        .map_err(|_| format!("invalid duration `{raw}`"))?;
+    Ok(Duration::from_secs(seconds))
+}
+
+pub fn format_duration(duration: Duration) -> String {
+    let millis = duration.as_millis();
+    if millis > 0 && millis < 1000 && duration.subsec_millis() != 0 && millis % 1000 != 0 {
+        return format!("{millis}ms");
+    }
+    if duration.as_secs() > 0 && duration.as_secs() % 60 == 0 && duration.subsec_nanos() == 0 {
+        let minutes = duration.as_secs() / 60;
+        if minutes > 0 && minutes < 60 {
+            return format!("{minutes}m");
+        }
+    }
+    format!("{}s", duration.as_secs())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn diff_names_an_added_router_and_a_changed_timeout_without_the_password() {
+        let mut current = Config::default();
+        current.http.services.insert("app".into(), Service {
+            load_balancer: LoadBalancer {
+                servers: vec![UpstreamServer { url: "http://127.0.0.1:3000".into(), weight: 1 }],
+                response_timeout: "60s".into(),
+                ..LoadBalancer::default()
+            },
+            weighted: None,
+        });
+        current.http.middlewares.insert("gate".into(), Middleware::BasicAuth {
+            basic_auth: BasicAuth { users: vec!["ada:secret".into()] },
+        });
+        let mut next = current.clone();
+        next.http.services.get_mut("app").unwrap().load_balancer.response_timeout = "5s".into();
+        next.http.routers.insert("web".into(), Router {
+            rule: "Host(`localhost`)".into(),
+            entry_points: vec!["web".into()],
+            middlewares: Vec::new(),
+            service: "app".into(),
+            priority: None,
+            tls: None,
+        });
+        let report = diff_configs(&current, &next);
+        assert!(report.added.iter().any(|item| item == "router web"));
+        assert!(report.changed.iter().any(|item| item == "service app"));
+        let text = serde_json::to_string(&report).unwrap();
+        assert!(!text.contains("secret"));
+        assert_eq!(parse_duration("1h").unwrap().as_secs(), 3600);
+    }
+}

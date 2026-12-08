@@ -1,0 +1,9 @@
+/target
+**/target
+/data
+/ui/node_modules
+/ui/dist
+*.pem
+*.key
+__pycache__/
+.DS_Store

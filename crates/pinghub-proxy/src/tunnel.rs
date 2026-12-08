@@ -1,0 +1,671 @@
+//! TLS byte tunnel. The public port speaks TLS with the published certificate,
+//! then copies raw bytes to a loopback listener such as a local database.
+
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use arc_swap::ArcSwap;
+use pinghub_config::CompiledSnapshot;
+use pinghub_observe::{Lane, Metrics};
+use pingora_rustls::{install_default_crypto_provider, ResolvesServerCert, ServerConfig, TlsAcceptor};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::TcpStream;
+use tokio::sync::{oneshot, watch};
+
+use crate::CertResolver;
+
+const TUNNEL_CONNECTIONS: u32 = 4096;
+const TUNNEL_HANDSHAKE: Duration = Duration::from_secs(60);
+
+#[derive(Clone)]
+pub struct Tunnel {
+    pub name: Arc<str>,
+    pub listen: SocketAddr,
+    pub target: SocketAddr,
+    pub resolver: Arc<CertResolver>,
+    pub metrics: Arc<Metrics>,
+    pub client_ca_pem: String,
+}
+
+pub async fn serve_tunnel(tunnel: Tunnel, shutdown: watch::Receiver<bool>) {
+    serve_bound(tunnel, shutdown, None, Arc::new(AtomicU32::new(0)), TUNNEL_CONNECTIONS, TUNNEL_HANDSHAKE).await;
+}
+
+struct RunningTunnel {
+    listen: SocketAddr,
+    target: SocketAddr,
+    client_ca: String,
+    stop: watch::Sender<bool>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+/// Follow the live snapshot. A new database tunnel starts accepting within a
+/// moment of Apply. Removing it stops new handshakes and leaves copies that
+/// are already open to finish.
+pub async fn serve_tunnels(
+    snapshot: Arc<ArcSwap<CompiledSnapshot>>,
+    resolver: Arc<CertResolver>,
+    metrics: Arc<Metrics>,
+    shutdown: watch::Receiver<bool>,
+) {
+    let (apply_tx, apply_rx) = watch::channel(0u64);
+    serve_tunnels_when_applied(snapshot, resolver, metrics, apply_rx, shutdown).await;
+    drop(apply_tx);
+}
+
+/// Same as [`serve_tunnels`], and the tunnel set is refreshed as soon as `applied` changes.
+pub async fn serve_tunnels_when_applied(
+    snapshot: Arc<ArcSwap<CompiledSnapshot>>,
+    resolver: Arc<CertResolver>,
+    metrics: Arc<Metrics>,
+    applied: watch::Receiver<u64>,
+    shutdown: watch::Receiver<bool>,
+) {
+    serve_tunnels_shared(snapshot, resolver, metrics, applied, shutdown, Arc::new(crate::ListenerShare::new())).await;
+}
+
+pub async fn serve_tunnels_shared(
+    snapshot: Arc<ArcSwap<CompiledSnapshot>>,
+    resolver: Arc<CertResolver>,
+    metrics: Arc<Metrics>,
+    mut applied: watch::Receiver<u64>,
+    mut shutdown: watch::Receiver<bool>,
+    share: Arc<crate::ListenerShare>,
+) {
+    let mut running: HashMap<String, RunningTunnel> = HashMap::new();
+    let open = Arc::new(AtomicU32::new(0));
+    loop {
+        if *shutdown.borrow() {
+            break;
+        }
+        sync_tunnels(&mut running, &snapshot, &resolver, &metrics, &open, &share);
+        tokio::select! {
+            changed = shutdown.changed() => {
+                if changed.is_err() || *shutdown.borrow() {
+                    break;
+                }
+            }
+            changed = applied.changed() => {
+                if changed.is_err() {
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                }
+            }
+            _ = tokio::time::sleep(Duration::from_millis(200)) => {}
+        }
+    }
+    for (_, tunnel) in running {
+        let _ = tunnel.stop.send(true);
+    }
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    while open.load(Ordering::Acquire) > 0 && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+fn sync_tunnels(
+    running: &mut HashMap<String, RunningTunnel>,
+    snapshot: &ArcSwap<CompiledSnapshot>,
+    resolver: &Arc<CertResolver>,
+    metrics: &Arc<Metrics>,
+    open: &Arc<AtomicU32>,
+    share: &Arc<crate::ListenerShare>,
+) {
+    let current = snapshot.load();
+    running.retain(|name, tunnel| {
+        if tunnel.task.is_finished() {
+            return false;
+        }
+        let still = current.entry_points.get(name).is_some_and(|entry| {
+            entry.tcp_target == Some(tunnel.target) && entry.listen == tunnel.listen && entry.client_ca_pem == tunnel.client_ca
+        });
+        if !still {
+            let _ = tunnel.stop.send(true);
+        }
+        still
+    });
+    for entry in current.entry_points.values() {
+        let Some(target) = entry.tcp_target else { continue };
+        if running.contains_key(entry.name.as_ref()) {
+            continue;
+        }
+        let client_ca = entry.client_ca_pem.clone();
+        let (stop, watch_shutdown) = watch::channel(false);
+        let tunnel = Tunnel {
+            name: Arc::clone(&entry.name),
+            listen: entry.listen,
+            target,
+            resolver: resolver.clone(),
+            metrics: metrics.clone(),
+            client_ca_pem: client_ca.clone(),
+        };
+        let task = tokio::spawn(serve_shared(
+            share.clone(),
+            tunnel,
+            watch_shutdown,
+            None,
+            open.clone(),
+            TUNNEL_CONNECTIONS,
+            TUNNEL_HANDSHAKE,
+        ));
+        running.insert(entry.name.to_string(), RunningTunnel { listen: entry.listen, target, client_ca, stop, task });
+    }
+}
+
+struct TunnelSlot(Arc<AtomicU32>);
+
+impl Drop for TunnelSlot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+struct TunnelLive {
+    metrics: Arc<Metrics>,
+    id: u64,
+    inbound: Arc<AtomicU64>,
+    outbound: Arc<AtomicU64>,
+}
+
+impl Drop for TunnelLive {
+    fn drop(&mut self) {
+        self.metrics.close_connection(
+            self.id,
+            self.inbound.load(Ordering::Relaxed),
+            self.outbound.load(Ordering::Relaxed),
+        );
+    }
+}
+
+fn reserve_tunnel(open: &Arc<AtomicU32>, limit: u32) -> Option<TunnelSlot> {
+    loop {
+        let current = open.load(Ordering::Acquire);
+        if current >= limit {
+            return None;
+        }
+        if open.compare_exchange(current, current + 1, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+            return Some(TunnelSlot(open.clone()));
+        }
+    }
+}
+
+async fn serve_bound(
+    tunnel: Tunnel,
+    shutdown: watch::Receiver<bool>,
+    ready: Option<oneshot::Sender<SocketAddr>>,
+    open: Arc<AtomicU32>,
+    limit: u32,
+    handshake: Duration,
+) {
+    serve_shared(Arc::new(crate::ListenerShare::new()), tunnel, shutdown, ready, open, limit, handshake).await;
+}
+
+async fn serve_shared(
+    share: Arc<crate::ListenerShare>,
+    tunnel: Tunnel,
+    mut shutdown: watch::Receiver<bool>,
+    ready: Option<oneshot::Sender<SocketAddr>>,
+    open: Arc<AtomicU32>,
+    limit: u32,
+    handshake: Duration,
+) {
+    let (listener, release) = match crate::inherit::bind_or_inherit(&share, tunnel.listen).await {
+        Ok(listener) => listener,
+        Err(error) => {
+            tracing::error!(%error, address = %tunnel.listen, "tcp tunnel did not bind");
+            return;
+        }
+    };
+    struct Registration(Arc<crate::ListenerShare>, Arc<std::sync::atomic::AtomicBool>);
+    impl Drop for Registration {
+        fn drop(&mut self) { self.0.untrack(&self.1); }
+    }
+    let _registration = Registration(share, release.clone());
+    if let Some(ready) = ready {
+        if ready.send(listener.local_addr().unwrap_or(tunnel.listen)).is_err() {
+            return;
+        }
+    }
+    install_default_crypto_provider();
+    let resolver: Arc<dyn ResolvesServerCert> = tunnel.resolver.clone();
+    let config = if tunnel.client_ca_pem.is_empty() {
+        ServerConfig::builder().with_no_client_auth().with_cert_resolver(resolver)
+    } else {
+        match crate::tls::client_verifier(&tunnel.client_ca_pem) {
+            Ok(verifier) => ServerConfig::builder().with_client_cert_verifier(verifier).with_cert_resolver(resolver),
+            Err(error) => {
+                tracing::error!(%error, name = %tunnel.name, "tcp tunnel client CA was rejected");
+                return;
+            }
+        }
+    };
+    let acceptor = TlsAcceptor::from(Arc::new(config));
+    tracing::info!(listen = %tunnel.listen, target = %tunnel.target, name = %tunnel.name, "tcp tunnel");
+    loop {
+        if crate::inherit::released(&release) { break; }
+        let room = open.load(Ordering::Acquire) < limit;
+        tokio::select! {
+            _ = tokio::time::sleep(Duration::from_millis(100)) => {}
+            changed = shutdown.changed() => {
+                if changed.is_err() || *shutdown.borrow() {
+                    break;
+                }
+            }
+            _ = tokio::time::sleep(Duration::from_millis(5)), if !room => {}
+            accepted = listener.accept(), if room => {
+                let Ok((socket, peer)) = accepted else { continue };
+                crate::front::prepare_socket(&socket);
+                let Some(slot) = reserve_tunnel(&open, limit) else {
+                    drop(socket);
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                    continue;
+                };
+                let acceptor = acceptor.clone();
+                let target = tunnel.target;
+                let name = Arc::clone(&tunnel.name);
+                let metrics = tunnel.metrics.clone();
+                tokio::spawn(async move {
+                    let _slot = slot;
+                    let id = metrics.open_connection(Lane::Tcp, name, peer.ip(), 0, 0);
+                    let inbound = Arc::new(AtomicU64::new(0));
+                    let outbound = Arc::new(AtomicU64::new(0));
+                    let live = TunnelLive { metrics: metrics.clone(), id, inbound: inbound.clone(), outbound: outbound.clone() };
+                    if let Err(error) = bridge(acceptor, socket, target, id, metrics, inbound, outbound, handshake).await {
+                        tracing::debug!(%error, %peer, "tcp tunnel closed");
+                    }
+                    drop(live);
+                });
+            }
+        }
+    }
+}
+
+async fn bridge(
+    acceptor: TlsAcceptor,
+    socket: TcpStream,
+    target: SocketAddr,
+    id: u64,
+    metrics: Arc<Metrics>,
+    inbound: Arc<AtomicU64>,
+    outbound: Arc<AtomicU64>,
+    handshake: Duration,
+) -> std::io::Result<()> {
+    let tls = match tokio::time::timeout(handshake, acceptor.accept(socket)).await {
+        Ok(Ok(stream)) => stream,
+        Ok(Err(error)) => return Err(error),
+        Err(_) => return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "tls handshake timed out")),
+    };
+    let upstream = TcpStream::connect(target).await?;
+    crate::front::prepare_socket(&upstream);
+    let (client_read, client_write) = tokio::io::split(tls);
+    let (upstream_read, upstream_write) = tokio::io::split(upstream);
+    let to_upstream = pipe(client_read, upstream_write, inbound.clone(), outbound.clone(), metrics.clone(), id, true);
+    let to_client = pipe(upstream_read, client_write, outbound, inbound, metrics, id, false);
+    tokio::join!(to_upstream, to_client);
+    Ok(())
+}
+
+async fn pipe<R, W>(
+    mut reader: R,
+    mut writer: W,
+    own: Arc<AtomicU64>,
+    other: Arc<AtomicU64>,
+    metrics: Arc<Metrics>,
+    id: u64,
+    inbound_is_own: bool,
+) where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let mut buf = vec![0u8; 16 * 1024];
+    let mut noted = u64::MAX;
+    loop {
+        let n = match reader.read(&mut buf).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => n,
+        };
+        if writer.write_all(&buf[..n]).await.is_err() {
+            break;
+        }
+        let total = own.fetch_add(n as u64, Ordering::Relaxed) + n as u64;
+        let other_total = other.load(Ordering::Relaxed);
+        let (bytes_in, bytes_out) = if inbound_is_own {
+            (total, other_total)
+        } else {
+            (other_total, total)
+        };
+        if crate::progress_mark(bytes_in, bytes_out) != noted {
+            noted = crate::progress_mark(bytes_in, bytes_out);
+            metrics.note_bytes(id, bytes_in, bytes_out);
+        }
+    }
+    let _ = writer.shutdown().await;
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Cursor;
+    use std::time::Duration;
+
+    use arc_swap::ArcSwap;
+    use pinghub_acme::{ca_pem, issue_local, CertStore};
+    use pingora_rustls::{ClientConfig, RootCertStore, ServerName, TlsConnector, WebPkiServerVerifier};
+    use rustls_pemfile::certs;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    use super::*;
+
+    #[test]
+    fn a_dropped_tunnel_closes_its_live_connection() {
+        let metrics = Arc::new(Metrics::new());
+        let id = metrics.open_connection(Lane::Tcp, "db", "127.0.0.1".parse().unwrap(), 0, 0);
+        let inbound = Arc::new(AtomicU64::new(8));
+        let outbound = Arc::new(AtomicU64::new(3));
+        assert_eq!(metrics.connections().0.tcp, 1);
+        drop(TunnelLive { metrics: Arc::clone(&metrics), id, inbound, outbound });
+        assert_eq!(metrics.connections().0.tcp, 0);
+    }
+
+    #[tokio::test]
+    async fn a_tls_tunnel_copies_bytes_to_a_local_listener() {
+        let dir = std::env::temp_dir().join(format!("pinghub-tunnel-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = CertStore::open(&dir).unwrap();
+        let record = issue_local(&store, "db.localhost").unwrap();
+        store.put(record);
+        let resolver = Arc::new(CertResolver::new());
+        resolver.publish(&store);
+
+        let echo = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target = echo.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut socket, _) = echo.accept().await.unwrap();
+            let mut buf = [0u8; 4];
+            socket.read_exact(&mut buf).await.unwrap();
+            socket.write_all(&buf).await.unwrap();
+            let mut rest = [0u8; 8];
+            let _ = socket.read(&mut rest).await;
+        });
+
+        let metrics = Arc::new(Metrics::new());
+        let tunnel = Tunnel {
+            name: "db".into(),
+            listen: "127.0.0.1:0".parse().unwrap(),
+            target,
+            resolver,
+            metrics: metrics.clone(),
+            client_ca_pem: String::new(),
+        };
+        let (tx, rx) = watch::channel(false);
+        let (ready_tx, ready_rx) = oneshot::channel();
+        let task = tokio::spawn(serve_bound(
+            tunnel,
+            rx,
+            Some(ready_tx),
+            Arc::new(AtomicU32::new(0)),
+            TUNNEL_CONNECTIONS,
+            TUNNEL_HANDSHAKE,
+        ));
+        let listen = ready_rx.await.unwrap();
+
+        let mut roots = RootCertStore::empty();
+        let pem = ca_pem(&store).unwrap();
+        for cert in certs(&mut Cursor::new(pem.as_bytes())) {
+            roots.add(cert.unwrap()).unwrap();
+        }
+        let verifier = WebPkiServerVerifier::builder(Arc::new(roots)).build().unwrap();
+        let config = ClientConfig::builder()
+            .dangerous()
+            .with_custom_certificate_verifier(verifier)
+            .with_no_client_auth();
+        let connector = TlsConnector::from(Arc::new(config));
+        let name = ServerName::try_from("db.localhost").unwrap();
+
+        let mut tls = None;
+        for _ in 0..40 {
+            if let Ok(socket) = TcpStream::connect(listen).await {
+                if let Ok(stream) = connector.connect(name.clone(), socket).await {
+                    tls = Some(stream);
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let mut tls = tls.expect("tls tunnel handshake");
+        tls.write_all(b"ping").await.unwrap();
+        tls.flush().await.unwrap();
+        let mut buf = [0u8; 4];
+        tls.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"ping");
+
+        let mut saw = false;
+        for _ in 0..50 {
+            let (open, rows) = metrics.connections();
+            if open.tcp == 1 && rows.iter().any(|row| row.router == "db" && row.bytes_in >= 4 && row.bytes_out >= 4) {
+                saw = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(saw, "open tcp connection with both directions");
+        drop(tls);
+        let mut closed = false;
+        for _ in 0..50 {
+            if metrics.connections().0.tcp == 0 {
+                closed = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(closed, "connection leaves the table when the client disconnects");
+        let _ = tx.send(true);
+        let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_full_tunnel_queues_the_next_connection_and_a_stalled_handshake_releases_the_slot() {
+        let dir = std::env::temp_dir().join(format!("pinghub-tunnel-cap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = CertStore::open(&dir).unwrap();
+        store.put(issue_local(&store, "db.localhost").unwrap());
+        let resolver = Arc::new(CertResolver::new());
+        resolver.publish(&store);
+        let echo = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target = echo.local_addr().unwrap();
+        tokio::spawn(async move {
+            let Ok((mut socket, _)) = echo.accept().await else { return };
+            let mut buf = [0u8; 4];
+            if socket.read_exact(&mut buf).await.is_ok() {
+                let _ = socket.write_all(&buf).await;
+            }
+            let mut rest = [0u8; 8];
+            let _ = socket.read(&mut rest).await;
+        });
+        let tunnel = Tunnel {
+            name: "db".into(),
+            listen: "127.0.0.1:0".parse().unwrap(),
+            target,
+            resolver,
+            metrics: Arc::new(Metrics::new()),
+            client_ca_pem: String::new(),
+        };
+        let (tx, rx) = watch::channel(false);
+        let (ready_tx, ready_rx) = oneshot::channel();
+        let task = tokio::spawn(serve_bound(
+            tunnel,
+            rx,
+            Some(ready_tx),
+            Arc::new(AtomicU32::new(0)),
+            1,
+            Duration::from_millis(300),
+        ));
+        let listen = ready_rx.await.unwrap();
+        let stalled = TcpStream::connect(listen).await.expect("stalled handshake");
+        let mut extra = TcpStream::connect(listen).await.expect("extra handshake");
+        let mut buf = [0u8; 8];
+        let read = tokio::time::timeout(Duration::from_millis(200), extra.read(&mut buf)).await;
+        assert!(read.is_err(), "a second tunnel connection was reset while the cap was full");
+        drop(extra);
+        drop(stalled);
+        tokio::time::sleep(Duration::from_millis(400)).await;
+
+        let mut roots = RootCertStore::empty();
+        let pem = ca_pem(&store).unwrap();
+        for cert in certs(&mut Cursor::new(pem.as_bytes())) {
+            roots.add(cert.unwrap()).unwrap();
+        }
+        let verifier = WebPkiServerVerifier::builder(Arc::new(roots)).build().unwrap();
+        let config = ClientConfig::builder()
+            .dangerous()
+            .with_custom_certificate_verifier(verifier)
+            .with_no_client_auth();
+        let connector = TlsConnector::from(Arc::new(config));
+        let name = ServerName::try_from("db.localhost").unwrap();
+        let mut tls = None;
+        for _ in 0..20 {
+            if let Ok(socket) = TcpStream::connect(listen).await {
+                if let Ok(stream) = connector.connect(name.clone(), socket).await {
+                    tls = Some(stream);
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let mut tls = tls.expect("the slot did not reopen after the stalled handshake");
+        tls.write_all(b"ping").await.unwrap();
+        let mut buf = [0u8; 4];
+        tls.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"ping");
+        let _ = tx.send(true);
+        let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn shutdown_keeps_a_tunnel_until_the_copy_closes() {
+        let dir = std::env::temp_dir().join(format!("pinghub-tunnel-drain-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = CertStore::open(&dir).unwrap();
+        store.put(issue_local(&store, "localhost").unwrap());
+        let resolver = Arc::new(CertResolver::new());
+        resolver.publish(&store);
+        let listen_port = TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap().port();
+        let snapshot = Arc::new(ArcSwap::from_pointee(super::compiled_config(&format!(
+            r#"
+entryPoints:
+  db:
+    address: "127.0.0.1:{listen_port}"
+    http:
+      tls: {{}}
+    tcp:
+      target: "127.0.0.1:9"
+"#
+        ))));
+        let (stop, shutdown) = watch::channel(false);
+        let mut task = tokio::spawn(serve_tunnels(snapshot, resolver, Arc::new(Metrics::new()), shutdown));
+        let mut held = None;
+        for _ in 0..30 {
+            if let Ok(socket) = TcpStream::connect(format!("127.0.0.1:{listen_port}")).await {
+                held = Some(socket);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let held = held.expect("tunnel accepted");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        stop.send(true).unwrap();
+        tokio::select! {
+            result = &mut task => panic!("the tunnel exited while a connection was open: {result:?}"),
+            _ = tokio::time::sleep(Duration::from_millis(250)) => {}
+        }
+        drop(held);
+        tokio::time::timeout(Duration::from_secs(2), task).await.expect("tunnel drain").unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_database_tunnel_starts_and_stops_when_the_config_changes() {
+        let dir = std::env::temp_dir().join(format!("pinghub-tunnel-reload-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = CertStore::open(&dir).unwrap();
+        store.put(issue_local(&store, "localhost").unwrap());
+        let resolver = Arc::new(CertResolver::new());
+        resolver.publish(&store);
+
+        let echo = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target = echo.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut socket, _) = echo.accept().await.unwrap();
+            let mut buf = [0u8; 4];
+            if socket.read_exact(&mut buf).await.is_ok() {
+                let _ = socket.write_all(&buf).await;
+            }
+        });
+        let listen_port = TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap().port();
+        let metrics = Arc::new(Metrics::new());
+        let snapshot = Arc::new(ArcSwap::from_pointee(super::compiled_config(&format!(
+            r#"
+entryPoints:
+  web:
+    address: "127.0.0.1:9"
+"#
+        ))));
+        let (tx, rx) = watch::channel(false);
+        let task = tokio::spawn(serve_tunnels(snapshot.clone(), resolver, metrics, rx));
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(TcpStream::connect(format!("127.0.0.1:{listen_port}")).await.is_err());
+
+        snapshot.store(Arc::new(super::compiled_config(&format!(
+            r#"
+entryPoints:
+  web:
+    address: "127.0.0.1:9"
+  db:
+    address: "127.0.0.1:{listen_port}"
+    http:
+      tls: {{}}
+    tcp:
+      target: "{target}"
+"#
+        ))));
+        let mut opened = false;
+        for _ in 0..20 {
+            if TcpStream::connect(format!("127.0.0.1:{listen_port}")).await.is_ok() {
+                opened = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(opened, "apply opened the database tunnel");
+
+        snapshot.store(Arc::new(super::compiled_config(
+            r#"
+entryPoints:
+  web:
+    address: "127.0.0.1:9"
+"#,
+        )));
+        let mut closed = false;
+        for _ in 0..20 {
+            if TcpStream::connect(format!("127.0.0.1:{listen_port}")).await.is_err() {
+                closed = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(closed, "removing the entrypoint stops new handshakes");
+        let _ = tx.send(true);
+        let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+fn compiled_config(yaml: &str) -> pinghub_config::CompiledSnapshot {
+    let config = pinghub_config::load_yaml(yaml).unwrap_or_else(|errors| panic!("{errors:?}"));
+    pinghub_config::compile(&config, 1)
+}

@@ -1,0 +1,35 @@
+[package]
+name = "pinghubd"
+default-run = "pinghubd"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+arc-swap.workspace = true
+async-trait.workspace = true
+http.workspace = true
+pinghub-acme = { path = "../pinghub-acme" }
+pinghub-admin = { path = "../pinghub-admin" }
+pinghub-host = { path = "../pinghub-host" }
+pinghub-config = { path = "../pinghub-config" }
+pinghub-middleware = { path = "../pinghub-middleware" }
+pinghub-observe = { path = "../pinghub-observe" }
+pinghub-proxy = { path = "../pinghub-proxy" }
+pinghub-supervisor = { path = "../pinghub-supervisor" }
+pinghub-cicd = { path = "../pinghub-cicd" }
+pingora = { workspace = true, features = ["proxy", "rustls"] }
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[dev-dependencies]
+bytes.workspace = true
+h2 = "0.4"
+pinghub-acme = { path = "../pinghub-acme" }
+pingora-rustls = "0.9"
+rustls-pemfile = "2"
+tokio = { workspace = true }

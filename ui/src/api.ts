@@ -1,0 +1,571 @@
+export interface EntryPoint {
+  address: string;
+  http: {
+    redirections?: {
+      entryPoint?: { to: string; scheme: string; permanent: boolean } | null;
+    } | null;
+    tls?: { clientCaPem?: string } | null;
+    maxBodyBytes: number;
+  };
+  tcp?: { target: string } | null;
+  proxyProtocol?: { trusted: string[] } | null;
+}
+
+export interface Router {
+  rule: string;
+  entryPoints: string[];
+  middlewares: string[];
+  service: string;
+  priority?: number | null;
+  tls?: { certResolver?: string | null } | null;
+}
+
+export interface Server {
+  url: string;
+  weight: number;
+}
+
+export interface Service {
+  loadBalancer: {
+    strategy: string;
+    passHostHeader: boolean;
+    healthCheck?: { path: string; interval: string; timeout: string; fails: number } | null;
+    sticky?: { cookie: { name: string } } | null;
+    retries: number;
+    responseTimeout: string;
+    streamTimeout?: string;
+    dialTimeout: string;
+    maxConnections?: number;
+    maxResponseBytes?: number;
+    proxyProtocol?: boolean;
+    tls?: { caPem: string; certPem: string; keyPem: string; serverName: string } | null;
+    servers: Server[];
+  };
+  weighted?: {
+    services: { name: string; weight: number }[];
+    pin?: { header: string; value: string; service: string } | null;
+  } | null;
+}
+
+export type Middleware = Record<string, unknown>;
+
+export interface PingConfig {
+  entryPoints: Record<string, EntryPoint>;
+  certificatesResolvers: Record<string, { acme: { email: string; ca: string; storage: string; httpChallenge?: { entryPoint: string } | null } }>;
+  http: {
+    routers: Record<string, Router>;
+    services: Record<string, Service>;
+    middlewares: Record<string, Middleware>;
+  };
+  admin: { address: string };
+  trustedProxies: string[];
+  observe?: { accessLog: boolean; maxInFlight?: number; maxInFlightPerClient?: number; traces?: string };
+}
+
+export interface ConfigView {
+  version: number;
+  yaml: string;
+  config: PingConfig;
+  warnings: string[];
+}
+
+export interface Overview {
+  system?: { cpuPercent: number; memoryUsed: number; memoryTotal: number };
+  degraded?: number;
+  rps: number;
+  p95Ms: number;
+  errorRatio: number;
+  bytesIn: number;
+  bytesOut: number;
+  series: { t: number; s2xx: number; s3xx: number; s4xx: number; s5xx: number; bytesIn: number; bytesOut: number }[];
+  routers: { name: string; spark: number[] }[];
+  upstreams: { service: string; url: string; healthy: boolean; inFlight: number; fails: number }[];
+  certificates?: { name: string; daysLeft: number; status: string; error?: string | null; attention: boolean }[];
+}
+
+export interface Certificate {
+  name: string;
+  names: string[];
+  notAfterUnix: number;
+  issuer: string;
+  status: string;
+  error?: string | null;
+}
+
+export interface ConfigDiff {
+  added: string[];
+  removed: string[];
+  changed: string[];
+}
+
+export interface HistoryItem {
+  id: number;
+  savedAtUnix: number;
+}
+
+export interface AccessEvent {
+  atUnixMs: number;
+  router: string;
+  service: string;
+  host: string;
+  method: string;
+  path: string;
+  status: number;
+  durationMs: number;
+  clientIp: string;
+  upstream: string;
+  requestId: string;
+}
+
+export async function send<T>(path: string, init?: RequestInit): Promise<T> {
+  const headers = new Headers(init?.headers);
+  if (init?.body && !headers.has("content-type")) headers.set("content-type", "application/json");
+  const response = await fetch(path, { ...init, headers, credentials: "same-origin" });
+  const text = await response.text();
+  const data = text ? JSON.parse(text) : null;
+  if (!response.ok) {
+    const message =
+      data?.message ||
+      data?.errors?.map((item: { path?: string; message: string }) =>
+        item.path ? `${item.path}: ${item.message}` : item.message,
+      ).join("\n") ||
+      response.statusText;
+    throw new Error(message);
+  }
+  return data as T;
+}
+
+export const api = {
+  session: () => send<{ authenticated: boolean; user: string; cicdEnabled: boolean }>("/api/session"),
+  login: (user: string, password: string) =>
+    send<{ authenticated: boolean; cicdEnabled: boolean }>("/api/login", { method: "POST", body: JSON.stringify({ user, password }) }),
+  logout: () => send("/api/logout", { method: "POST" }),
+  overview: (signal?: AbortSignal) => send<Overview>("/api/overview", { signal }),
+  config: () => send<ConfigView>("/api/config"),
+  validate: (yaml: string) => send<{ ok: boolean; errors: { path: string; message: string }[] }>("/api/config/validate", { method: "POST", body: JSON.stringify({ yaml }) }),
+  diff: (yaml: string) => send<ConfigDiff>("/api/config/diff", { method: "POST", body: JSON.stringify({ yaml }) }),
+  diffNginx: (nginx: string) => send<ConfigDiff>("/api/config/nginx/diff", { method: "POST", body: JSON.stringify({ nginx }) }),
+  apply: (yaml: string) => send<ConfigView>("/api/config/apply", { method: "POST", body: JSON.stringify({ yaml }) }),
+  nginx: () => send<{ nginx: string }>("/api/config/nginx"),
+  validateNginx: (nginx: string) => send<{ ok: boolean }>("/api/config/nginx/validate", { method: "POST", body: JSON.stringify({ nginx }) }),
+  applyNginx: (nginx: string) => send<ConfigView>("/api/config/nginx/apply", { method: "POST", body: JSON.stringify({ nginx }) }),
+  explain: (body: { method: string; host: string; path: string; entryPoint?: string }) =>
+    send<ExplainView>("/api/explain", { method: "POST", body: JSON.stringify(body) }),
+  history: () => send<HistoryItem[]>("/api/history"),
+  restore: (id: number) => send<ConfigView>(`/api/history/${id}/restore`, { method: "POST" }),
+  putRouter: (name: string, body: Router) => send<ConfigView>(`/api/routers/${encodeURIComponent(name)}`, { method: "PUT", body: JSON.stringify(body) }),
+  deleteRouter: (name: string) => send<ConfigView>(`/api/routers/${encodeURIComponent(name)}`, { method: "DELETE" }),
+  putService: (name: string, body: Service) => send<ConfigView>(`/api/services/${encodeURIComponent(name)}`, { method: "PUT", body: JSON.stringify(body) }),
+  deleteService: (name: string) => send<ConfigView>(`/api/services/${encodeURIComponent(name)}`, { method: "DELETE" }),
+  putMiddleware: (name: string, body: Middleware) => send<ConfigView>(`/api/middlewares/${encodeURIComponent(name)}`, { method: "PUT", body: JSON.stringify(body) }),
+  purgeMiddleware: (name: string, host = "", path = "") =>
+    send<{ removed: number }>(`/api/middlewares/${encodeURIComponent(name)}/purge`, { method: "POST", body: JSON.stringify({ host, path }) }),
+  setAccessLog: (enabled: boolean) => send<ConfigView>("/api/config/access-log", { method: "POST", body: JSON.stringify({ enabled }) }),
+  setTraces: (endpoint: string) => send<ConfigView>("/api/config/traces", { method: "POST", body: JSON.stringify({ endpoint }) }),
+  deleteMiddleware: (name: string) => send<ConfigView>(`/api/middlewares/${encodeURIComponent(name)}`, { method: "DELETE" }),
+  putEntrypoint: (name: string, body: EntryPoint) => send<ConfigView>(`/api/entrypoints/${encodeURIComponent(name)}`, { method: "PUT", body: JSON.stringify(body) }),
+  deleteEntrypoint: (name: string) => send<ConfigView>(`/api/entrypoints/${encodeURIComponent(name)}`, { method: "DELETE" }),
+  certificates: () => send<Certificate[]>("/api/certificates"),
+  installCertificate: (name: string, certPem: string, keyPem: string) =>
+    send<Certificate[]>("/api/certificates", { method: "POST", body: JSON.stringify({ name, certPem, keyPem }) }),
+  renew: (name: string) => send(`/api/certificates/${encodeURIComponent(name)}/renew`, { method: "POST" }),
+  projects: (signal?: AbortSignal) => send<ProjectView[]>("/api/projects", { signal }),
+  saveProject: (name: string, description: string) =>
+    send<ProjectView[]>("/api/projects", { method: "POST", body: JSON.stringify({ name, description }) }),
+  applyTemplate: (name: string, id: string, directory: string) =>
+    send<{ services: { name: string; script: string; args: string[]; cwd: string }[] }>(`/api/projects/${encodeURIComponent(name)}/template`, {
+      method: "POST",
+      body: JSON.stringify({ id, directory }),
+    }),
+  deleteProject: (name: string) => send<ProjectView[]>(`/api/projects/${encodeURIComponent(name)}`, { method: "DELETE" }),
+  projectAction: (name: string, action: string) =>
+    send<ProjectView[]>(`/api/projects/${encodeURIComponent(name)}/action`, { method: "POST", body: JSON.stringify({ action }) }),
+  saveService: (project: string, service: string, body: ServiceSpec) =>
+    send<ProjectView[]>(`/api/projects/${encodeURIComponent(project)}/services/${encodeURIComponent(service)}`, {
+      method: "PUT",
+      body: JSON.stringify(body),
+    }),
+  removeService: (project: string, service: string) =>
+    send<ProjectView[]>(`/api/projects/${encodeURIComponent(project)}/services/${encodeURIComponent(service)}`, { method: "DELETE" }),
+  serviceAction: (project: string, service: string, action: string, extra?: { instances?: number | string; env?: string }) =>
+    send<ProjectView[]>(`/api/projects/${encodeURIComponent(project)}/services/${encodeURIComponent(service)}/action`, {
+      method: "POST",
+      body: JSON.stringify({ action, ...extra }),
+    }),
+  serviceLogs: (project: string, service: string, tail = 200, signal?: AbortSignal) =>
+    send<{ lines: LogLine[] }>(`/api/projects/${encodeURIComponent(project)}/services/${encodeURIComponent(service)}/logs?tail=${tail}`, { signal }),
+  insights: (signal?: AbortSignal, history = false, connections = false) =>
+    send<Insights>("/api/insights?history=" + history + "&connections=" + connections, { signal }),
+  sites: () => send<SiteView[]>("/api/sites"),
+  saveSite: (body: { name: string; host?: string; spa?: boolean; project?: string; note?: string }) =>
+    send<SiteView[]>("/api/sites", { method: "POST", body: JSON.stringify(body) }),
+  deleteSite: (name: string) => send<SiteView[]>(`/api/sites/${encodeURIComponent(name)}`, { method: "DELETE" }),
+  uploadSiteFile: (name: string, path: string, body: ArrayBuffer, type: string) =>
+    send<SiteView[]>(`/api/sites/${encodeURIComponent(name)}/file?path=${encodeURIComponent(path)}`, { method: "PUT", body, headers: { "content-type": type || "application/octet-stream" } }),
+  uploadSiteZip: (name: string, body: ArrayBuffer) =>
+    send<{ files: number }>(`/api/sites/${encodeURIComponent(name)}/archive`, { method: "POST", body, headers: { "content-type": "application/zip" } }),
+  shares: () => send<ShareView[]>("/api/shares"),
+  saveShare: (body: { name: string; project?: string; note?: string }) =>
+    send<ShareView[]>("/api/shares", { method: "POST", body: JSON.stringify(body) }),
+  deleteShare: (name: string) => send<ShareView[]>(`/api/shares/${encodeURIComponent(name)}`, { method: "DELETE" }),
+  uploadShareFile: (name: string, path: string, body: ArrayBuffer, type: string) =>
+    send<ShareView[]>(`/api/shares/${encodeURIComponent(name)}/file?path=${encodeURIComponent(path)}`, { method: "PUT", body, headers: { "content-type": type || "application/octet-stream" } }),
+  images: () => send<{ images: ImageView[]; base: string }>("/api/images"),
+  uploadImage: (name: string, project: string, body: ArrayBuffer, type: string) =>
+    send<ImageView[]>(`/api/images/${encodeURIComponent(name)}?project=${encodeURIComponent(project)}`, { method: "PUT", body, headers: { "content-type": type || "application/octet-stream" } }),
+  deleteImage: (name: string) => send<ImageView[]>(`/api/images/${encodeURIComponent(name)}`, { method: "DELETE" }),
+  buckets: () => send<{ buckets: BucketView[]; accessKey: string; endpoint: string }>("/api/buckets"),
+  saveBucket: (body: { name: string; public?: boolean; project?: string }) =>
+    send<BucketView[]>("/api/buckets", { method: "POST", body: JSON.stringify(body) }),
+  deleteBucket: (name: string) => send<BucketView[]>(`/api/buckets/${encodeURIComponent(name)}`, { method: "DELETE" }),
+  uploadObject: (bucket: string, path: string, body: ArrayBuffer, type: string) =>
+    send<BucketView[]>(`/api/buckets/${encodeURIComponent(bucket)}/object?path=${encodeURIComponent(path)}`, { method: "PUT", body, headers: { "content-type": type || "application/octet-stream" } }),
+  deleteObject: (bucket: string, path: string) =>
+    send<BucketView[]>(`/api/buckets/${encodeURIComponent(bucket)}/object?path=${encodeURIComponent(path)}`, { method: "DELETE" }),
+  storageKeys: () => send<{ accessKey: string; secretKey: string; endpoint: string }>("/api/storage/keys"),
+  rotateKeys: () => send<{ accessKey: string; secretKey: string }>("/api/storage/keys", { method: "POST" }),
+  quotas: () => send<QuotaView[]>("/api/quotas"),
+  saveQuota: (body: Quota & { project: string }) => send<QuotaView[]>("/api/quotas", { method: "PUT", body: JSON.stringify(body) }),
+  stacks: () => send<StackView[]>("/api/stacks"),
+  runtimes: () => send<RuntimeInfo>("/api/stacks/runtimes"),
+  saveStack: (name: string, body: StackSpec) => send<StackView[]>(`/api/stacks/${encodeURIComponent(name)}`, { method: "PUT", body: JSON.stringify(body) }),
+  deleteStack: (name: string) => send<StackView[]>(`/api/stacks/${encodeURIComponent(name)}`, { method: "DELETE" }),
+  planStack: (name: string) => send<{ lines: string[] }>(`/api/stacks/${encodeURIComponent(name)}/plan`, { method: "POST" }),
+  applyStack: (name: string) => send<{ lines: string[] }>(`/api/stacks/${encodeURIComponent(name)}/apply`, { method: "POST" }),
+  rollbackStack: (name: string) => send<{ lines: string[] }>(`/api/stacks/${encodeURIComponent(name)}/rollback`, { method: "POST" }),
+  imageCdns: () => send<{ cdns: ImageCdnView[]; base: string }>("/api/image-cdns"),
+  saveImageCdn: (body: { name: string } & ImageCdnSpec) => send<ImageCdnView[]>("/api/image-cdns", { method: "POST", body: JSON.stringify(body) }),
+  deleteImageCdn: (name: string) => send<ImageCdnView[]>(`/api/image-cdns/${encodeURIComponent(name)}`, { method: "DELETE" }),
+  uploadCdnImage: (name: string, path: string, body: ArrayBuffer) =>
+    send(`/api/image-cdns/${encodeURIComponent(name)}/asset?path=${encodeURIComponent(path)}`, { method: "PUT", body, headers: { "content-type": "application/octet-stream" } }),
+  uploadCdnImageZip: (name: string, body: ArrayBuffer) =>
+    send<{ files: number }>(`/api/image-cdns/${encodeURIComponent(name)}/archive`, { method: "POST", body, headers: { "content-type": "application/zip" } }),
+  deleteCdnImage: (name: string, path: string) =>
+    send(`/api/image-cdns/${encodeURIComponent(name)}/asset?path=${encodeURIComponent(path)}`, { method: "DELETE" }),
+  purgeCdnImages: (name: string, path?: string) =>
+    send<{ removed: number }>(`/api/image-cdns/${encodeURIComponent(name)}/purge${path ? `?path=${encodeURIComponent(path)}` : ""}`, { method: "POST" }),
+  signCdnImage: (name: string, path: string, seconds: number) =>
+    send<{ url: string }>(`/api/image-cdns/${encodeURIComponent(name)}/sign`, { method: "POST", body: JSON.stringify({ path, seconds }) }),
+  fileCdns: () => send<{ cdns: FileCdnView[]; base: string }>("/api/file-cdns"),
+  saveFileCdn: (body: { name: string } & FileCdnSpec) => send<FileCdnView[]>("/api/file-cdns", { method: "POST", body: JSON.stringify(body) }),
+  deleteFileCdn: (name: string) => send<FileCdnView[]>(`/api/file-cdns/${encodeURIComponent(name)}`, { method: "DELETE" }),
+  uploadCdnFile: (name: string, path: string, body: ArrayBuffer, type: string) =>
+    send(`/api/file-cdns/${encodeURIComponent(name)}/asset?path=${encodeURIComponent(path)}`, { method: "PUT", body, headers: { "content-type": type || "application/octet-stream" } }),
+  uploadCdnFileZip: (name: string, body: ArrayBuffer) =>
+    send<{ files: number }>(`/api/file-cdns/${encodeURIComponent(name)}/archive`, { method: "POST", body, headers: { "content-type": "application/zip" } }),
+  deleteCdnFile: (name: string, path: string) =>
+    send(`/api/file-cdns/${encodeURIComponent(name)}/asset?path=${encodeURIComponent(path)}`, { method: "DELETE" }),
+  signCdnFile: (name: string, path: string, seconds: number) =>
+    send<{ url: string }>(`/api/file-cdns/${encodeURIComponent(name)}/sign`, { method: "POST", body: JSON.stringify({ path, seconds }) }),
+  pipelines: (signal?: AbortSignal) => send<PipelineSummary[]>("/api/pipelines", { signal }),
+  pipelineYaml: (name: string) => send<{ yaml: string }>(`/api/pipelines/${encodeURIComponent(name)}`),
+  savePipelineYaml: (name: string, yaml: string) =>
+    send<PipelineSummary[]>(`/api/pipelines/${encodeURIComponent(name)}`, { method: "PUT", body: JSON.stringify({ yaml }) }),
+  createPipeline: (body: { name: string; description?: string; source: { kind: string; path?: string; url?: string; branch?: string }; project?: string; service?: string }) =>
+    send<PipelineSummary[]>("/api/pipelines", { method: "POST", body: JSON.stringify(body) }),
+  deletePipeline: (name: string) => send<PipelineSummary[]>(`/api/pipelines/${encodeURIComponent(name)}`, { method: "DELETE" }),
+  runPipeline: (name: string, branch = "") =>
+    send<{ id: string }>(`/api/pipelines/${encodeURIComponent(name)}/run`, { method: "POST", body: JSON.stringify({ branch }) }),
+  pipelineRuns: (name: string) => send<RunSummary[]>(`/api/runs?pipeline=${encodeURIComponent(name)}`),
+  pipelineRun: (id: string, signal?: AbortSignal) => send<PipelineRun>(`/api/runs/${encodeURIComponent(id)}`, { signal }),
+  cancelRun: (id: string) => send<PipelineRun>(`/api/runs/${encodeURIComponent(id)}/cancel`, { method: "POST" }),
+  rerun: (id: string, fromFailed: boolean) =>
+    send<{ id: string }>(`/api/runs/${encodeURIComponent(id)}/rerun`, { method: "POST", body: JSON.stringify({ fromFailed }) }),
+  approveJob: (id: string, job: string) =>
+    send<PipelineRun>(`/api/runs/${encodeURIComponent(id)}/jobs/${encodeURIComponent(job)}/approve`, { method: "POST" }),
+  jobLog: (id: string, job: string, signal?: AbortSignal) =>
+    send<{ log: string }>(`/api/runs/${encodeURIComponent(id)}/jobs/${encodeURIComponent(job)}/log?tail=200`, { signal }),
+  contexts: (signal?: AbortSignal) => send<ContextView[]>("/api/contexts", { signal }),
+  saveContext: (name: string, env: Record<string, string>) =>
+    send<ContextView[]>(`/api/contexts/${encodeURIComponent(name)}`, { method: "PUT", body: JSON.stringify({ env }) }),
+  deleteContext: (name: string) => send<ContextView[]>(`/api/contexts/${encodeURIComponent(name)}`, { method: "DELETE" }),
+};
+
+export interface PipelineSummary {
+  name: string;
+  description: string;
+  source: string;
+  detail: string;
+  latest?: RunSummary | null;
+}
+
+export interface RunSummary {
+  id: string;
+  pipeline: string;
+  workflow: string;
+  status: string;
+  branch: string;
+  createdUnix: number;
+}
+
+export interface PipelineRun {
+  id: string;
+  pipeline: string;
+  workflow: string;
+  status: string;
+  branch: string;
+  createdUnix: number;
+  jobs: PipelineJob[];
+  promotion?: { project: string; service: string; applied: boolean; error?: string };
+}
+
+export interface PipelineJob {
+  name: string;
+  status: string;
+  requires?: string[];
+  kind: string;
+  steps: { status: string; detail?: string }[];
+  tests: { tests: number; failures: number; errors: number };
+  artifacts: string[];
+}
+
+export interface ContextView {
+  name: string;
+  env: Record<string, string>;
+}
+
+export type Kind = "frontend" | "backend" | "database" | "worker" | "cron";
+export type ExecMode = "fork" | "cluster";
+export type Desired = "online" | "stopped";
+
+export interface ServiceSpec {
+  kind: Kind;
+  script: string;
+  args: string[];
+  interpreter: string;
+  interpreterArgs: string[];
+  cwd: string;
+  env: Record<string, string>;
+  envName: string;
+  envs: Record<string, Record<string, string>>;
+  instances: number | "max" | "-1";
+  execMode: ExecMode;
+  autorestart: boolean;
+  minUptimeMs: number;
+  maxRestarts: number;
+  restartDelayMs: number;
+  expBackoff: boolean;
+  maxMemory: string;
+  killTimeoutMs: number;
+  cronRestart: string;
+  schedule: string;
+  watch: boolean;
+  watchPaths: string[];
+  ignoreWatch: string[];
+  autostart: boolean;
+  desired: Desired;
+  mergeLogs: boolean;
+  timePrefix: boolean;
+  filterEnv: string[];
+  incrementVar: string;
+  waitReady: boolean;
+  listenTimeoutMs: number;
+  outLog: string;
+  errorLog: string;
+}
+
+export interface InstanceView {
+  pmId: number;
+  instance: number;
+  pid: number;
+  status: string;
+  cpu: number;
+  memory: number;
+  uptimeMs: number;
+  restarts: number;
+  ready: boolean;
+}
+
+export interface ServiceView extends ServiceSpec {
+  name: string;
+  status: string;
+  restarts: number;
+  unstable: number;
+  lastExit: number | null;
+  nextRunUnixMs: number | null;
+  nextRestartUnixMs: number | null;
+  running: InstanceView[];
+}
+
+export interface ProjectView {
+  name: string;
+  description: string;
+  services: ServiceView[];
+}
+
+export interface LogLine {
+  id: number;
+  atUnixMs: number;
+  project: string;
+  service: string;
+  instance: number;
+  stream: string;
+  text: string;
+}
+
+export interface Insights {
+  rps: number;
+  p95Ms: number;
+  errorRatio: number;
+  bytesIn: number;
+  bytesOut: number;
+  host: string;
+  system: { cpuPercent: number; memoryUsed: number; memoryTotal: number };
+  series: { t: number; s2xx: number; s3xx: number; s4xx: number; s5xx: number; bytesIn: number; bytesOut: number }[];
+  history: { t: number; requests: number; errors: number; bytesIn: number; bytesOut: number }[];
+  failures: { t: number; router: string; status: number }[];
+  open?: { http: number; sse: number; websocket: number; grpc: number; tcp: number };
+  connections?: { id: number; lane: string; router: string; peer: string; ageMs: number; bytesIn: number; bytesOut: number }[];
+}
+
+export interface SiteView {
+  name: string;
+  host: string;
+  spa: boolean;
+  project: string;
+  note: string;
+  files: number;
+  bytes: number;
+}
+
+export interface ShareView {
+  name: string;
+  project: string;
+  note: string;
+  files: string[];
+}
+
+export interface ImageView {
+  name: string;
+  project: string;
+  contentType: string;
+  bytes: number;
+  cacheFiles: number;
+}
+
+export interface BucketView {
+  name: string;
+  public: boolean;
+  project: string;
+  objects: { key: string; bytes: number; contentType: string }[];
+}
+
+export interface Quota {
+  memoryMb: number;
+  cpuPercent: number;
+  diskMb: number;
+  bandwidthMb: number;
+  processes: number;
+  mode: "hard" | "ceiling";
+}
+
+export interface QuotaView extends Quota {
+  project: string;
+  processesUsed: number;
+  diskBytes: number;
+  bandwidthBytes: number;
+}
+
+export interface StackWorkload {
+  name: string;
+  image: string;
+  script: string;
+  args: string[];
+  cwd: string;
+  env: Record<string, string>;
+  replicas: number;
+  port: number;
+  host: string;
+  memoryMb: number;
+  cpuPercent: number;
+}
+
+export interface StackSpec {
+  project: string;
+  runtime: "native" | "docker" | "kubernetes";
+  description: string;
+  workloads: StackWorkload[];
+}
+
+export interface StackView extends StackSpec {
+  name: string;
+  applied: string[];
+  revisions: number;
+}
+
+export interface ExplainView {
+  winner: string | null;
+  routers: { name: string; rule: string; service: string; onEntry: boolean; matched: boolean; winner: boolean; clauses: { text: string; matched: boolean }[] }[];
+}
+
+export interface RuntimeInfo {
+  native: boolean;
+  docker: boolean;
+  kubernetes: boolean;
+}
+
+export interface ImagePreset {
+  width: number;
+  height: number;
+  fit: string;
+  format: string;
+  quality: number;
+  gravity: string;
+  blur: number;
+  sharpen: boolean;
+  rotate: number;
+}
+
+export interface ImageCdnSpec {
+  project: string;
+  host: string;
+  note: string;
+  sign: boolean;
+  cacheSeconds: number;
+  referrers: string[];
+  presets: Record<string, ImagePreset>;
+}
+
+export interface ImageAsset {
+  path: string;
+  bytes: number;
+  width: number;
+  height: number;
+  contentType: string;
+}
+
+export interface ImageCdnView extends ImageCdnSpec {
+  name: string;
+  hits: number;
+  misses: number;
+  bytesOut: number;
+  assets: ImageAsset[];
+  cacheFiles: number;
+}
+
+export interface FileCdnSpec {
+  project: string;
+  host: string;
+  note: string;
+  private: boolean;
+  listing: boolean;
+  cacheSeconds: number;
+  referrers: string[];
+}
+
+export interface FileAsset {
+  path: string;
+  bytes: number;
+  sha256: string;
+  contentType: string;
+  downloads: number;
+  version: number;
+  versions: number[];
+}
+
+export interface FileCdnView extends FileCdnSpec {
+  name: string;
+  hits: number;
+  bytesOut: number;
+  assets: FileAsset[];
+}

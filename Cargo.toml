@@ -1,0 +1,51 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/pinghub-config",
+    "crates/pinghub-match",
+    "crates/pinghub-middleware",
+    "crates/pinghub-observe",
+    "crates/pinghub-acme",
+    "crates/pinghub-proxy",
+    "crates/pinghub-admin",
+    "crates/pinghub-supervisor",
+    "crates/pinghub-cicd",
+    "crates/pinghub-host",
+    "crates/pinghubd",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+rust-version = "1.95"
+publish = false
+
+[workspace.dependencies]
+anyhow = "1"
+arc-swap = "1"
+async-trait = "0.1"
+axum = { version = "0.8", features = ["json"] }
+base64 = "0.22"
+bytes = "1"
+flate2 = "1"
+http = "1"
+humantime = "2"
+instant-acme = { version = "0.8", default-features = false, features = ["hyper-rustls", "rcgen", "ring"] }
+ipnet = "2"
+pingora = { version = "0.9", default-features = false }
+rcgen = { version = "0.14", features = ["pem", "x509-parser"] }
+regex = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml = "0.9"
+sha2 = "0.10"
+subtle = "2"
+thiserror = "2"
+# Pingora 0.9 builds a placeholder `BufStream` with capacity 0 and replaces it
+# after accept. Tokio 1.48+ rejects that capacity, so the listener thread
+# panics on the first connection. 1.47 still allows it.
+tokio = { version = "=1.47.1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "io-util", "fs", "signal", "process"] }
+tower-http = { version = "0.6", features = ["fs", "trace"] }
+tracing = "0.1"
+x509-parser = "0.16"

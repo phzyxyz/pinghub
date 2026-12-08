@@ -1,0 +1,503 @@
+//! Admin routes for sites, project image CDNs, project file CDNs, objects, quotas, insights, and stacks.
+
+use std::sync::Arc;
+
+use axum::body::Bytes;
+use axum::extract::{Path, Query, State};
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post, put};
+use axum::{Json, Router};
+use pinghub_config::{LoadBalancer, Router as RouteSpec, RouterTls, Service, UpstreamServer};
+use pinghub_host::{system, Bucket, Quota, Share, Site, Stack};
+use pinghub_supervisor::{Desired, Instances, Kind, ServiceSpec};
+use serde::Deserialize;
+use serde_json::{json, Value};
+
+use crate::{mutate, Admin};
+
+pub fn routes(router: Router<Arc<Admin>>) -> Router<Arc<Admin>> {
+    router
+        .route("/api/insights", get(insights))
+        .route("/api/sites", get(sites).post(save_site))
+        .route("/api/sites/{name}", axum::routing::delete(delete_site))
+        .route("/api/sites/{name}/file", put(site_file))
+        .route("/api/sites/{name}/archive", post(site_zip))
+        .route("/api/shares", get(shares).post(save_share))
+        .route("/api/shares/{name}", axum::routing::delete(delete_share))
+        .route("/api/shares/{name}/file", put(share_file))
+        .route("/api/images", get(images))
+        .route("/api/images/{name}", put(put_image).delete(delete_image))
+        .route("/api/buckets", get(buckets).post(save_bucket))
+        .route("/api/buckets/{name}", axum::routing::delete(delete_bucket))
+        .route("/api/buckets/{name}/object", put(put_object).delete(delete_object))
+        .route("/api/storage/keys", get(keys).post(rotate_keys))
+        .route("/api/quotas", get(quotas).put(set_quota))
+        .route("/api/stacks", get(stacks))
+        .route("/api/stacks/runtimes", get(runtimes))
+        .route("/api/stacks/{name}", put(save_stack).delete(delete_stack))
+        .route("/api/stacks/{name}/plan", post(plan_stack))
+        .route("/api/stacks/{name}/apply", post(apply_stack))
+        .route("/api/stacks/{name}/rollback", post(rollback_stack))
+        .route("/api/image-cdns", get(image_cdns).post(save_image_cdn))
+        .route("/api/image-cdns/{name}", axum::routing::delete(delete_image_cdn))
+        .route("/api/image-cdns/{name}/asset", put(put_image_asset).delete(delete_image_asset))
+        .route("/api/image-cdns/{name}/archive", post(image_zip))
+        .route("/api/image-cdns/{name}/purge", post(purge_images))
+        .route("/api/image-cdns/{name}/sign", post(sign_image))
+        .route("/api/file-cdns", get(file_cdns).post(save_file_cdn))
+        .route("/api/file-cdns/{name}", axum::routing::delete(delete_file_cdn))
+        .route("/api/file-cdns/{name}/asset", put(put_file_asset).delete(delete_file_asset))
+        .route("/api/file-cdns/{name}/archive", post(file_zip))
+        .route("/api/file-cdns/{name}/sign", post(sign_file))
+}
+
+#[derive(Deserialize)]
+struct InsightsQuery {
+    history: Option<bool>,
+    connections: Option<bool>,
+}
+
+async fn insights(State(state): State<Arc<Admin>>, Query(query): Query<InsightsQuery>) -> Response {
+    let key = (query.history.unwrap_or(true), query.connections.unwrap_or(true));
+    let mut cache = state.insights.lock().await;
+    if let Some((_, body)) = cache.get(&key).filter(|(at, _)| at.elapsed() < std::time::Duration::from_secs(2)) {
+        return Json(body.as_ref()).into_response();
+    }
+    let source = state.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        let mut body = serde_json::to_value(source.metrics.insights_with(key.0, key.1)).unwrap_or(Value::Null);
+        if let Some(map) = body.as_object_mut() {
+            map.insert("system".into(), serde_json::to_value(system()).unwrap_or(Value::Null));
+            map.insert("host".into(), json!(source.host.addr()));
+        }
+        body
+    }).await;
+    match result {
+        Ok(body) => {
+            let body = Arc::new(body);
+            cache.insert(key, (std::time::Instant::now(), body.clone()));
+            Json(body.as_ref()).into_response()
+        }
+        Err(_) => fail("Telemetry sampling was interrupted.".into()),
+    }
+}
+
+async fn sites(State(state): State<Arc<Admin>>) -> impl IntoResponse {
+    Json(state.host.list_sites())
+}
+
+async fn save_site(State(state): State<Arc<Admin>>, Json(body): Json<Named<Site>>) -> Response {
+    match state.host.upsert_site(&body.name, body.item) {
+        Ok(()) => {
+            if let Some(site) = state.host.list_sites().into_iter().find(|site| site.name == body.name) {
+                if !site.site.host.is_empty() {
+                    let attached = attach(&state, &format!("site-{}", body.name), &site.site.host, &format!("http://{}", state.host.addr())).await;
+                    if !attached.status().is_success() {
+                        return route_error("Site saved", attached).await;
+                    }
+                }
+            }
+            Json(state.host.list_sites()).into_response()
+        }
+        Err(error) => fail(error),
+    }
+}
+
+async fn delete_site(State(state): State<Arc<Admin>>, Path(name): Path<String>) -> Response {
+    match state.host.delete_site(&name) {
+        Ok(()) => {
+            let _ = detach(&state, &format!("site-{name}")).await;
+            Json(state.host.list_sites()).into_response()
+        }
+        Err(error) => fail(error),
+    }
+}
+
+async fn site_file(State(state): State<Arc<Admin>>, Path(name): Path<String>, Query(query): Query<PathQuery>, body: Bytes) -> Response {
+    let Some(path) = query.path else { return fail("path query is required".into()) };
+    match state.host.write_site_file(&name, &path, &body) {
+        Ok(()) => Json(state.host.list_sites()).into_response(),
+        Err(error) => fail(error),
+    }
+}
+
+async fn site_zip(State(state): State<Arc<Admin>>, Path(name): Path<String>, body: Bytes) -> Response {
+    match state.host.import_site_zip(&name, &body) {
+        Ok(count) => Json(json!({ "files": count, "sites": state.host.list_sites() })).into_response(),
+        Err(error) => fail(error),
+    }
+}
+
+async fn shares(State(state): State<Arc<Admin>>) -> impl IntoResponse {
+    Json(state.host.list_shares())
+}
+
+async fn save_share(State(state): State<Arc<Admin>>, Json(body): Json<Named<Share>>) -> Response {
+    match state.host.upsert_share(&body.name, body.item) {
+        Ok(()) => Json(state.host.list_shares()).into_response(),
+        Err(error) => fail(error),
+    }
+}
+
+async fn delete_share(State(state): State<Arc<Admin>>, Path(name): Path<String>) -> Response {
+    match state.host.delete_share(&name) {
+        Ok(()) => Json(state.host.list_shares()).into_response(),
+        Err(error) => fail(error),
+    }
+}
+
+async fn share_file(State(state): State<Arc<Admin>>, Path(name): Path<String>, Query(query): Query<PathQuery>, body: Bytes) -> Response {
+    let Some(path) = query.path else { return fail("path query is required".into()) };
+    match state.host.write_share_file(&name, &path, &body) {
+        Ok(()) => Json(state.host.list_shares()).into_response(),
+        Err(error) => fail(error),
+    }
+}
+
+async fn images(State(state): State<Arc<Admin>>) -> impl IntoResponse {
+    Json(json!({ "images": state.host.list_images(), "base": format!("http://{}/img", state.host.addr()) }))
+}
+
+async fn put_image(State(state): State<Arc<Admin>>, Path(name): Path<String>, Query(query): Query<ProjectQuery>, headers: axum::http::HeaderMap, body: Bytes) -> Response {
+    let content_type = headers.get(axum::http::header::CONTENT_TYPE).and_then(|value| value.to_str().ok()).unwrap_or("application/octet-stream");
+    match state.host.put_image(&name, query.project.as_deref().unwrap_or(""), content_type, &body) {
+        Ok(()) => Json(state.host.list_images()).into_response(),
+        Err(error) => fail(error),
+    }
+}
+
+async fn delete_image(State(state): State<Arc<Admin>>, Path(name): Path<String>) -> Response {
+    match state.host.delete_image(&name) {
+        Ok(()) => Json(state.host.list_images()).into_response(),
+        Err(error) => fail(error),
+    }
+}
+
+async fn buckets(State(state): State<Arc<Admin>>) -> impl IntoResponse {
+    let (access, _) = state.host.keys();
+    Json(json!({ "buckets": state.host.list_buckets(), "accessKey": access, "endpoint": format!("http://{}/s3", state.host.addr()) }))
+}
+
+async fn save_bucket(State(state): State<Arc<Admin>>, Json(body): Json<Named<Bucket>>) -> Response {
+    match state.host.upsert_bucket(&body.name, body.item) {
+        Ok(()) => Json(state.host.list_buckets()).into_response(),
+        Err(error) => fail(error),
+    }
+}
+
+async fn delete_bucket(State(state): State<Arc<Admin>>, Path(name): Path<String>) -> Response {
+    match state.host.delete_bucket(&name) {
+        Ok(()) => Json(state.host.list_buckets()).into_response(),
+        Err(error) => fail(error),
+    }
+}
+
+async fn put_object(State(state): State<Arc<Admin>>, Path(name): Path<String>, Query(query): Query<PathQuery>, headers: axum::http::HeaderMap, body: Bytes) -> Response {
+    let Some(key) = query.path else { return fail("path query is required".into()) };
+    let content_type = headers.get(axum::http::header::CONTENT_TYPE).and_then(|value| value.to_str().ok()).unwrap_or("application/octet-stream");
+    match state.host.put_object(&name, &key, content_type, &body) {
+        Ok(()) => Json(state.host.list_buckets()).into_response(),
+        Err(error) => fail(error),
+    }
+}
+
+async fn delete_object(State(state): State<Arc<Admin>>, Path(name): Path<String>, Query(query): Query<PathQuery>) -> Response {
+    let Some(key) = query.path else { return fail("path query is required".into()) };
+    match state.host.delete_object(&name, &key) {
+        Ok(()) => Json(state.host.list_buckets()).into_response(),
+        Err(error) => fail(error),
+    }
+}
+
+async fn keys(State(state): State<Arc<Admin>>) -> impl IntoResponse {
+    let (access, secret) = state.host.keys();
+    Json(json!({ "accessKey": access, "secretKey": secret, "endpoint": format!("http://{}/s3", state.host.addr()) }))
+}
+
+async fn rotate_keys(State(state): State<Arc<Admin>>) -> Response {
+    match state.host.rotate_keys() {
+        Ok((access, secret)) => Json(json!({ "accessKey": access, "secretKey": secret })).into_response(),
+        Err(error) => fail(error),
+    }
+}
+
+async fn quotas(State(state): State<Arc<Admin>>) -> impl IntoResponse {
+    Json(state.host.list_quotas())
+}
+
+async fn set_quota(State(state): State<Arc<Admin>>, Json(body): Json<QuotaBody>) -> Response {
+    match state.host.set_quota(&body.project, body.quota) {
+        Ok(()) => Json(state.host.list_quotas()).into_response(),
+        Err(error) => fail(error),
+    }
+}
+
+async fn stacks(State(state): State<Arc<Admin>>) -> impl IntoResponse {
+    Json(state.host.list_stacks())
+}
+
+async fn runtimes(State(state): State<Arc<Admin>>) -> impl IntoResponse {
+    Json(state.host.runtimes())
+}
+
+async fn save_stack(State(state): State<Arc<Admin>>, Path(name): Path<String>, Json(stack): Json<Stack>) -> Response {
+    match state.host.upsert_stack(&name, stack) {
+        Ok(()) => Json(state.host.list_stacks()).into_response(),
+        Err(error) => fail(error),
+    }
+}
+
+async fn delete_stack(State(state): State<Arc<Admin>>, Path(name): Path<String>) -> Response {
+    match state.host.delete_stack(&name) {
+        Ok(removed) => {
+            let project = name.clone();
+            for service in removed {
+                let _ = state.supervisor.delete_service(&project, &service);
+                let _ = detach(&state, &format!("stack-{name}-{service}")).await;
+            }
+            Json(state.host.list_stacks()).into_response()
+        }
+        Err(error) => fail(error),
+    }
+}
+
+async fn plan_stack(State(state): State<Arc<Admin>>, Path(name): Path<String>) -> Response {
+    match state.host.plan_stack(&name) {
+        Ok(lines) => Json(json!({ "lines": lines })).into_response(),
+        Err(error) => fail(error),
+    }
+}
+
+async fn apply_stack(State(state): State<Arc<Admin>>, Path(name): Path<String>) -> Response {
+    match state.host.apply_stack(&name) {
+        Ok(report) => finish_apply(&state, &name, report).await,
+        Err(error) => fail(error),
+    }
+}
+
+async fn rollback_stack(State(state): State<Arc<Admin>>, Path(name): Path<String>) -> Response {
+    match state.host.rollback_stack(&name) {
+        Ok(report) => finish_apply(&state, &name, report).await,
+        Err(error) => fail(error),
+    }
+}
+
+async fn finish_apply(state: &Arc<Admin>, name: &str, report: pinghub_host::ApplyReport) -> Response {
+    for service in &report.remove_native {
+        let project = report.native.first().map(|item| item.project.as_str()).unwrap_or(name);
+        let _ = state.supervisor.delete_service(project, service);
+    }
+    for workload in &report.native {
+        let _ = state.supervisor.upsert_project(&workload.project, "stack");
+        if let Err(error) = state.supervisor.upsert_service(&workload.project, &workload.name, native_spec(workload)) {
+            return fail(error);
+        }
+    }
+    for route in &report.routes {
+        let attached = attach(state, &route.name, &route.host, &route.upstream).await;
+        if !attached.status().is_success() {
+            return route_error("Stack applied", attached).await;
+        }
+    }
+    Json(json!({ "lines": report.lines, "stacks": state.host.list_stacks() })).into_response()
+}
+
+fn native_spec(workload: &pinghub_host::NativeWorkload) -> ServiceSpec {
+    let mut spec = ServiceSpec::default();
+    spec.kind = Kind::Worker;
+    spec.script = workload.script.clone();
+    spec.args = workload.args.clone();
+    spec.cwd = workload.cwd.clone();
+    spec.env = workload.env.clone();
+    spec.instances = Instances::Fixed(workload.replicas.max(1));
+    spec.desired = Desired::Online;
+    spec.autorestart = true;
+    spec
+}
+
+pub(crate) async fn attach(state: &Arc<Admin>, name: &str, host: &str, upstream: &str) -> Response {
+    let _guard = state.write.lock().await;
+    let mut config = state.snapshot.load().config.clone();
+    let host = pinghub_match::normalize_host(host);
+    if host.is_empty() || host.len() > 253 || host.split('.').any(|label| {
+        label.is_empty() || !label.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-') ||
+            label.starts_with('-') || label.ends_with('-')
+    }) {
+        return fail("Enter a valid hostname for the attached route.".into());
+    }
+    let open = |entry: &pinghub_config::EntryPoint| entry.tcp.is_none() &&
+        entry.http.redirections.as_ref().and_then(|rule| rule.entry_point.as_ref()).is_none();
+    let selected = config.entry_points.get_key_value("websecure").filter(|(_, entry)| open(entry) && entry.http.tls.is_some())
+        .or_else(|| config.entry_points.iter().find(|(_, entry)| open(entry) && entry.http.tls.is_some()))
+        .or_else(|| config.entry_points.iter().find(|(_, entry)| open(entry)));
+    let Some((entry_name, entry)) = selected else {
+        return fail("Configure an HTTP or HTTPS listener before attaching a route.".into());
+    };
+    let rule = format!("Host(`{host}`)");
+    if config.http.routers.iter().any(|(existing, route)| {
+        existing != name && route.rule == rule && (route.entry_points.is_empty() || route.entry_points.contains(entry_name))
+    }) {
+        return (StatusCode::CONFLICT, Json(json!({"message": "A route already claims this hostname on the selected listener."}))).into_response();
+    }
+    let resolver = config.certificates_resolvers.keys().next().cloned();
+    let tls = entry.http.tls.as_ref().map(|_| RouterTls { cert_resolver: resolver });
+    config.http.services.insert(name.to_string(), Service {
+        load_balancer: LoadBalancer {
+            servers: vec![UpstreamServer { url: upstream.into(), weight: 1 }],
+            ..LoadBalancer::default()
+        },
+        weighted: None,
+    });
+    config.http.routers.insert(name.to_string(), RouteSpec {
+        rule, entry_points: vec![entry_name.clone()], middlewares: Vec::new(),
+        service: name.to_string(), priority: Some(200), tls,
+    });
+    crate::commit_locked(state, config).await
+}
+
+pub(crate) async fn detach(state: &Arc<Admin>, name: &str) -> Response {
+    let name = name.to_string();
+    mutate(state, move |config| {
+        config.http.routers.remove(&name);
+        config.http.services.remove(&name);
+    })
+    .await
+}
+
+async fn image_cdns(State(state): State<Arc<Admin>>) -> impl IntoResponse {
+    Json(json!({ "cdns": state.host.list_image_cdns(), "base": format!("http://{}", state.host.addr()) }))
+}
+async fn save_image_cdn(State(state): State<Arc<Admin>>, Json(body): Json<Named<pinghub_host::ImageCdn>>) -> Response {
+    let _ = state.supervisor.upsert_project(&body.item.project, "image cdn");
+    match state.host.upsert_image_cdn(&body.name, body.item.clone()) {
+        Ok(()) => {
+            if !body.item.host.is_empty() {
+                let attached = attach(&state, &format!("img-{}", body.name), &body.item.host, &format!("http://{}", state.host.addr())).await;
+                    if !attached.status().is_success() {
+                        return route_error("Image CDN saved", attached).await;
+                    }
+            }
+            Json(state.host.list_image_cdns()).into_response()
+        }
+        Err(error) => fail(error),
+    }
+}
+async fn delete_image_cdn(State(state): State<Arc<Admin>>, Path(name): Path<String>) -> Response {
+    match state.host.delete_image_cdn(&name) {
+        Ok(()) => { let _ = detach(&state, &format!("img-{name}")).await; Json(state.host.list_image_cdns()).into_response() }
+        Err(error) => fail(error),
+    }
+}
+async fn put_image_asset(State(state): State<Arc<Admin>>, Path(name): Path<String>, Query(query): Query<PathQuery>, body: Bytes) -> Response {
+    let Some(path) = query.path else { return fail("path query is required".into()) };
+    match state.host.put_image_asset(&name, &path, &body) {
+        Ok(asset) => Json(asset).into_response(),
+        Err(error) => fail(error),
+    }
+}
+async fn delete_image_asset(State(state): State<Arc<Admin>>, Path(name): Path<String>, Query(query): Query<PathQuery>) -> Response {
+    let Some(path) = query.path else { return fail("path query is required".into()) };
+    match state.host.delete_image_asset(&name, &path) { Ok(()) => Json(state.host.list_image_cdns()).into_response(), Err(error) => fail(error) }
+}
+async fn image_zip(State(state): State<Arc<Admin>>, Path(name): Path<String>, body: Bytes) -> Response {
+    match state.host.import_image_zip(&name, &body) { Ok(count) => Json(json!({ "files": count })).into_response(), Err(error) => fail(error) }
+}
+async fn purge_images(State(state): State<Arc<Admin>>, Path(name): Path<String>, Query(query): Query<PathQuery>) -> Response {
+    match state.host.purge_image_cdn(&name, query.path.as_deref()) { Ok(removed) => Json(json!({ "removed": removed })).into_response(), Err(error) => fail(error) }
+}
+async fn sign_image(State(state): State<Arc<Admin>>, Path(name): Path<String>, Json(body): Json<SignBody>) -> Response {
+    match state.host.sign_image(&name, &body.path, body.seconds.unwrap_or(3600)) {
+        Ok(path) => Json(json!({ "url": format!("http://{}{path}", state.host.addr()) })).into_response(),
+        Err(error) => fail(error),
+    }
+}
+async fn file_cdns(State(state): State<Arc<Admin>>) -> impl IntoResponse {
+    Json(json!({ "cdns": state.host.list_file_cdns(), "base": format!("http://{}", state.host.addr()) }))
+}
+async fn save_file_cdn(State(state): State<Arc<Admin>>, Json(body): Json<Named<pinghub_host::FileCdn>>) -> Response {
+    let _ = state.supervisor.upsert_project(&body.item.project, "file cdn");
+    match state.host.upsert_file_cdn(&body.name, body.item.clone()) {
+        Ok(()) => {
+            if !body.item.host.is_empty() {
+                let attached = attach(&state, &format!("file-{}", body.name), &body.item.host, &format!("http://{}", state.host.addr())).await;
+                    if !attached.status().is_success() {
+                        return route_error("File CDN saved", attached).await;
+                    }
+            }
+            Json(state.host.list_file_cdns()).into_response()
+        }
+        Err(error) => fail(error),
+    }
+}
+async fn delete_file_cdn(State(state): State<Arc<Admin>>, Path(name): Path<String>) -> Response {
+    match state.host.delete_file_cdn(&name) {
+        Ok(()) => { let _ = detach(&state, &format!("file-{name}")).await; Json(state.host.list_file_cdns()).into_response() }
+        Err(error) => fail(error),
+    }
+}
+async fn put_file_asset(State(state): State<Arc<Admin>>, Path(name): Path<String>, Query(query): Query<PathQuery>, headers: axum::http::HeaderMap, body: Bytes) -> Response {
+    let Some(path) = query.path else { return fail("path query is required".into()) };
+    let content_type = headers.get(axum::http::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("");
+    match state.host.put_file_asset(&name, &path, content_type, &body) { Ok(asset) => Json(asset).into_response(), Err(error) => fail(error) }
+}
+async fn delete_file_asset(State(state): State<Arc<Admin>>, Path(name): Path<String>, Query(query): Query<PathQuery>) -> Response {
+    let Some(path) = query.path else { return fail("path query is required".into()) };
+    match state.host.delete_file_asset(&name, &path) { Ok(()) => Json(state.host.list_file_cdns()).into_response(), Err(error) => fail(error) }
+}
+async fn file_zip(State(state): State<Arc<Admin>>, Path(name): Path<String>, body: Bytes) -> Response {
+    match state.host.import_file_zip(&name, &body) { Ok(count) => Json(json!({ "files": count })).into_response(), Err(error) => fail(error) }
+}
+async fn sign_file(State(state): State<Arc<Admin>>, Path(name): Path<String>, Json(body): Json<SignBody>) -> Response {
+    match state.host.sign_file(&name, &body.path, body.seconds.unwrap_or(3600)) {
+        Ok(path) => Json(json!({ "url": format!("http://{}{path}", state.host.addr()) })).into_response(),
+        Err(error) => fail(error),
+    }
+}
+
+async fn route_error(operation: &str, response: Response) -> Response {
+    let status = response.status();
+    let detail = axum::body::to_bytes(response.into_body(), 64 * 1024).await
+        .ok().and_then(|body| serde_json::from_slice::<Value>(&body).ok());
+    let message = detail.as_ref().and_then(|value| value.get("message").and_then(Value::as_str))
+        .unwrap_or("the configuration was rejected");
+    (status, Json(json!({
+        "message": format!("{operation}, but Pinghub could not attach its route: {message}."),
+        "routeError": detail,
+    }))).into_response()
+}
+
+fn fail(error: String) -> Response {
+    let status = if error.contains("not found") { StatusCode::NOT_FOUND } else { StatusCode::UNPROCESSABLE_ENTITY };
+    (status, Json(json!({ "message": error }))).into_response()
+}
+
+#[derive(Deserialize)]
+struct Named<T> {
+    name: String,
+    #[serde(flatten)]
+    item: T,
+}
+
+#[derive(Deserialize)]
+struct PathQuery {
+    path: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ProjectQuery {
+    project: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct QuotaBody {
+    project: String,
+    #[serde(flatten)]
+    quota: Quota,
+}
+
+#[derive(Deserialize)]
+struct SignBody {
+    path: String,
+    seconds: Option<u64>,
+}

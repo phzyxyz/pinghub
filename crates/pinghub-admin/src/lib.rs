@@ -1,0 +1,1194 @@
+//! Localhost control plane. Writes go through one lock: validate, keep the
+//! previous basic-auth secrets, record history, then swap the snapshot.
+
+use std::collections::{HashMap, HashSet};
+use std::net::{IpAddr, SocketAddr};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use arc_swap::ArcSwap;
+use axum::extract::{ConnectInfo, DefaultBodyLimit, Path, State};
+use axum::http::{header, HeaderMap, StatusCode};
+use axum::middleware::{self, Next};
+use axum::response::sse::{Event, KeepAlive, Sse};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post, put};
+use axum::{Json, Router};
+use pinghub_acme::{ca_pem, import_provided, reconcile, CertStore, ChallengeStore, PROVIDED_ISSUER};
+use pinghub_config::{
+    compile, load_yaml, redact, Config, EntryPoint, HistoryStore, Middleware, Router as RouteSpec, Service,
+    ValidationError,
+};
+use pinghub_middleware::ChainEnv;
+use pinghub_observe::{LogHub, Metrics, TraceHub};
+use pinghub_host::Host;
+use pinghub_cicd::Hub;
+use pinghub_supervisor::Supervisor;
+use rust_embed::RustEmbed;
+use serde::{Deserialize, Serialize};
+
+mod cicd;
+mod deployment;
+mod host;
+mod migration;
+mod migration_control;
+mod migration_import;
+mod proc;
+mod workload;
+mod workload_exporter;
+use sha2::Digest;
+use subtle::ConstantTimeEq;
+use tokio_stream::wrappers::BroadcastStream;
+use tokio_stream::StreamExt;
+
+#[derive(Clone)]
+pub struct BoundListener {
+    pub address: String,
+    pub tls: bool,
+}
+
+type InstallListeners = Box<dyn FnOnce() + Send>;
+type StageListeners = Arc<dyn Fn(&pinghub_config::CompiledSnapshot) -> Result<InstallListeners, String> + Send + Sync>;
+
+pub struct Admin {
+    pub snapshot: Arc<ArcSwap<pinghub_config::CompiledSnapshot>>,
+    pub history: Arc<HistoryStore>,
+    pub certs: Arc<CertStore>,
+    pub challenges: Arc<ChallengeStore>,
+    pub metrics: Arc<Metrics>,
+    pub logs: Arc<LogHub>,
+    pub traces: Arc<TraceHub>,
+    pub chain: Arc<ChainEnv>,
+    pub user: String,
+    pub password: String,
+    pub bound: Arc<ArcSwap<Vec<BoundListener>>>,
+    pub publish: Arc<dyn Fn() + Send + Sync>,
+    pub supervisor: Supervisor,
+    pub host: Host,
+    pub cicd: Hub,
+    pub handoff: Option<Arc<dyn Fn() -> Result<String, String> + Send + Sync>>,
+    pub applied: tokio::sync::watch::Sender<u64>,
+    /// Parses upstream certificates before the new snapshot is published.
+    pub prepare_tls: Option<Arc<dyn Fn(&pinghub_config::CompiledSnapshot) + Send + Sync>>,
+    pub stage_listeners: Option<StageListeners>,
+    write: tokio::sync::Mutex<()>,
+    migration: tokio::sync::Mutex<()>,
+    deployment: tokio::sync::Mutex<()>,
+    dashboard: tokio::sync::Mutex<Option<(Instant, Arc<Dash>)>>,
+    workloads: tokio::sync::Mutex<workload::Sampling>,
+    insights: tokio::sync::Mutex<HashMap<(bool, bool), (Instant, Arc<serde_json::Value>)>>,
+    sessions: Mutex<HashMap<String, Instant>>,
+    lockouts: Mutex<HashMap<IpAddr, Lock>>,
+}
+
+impl Admin {
+    pub fn new(
+        snapshot: Arc<ArcSwap<pinghub_config::CompiledSnapshot>>,
+        history: Arc<HistoryStore>,
+        certs: Arc<CertStore>,
+        challenges: Arc<ChallengeStore>,
+        metrics: Arc<Metrics>,
+        logs: Arc<LogHub>,
+        traces: Arc<TraceHub>,
+        chain: Arc<ChainEnv>,
+        user: String,
+        password: String,
+        bound: Arc<ArcSwap<Vec<BoundListener>>>,
+        publish: Arc<dyn Fn() + Send + Sync>,
+        supervisor: Supervisor,
+        host: Host,
+    ) -> Self {
+        Self {
+            snapshot,
+            history,
+            certs,
+            challenges,
+            metrics,
+            logs,
+            traces,
+            chain,
+            user,
+            password,
+            bound,
+            publish,
+            supervisor,
+            host,
+            cicd: Hub::inactive(),
+            handoff: None,
+            applied: tokio::sync::watch::channel(0).0,
+            prepare_tls: None,
+            stage_listeners: None,
+            write: tokio::sync::Mutex::new(()),
+            migration: tokio::sync::Mutex::new(()),
+            deployment: tokio::sync::Mutex::new(()),
+            dashboard: tokio::sync::Mutex::new(None),
+            workloads: tokio::sync::Mutex::new(workload::Sampling::default()),
+            insights: tokio::sync::Mutex::new(HashMap::new()),
+            sessions: Mutex::new(HashMap::new()),
+            lockouts: Mutex::new(HashMap::new()),
+        }
+    }
+}
+
+struct Lock {
+    fails: u32,
+    until: Option<Instant>,
+}
+
+// Rebuild ui/dist and touch this line so the embedded console includes the new bundle.
+#[derive(RustEmbed)]
+#[folder = "../../ui/dist/"]
+// The binary embeds ui/dist. Listeners follow Apply. A TLS listener can require a client certificate.
+struct Assets;
+
+pub async fn serve(state: Arc<Admin>, shutdown: impl std::future::Future<Output = ()> + Send + 'static) {
+    let address = state
+        .snapshot
+        .load()
+        .config
+        .admin
+        .address
+        .clone();
+    let app = router(state.clone());
+    let listener = match tokio::net::TcpListener::bind(&address).await {
+        Ok(listener) => listener,
+        Err(error) => {
+            tracing::error!(%address, %error, "admin listener failed");
+            return;
+        }
+    };
+    tracing::info!(%address, "admin console listening");
+    migration::reconcile(state.clone()).await;
+    deployment::reconcile(state.clone()).await;
+    let service = app.into_make_service_with_connect_info::<SocketAddr>();
+    if let Err(error) = axum::serve(listener, service)
+        .with_graceful_shutdown(shutdown)
+        .await
+    {
+        tracing::error!(%error, "admin server stopped");
+    }
+}
+
+fn router(state: Arc<Admin>) -> Router {
+    let app = Router::new()
+        .route("/api/login", post(login))
+        .route("/api/logout", post(logout))
+        .route("/api/session", get(session))
+        .route("/api/overview", get(overview))
+        .route("/api/config", get(config_view))
+        .route("/api/config/validate", post(validate_only))
+        .route("/api/config/diff", post(diff_yaml))
+        .route("/api/config/apply", post(apply_body))
+        .route("/api/config/nginx", get(nginx_view))
+        .route("/api/config/nginx/validate", post(validate_nginx))
+        .route("/api/config/nginx/diff", post(diff_nginx))
+        .route("/api/config/nginx/apply", post(apply_nginx))
+        .route("/api/explain", post(explain_request))
+        .route("/api/history", get(history_list))
+        .route("/api/history/{id}/restore", post(history_restore))
+        .route("/api/routers/{name}", put(put_router).delete(delete_router))
+        .route("/api/services/{name}", put(put_service).delete(delete_service))
+        .route("/api/middlewares/{name}", put(put_middleware).delete(delete_middleware))
+        .route("/api/middlewares/{name}/purge", post(purge_middleware))
+        .route("/api/config/access-log", post(set_access_log))
+        .route("/api/config/traces", post(set_traces))
+        .route("/api/upgrade", post(upgrade_process))
+        .route("/api/entrypoints/{name}", put(put_entrypoint).delete(delete_entrypoint))
+        .route("/api/certificates", get(certificates).post(install_certificate))
+        .route("/api/certificates/{name}/renew", post(renew_certificate))
+        .route("/api/ca", get(local_ca))
+        .route("/api/logs", get(log_stream))
+        .route("/metrics", get(metrics));
+    let app = proc::routes(app);
+    let app = if state.cicd.is_active() { cicd::routes(app) } else { app };
+    host::routes(deployment::routes(migration::routes(workload::routes(app))))
+        .fallback(assets)
+        .layer(DefaultBodyLimit::max(64 * 1024 * 1024))
+        .layer(middleware::from_fn_with_state(state.clone(), require_session))
+        .with_state(state)
+}
+
+async fn require_session(
+    State(state): State<Arc<Admin>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    request: axum::extract::Request,
+    next: Next,
+) -> Response {
+    let path = request.uri().path().to_string();
+    if !state.cicd.is_active() && ["/api/pipelines", "/api/runs", "/api/contexts"]
+        .iter().any(|root| path == *root || path.strip_prefix(root).is_some_and(|tail| tail.starts_with('/')))
+    {
+        return (StatusCode::NOT_FOUND, Json(msg("pipelines are unavailable"))).into_response();
+    }
+    if path == "/api/login" || path == "/api/session" || (state.cicd.is_active() && cicd::is_public(&path)) || (!path.starts_with("/api") && path != "/metrics") {
+        return next.run(request).await;
+    }
+    if path == "/metrics" && is_loopback(&state) {
+        return next.run(request).await;
+    }
+    if session_token(&state, request.headers()).is_some() {
+        return next.run(request).await;
+    }
+    let _ = peer;
+    (StatusCode::UNAUTHORIZED, Json(msg("sign in required"))).into_response()
+}
+
+async fn login(
+    State(state): State<Arc<Admin>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Json(body): Json<LoginBody>,
+) -> Response {
+    let ip = peer.ip();
+    {
+        let lockouts = state.lockouts.lock().expect("lockouts");
+        if let Some(lock) = lockouts.get(&ip) {
+            if lock.until.is_some_and(|until| until > Instant::now()) {
+                return (StatusCode::TOO_MANY_REQUESTS, Json(msg("this address is locked for 5 minutes"))).into_response();
+            }
+        }
+    }
+    let ok = ct_eq(&body.user, &state.user) && ct_eq(&body.password, &state.password);
+    if !ok {
+        let mut lockouts = state.lockouts.lock().expect("lockouts");
+        let lock = lockouts.entry(ip).or_insert(Lock { fails: 0, until: None });
+        lock.fails += 1;
+        if lock.fails >= 5 {
+            lock.until = Some(Instant::now() + Duration::from_secs(5 * 60));
+            lock.fails = 0;
+        }
+        return (StatusCode::UNAUTHORIZED, Json(msg("unknown user or password"))).into_response();
+    }
+    state.lockouts.lock().expect("lockouts").remove(&ip);
+    let token = fresh_token();
+    state.sessions.lock().expect("sessions").insert(token.clone(), Instant::now() + Duration::from_secs(12 * 60 * 60));
+    let cookie = format!("pinghub_session={token}; HttpOnly; SameSite=Lax; Path=/");
+    (
+        StatusCode::OK,
+        [(header::SET_COOKIE, cookie)],
+        Json(SessionView { authenticated: true, user: state.user.clone(), cicd_enabled: state.cicd.is_active() }),
+    )
+        .into_response()
+}
+
+async fn logout(State(state): State<Arc<Admin>>, headers: HeaderMap) -> Response {
+    if let Some(token) = cookie(&headers, "pinghub_session") {
+        state.sessions.lock().expect("sessions").remove(&token);
+    }
+    let cookie = "pinghub_session=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0";
+    (StatusCode::OK, [(header::SET_COOKIE, cookie)], Json(msg("signed out"))).into_response()
+}
+
+async fn session(State(state): State<Arc<Admin>>, headers: HeaderMap) -> Json<SessionView> {
+    let authenticated = session_token(&state, &headers).is_some();
+    Json(SessionView {
+        cicd_enabled: authenticated && state.cicd.is_active(),
+        authenticated,
+        user: if authenticated { state.user.clone() } else { String::new() },
+    })
+}
+
+async fn overview(State(state): State<Arc<Admin>>) -> Response {
+    let mut cached = state.dashboard.lock().await;
+    if let Some((_, view)) = cached.as_ref().filter(|(time, _)| time.elapsed() < Duration::from_secs(2)) {
+        return Json(view.as_ref()).into_response();
+    }
+    let source = state.clone();
+    match tokio::task::spawn_blocking(move || dashboard(&source)).await {
+        Ok(next) => {
+            let next = Arc::new(next);
+            *cached = Some((Instant::now(), next.clone()));
+            Json(next.as_ref()).into_response()
+        }
+        Err(_) => (StatusCode::SERVICE_UNAVAILABLE, Json(msg("Telemetry sampling was interrupted."))).into_response(),
+    }
+}
+
+fn dashboard(state: &Admin) -> Dash {
+    let now = pinghub_acme::now_unix_public();
+    let certificates: Vec<CertHealth> = state.certs.list().into_iter().take(100).map(|record| {
+        let days_left = (record.not_after_unix - now) / 86_400;
+        let attention = days_left < 14 || record.status == "failed" || record.error.as_ref().is_some_and(|error| !error.is_empty());
+        CertHealth {
+            name: record.name,
+            days_left,
+            status: record.status,
+            error: record.error,
+            attention,
+        }
+    }).collect();
+    let mut metrics = state.metrics.overview();
+    let degraded = metrics.upstreams.iter().filter(|upstream| !upstream.healthy).count();
+    metrics.upstreams.truncate(100);
+    metrics.routers.truncate(32);
+    Dash {
+        metrics,
+        system: pinghub_host::system(),
+        certificates,
+        degraded,
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Dash {
+    #[serde(flatten)]
+    metrics: pinghub_observe::Overview,
+    system: pinghub_host::SystemSample,
+    certificates: Vec<CertHealth>,
+    degraded: usize,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CertHealth {
+    name: String,
+    days_left: i64,
+    status: String,
+    error: Option<String>,
+    attention: bool,
+}
+
+async fn explain_request(State(state): State<Arc<Admin>>, Json(body): Json<ExplainBody>) -> impl IntoResponse {
+    let snapshot = state.snapshot.load_full();
+    let host = pinghub_match::normalize_host(&body.host);
+    let path = if body.path.is_empty() { "/".to_string() } else { body.path.clone() };
+    let method = if body.method.is_empty() { "GET".to_string() } else { body.method.clone() };
+    let request = pinghub_match::Request {
+        host: &host,
+        path: &path,
+        method: &method,
+        query: "",
+        client_ip: std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+        headers: &[] as &[(String, String)],
+    };
+    let mut seen_winner = false;
+    let mut rows = Vec::new();
+    for router in &snapshot.routers {
+        let on_entry = body.entry_point.is_empty() || router.entry_points.iter().any(|name| name == &body.entry_point);
+        let matched = on_entry && pinghub_match::matches(&router.expr, &request);
+        let winner = matched && !seen_winner;
+        if winner {
+            seen_winner = true;
+        }
+        let rule = snapshot.config.http.routers.get(router.name.as_ref()).map(|item| item.rule.clone()).unwrap_or_default();
+        rows.push(ExplainRow {
+            name: router.name.to_string(),
+            rule,
+            service: router.service.to_string(),
+            entry_points: router.entry_points.clone(),
+            on_entry,
+            matched,
+            winner,
+            clauses: pinghub_match::explain(&router.expr, &request)
+                .into_iter()
+                .map(|clause| ExplainClause { text: clause.text, matched: clause.matched })
+                .collect(),
+        });
+    }
+    Json(ExplainView { winner: rows.iter().find(|row| row.winner).map(|row| row.name.clone()), routers: rows })
+}
+
+async fn config_view(State(state): State<Arc<Admin>>) -> Json<ConfigView> {
+    Json(view(&state))
+}
+
+async fn validate_only(Json(body): Json<YamlBody>) -> Response {
+    match load_yaml(&body.yaml) {
+        Ok(_) => Json(ValidateView { ok: true, errors: Vec::new() }).into_response(),
+        Err(errors) => (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(ValidateView { ok: false, errors: field_errors(errors) }),
+        )
+            .into_response(),
+    }
+}
+
+async fn diff_yaml(State(state): State<Arc<Admin>>, Json(body): Json<YamlBody>) -> Response {
+    let mut next = match load_yaml(&body.yaml) {
+        Ok(config) => config,
+        Err(errors) => return (StatusCode::UNPROCESSABLE_ENTITY, Json(ValidateView { ok: false, errors: field_errors(errors) })).into_response(),
+    };
+    let current = state.snapshot.load().config.clone();
+    restore_secrets(&mut next, &current);
+    Json(pinghub_config::diff_configs(&current, &next)).into_response()
+}
+
+async fn diff_nginx(State(state): State<Arc<Admin>>, Json(body): Json<NginxBody>) -> Response {
+    let mut next = match pinghub_config::from_nginx(&body.nginx) {
+        Ok(config) => config,
+        Err(error) => return (StatusCode::UNPROCESSABLE_ENTITY, Json(msg(error))).into_response(),
+    };
+    let current = state.snapshot.load().config.clone();
+    restore_secrets(&mut next, &current);
+    Json(pinghub_config::diff_configs(&current, &next)).into_response()
+}
+
+async fn nginx_view(State(state): State<Arc<Admin>>) -> impl IntoResponse {
+    let mut config = state.snapshot.load().config.clone();
+    for middleware in config.http.middlewares.values_mut() {
+        *middleware = middleware.redacted();
+    }
+    Json(NginxView { nginx: pinghub_config::to_nginx(&config) })
+}
+
+async fn validate_nginx(Json(body): Json<NginxBody>) -> Response {
+    match pinghub_config::from_nginx(&body.nginx) {
+        Ok(_) => Json(ValidateView { ok: true, errors: Vec::new() }).into_response(),
+        Err(error) => (StatusCode::UNPROCESSABLE_ENTITY, Json(msg(error))).into_response(),
+    }
+}
+
+async fn apply_nginx(State(state): State<Arc<Admin>>, Json(body): Json<NginxBody>) -> Response {
+    let old = state.snapshot.load().config.clone();
+    let mut config = match pinghub_config::from_nginx(&body.nginx) {
+        Ok(config) => config,
+        Err(error) => return (StatusCode::UNPROCESSABLE_ENTITY, Json(msg(error))).into_response(),
+    };
+    restore_secrets(&mut config, &old);
+    commit(&state, config).await
+}
+
+async fn apply_body(State(state): State<Arc<Admin>>, Json(body): Json<YamlBody>) -> Response {
+    let old = state.snapshot.load().config.clone();
+    let mut config = match load_yaml(&body.yaml) {
+        Ok(config) => config,
+        Err(errors) => return errors_response(errors),
+    };
+    restore_secrets(&mut config, &old);
+    commit(&state, config).await
+}
+
+async fn history_list(State(state): State<Arc<Admin>>) -> Response {
+    match state.history.list() {
+        Ok(items) => Json(items).into_response(),
+        Err(error) => (StatusCode::INTERNAL_SERVER_ERROR, Json(msg(error.to_string()))).into_response(),
+    }
+}
+
+async fn history_restore(State(state): State<Arc<Admin>>, Path(id): Path<u64>) -> Response {
+    let yaml = match state.history.load_yaml(id) {
+        Ok(Some(yaml)) => yaml,
+        Ok(None) => return (StatusCode::NOT_FOUND, Json(msg("snapshot not found"))).into_response(),
+        Err(error) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(msg(error.to_string()))).into_response(),
+    };
+    let old = state.snapshot.load().config.clone();
+    let mut config = match load_yaml(&yaml) {
+        Ok(config) => config,
+        Err(errors) => return errors_response(errors),
+    };
+    restore_secrets(&mut config, &old);
+    commit(&state, config).await
+}
+
+async fn put_router(State(state): State<Arc<Admin>>, Path(name): Path<String>, Json(body): Json<RouteSpec>) -> Response {
+    mutate(&state, |config| {
+        config.http.routers.insert(name, body);
+    })
+    .await
+}
+
+async fn delete_router(State(state): State<Arc<Admin>>, Path(name): Path<String>) -> Response {
+    mutate(&state, |config| {
+        config.http.routers.remove(&name);
+    })
+    .await
+}
+
+async fn put_service(State(state): State<Arc<Admin>>, Path(name): Path<String>, Json(body): Json<Service>) -> Response {
+    mutate(&state, |config| {
+        config.http.services.insert(name, body);
+    })
+    .await
+}
+
+async fn delete_service(State(state): State<Arc<Admin>>, Path(name): Path<String>) -> Response {
+    mutate(&state, |config| {
+        config.http.services.remove(&name);
+    })
+    .await
+}
+
+async fn put_middleware(State(state): State<Arc<Admin>>, Path(name): Path<String>, Json(body): Json<Middleware>) -> Response {
+    mutate(&state, |config| {
+        config.http.middlewares.insert(name, body);
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+struct AccessLogBody {
+    enabled: bool,
+}
+
+#[derive(Deserialize)]
+struct TracesBody {
+    endpoint: String,
+}
+
+async fn upgrade_process(State(state): State<Arc<Admin>>) -> Response {
+    let Some(handoff) = state.handoff.clone() else {
+        return (StatusCode::NOT_IMPLEMENTED, Json(msg("this build cannot hand listeners to a new process"))).into_response();
+    };
+    let joined = tokio::task::spawn_blocking(move || handoff()).await;
+    match joined {
+        Ok(Ok(detail)) => Json(msg(detail)).into_response(),
+        Ok(Err(error)) => (StatusCode::INTERNAL_SERVER_ERROR, Json(msg(error))).into_response(),
+        Err(error) => (StatusCode::INTERNAL_SERVER_ERROR, Json(msg(error.to_string()))).into_response(),
+    }
+}
+
+async fn set_traces(State(state): State<Arc<Admin>>, Json(body): Json<TracesBody>) -> Response {
+    let endpoint = body.endpoint;
+    mutate(&state, move |config| {
+        config.observe.traces = endpoint;
+    })
+    .await
+}
+
+async fn set_access_log(State(state): State<Arc<Admin>>, Json(body): Json<AccessLogBody>) -> Response {
+    let enabled = body.enabled;
+    mutate(&state, move |config| {
+        config.observe.access_log = enabled;
+    })
+    .await
+}
+
+#[derive(Deserialize, Default)]
+struct PurgeBody {
+    #[serde(default)]
+    host: String,
+    #[serde(default)]
+    path: String,
+}
+
+async fn purge_middleware(
+    State(state): State<Arc<Admin>>,
+    Path(name): Path<String>,
+    body: Option<Json<PurgeBody>>,
+) -> Response {
+    let cached = state.snapshot.load().config.http.middlewares.get(&name).cloned();
+    let Some(middleware) = cached else {
+        return (StatusCode::NOT_FOUND, Json(msg("unknown middleware"))).into_response();
+    };
+    if !matches!(middleware, Middleware::ResponseCache { .. }) {
+        return (StatusCode::UNPROCESSABLE_ENTITY, Json(msg("only a response cache can be purged"))).into_response();
+    }
+    let spec = body.map(|json| json.0).unwrap_or_default();
+    let host = if spec.host.is_empty() {
+        String::new()
+    } else {
+        pinghub_match::normalize_host(&spec.host)
+    };
+    let removed = state.chain.cache.purge(&host, &spec.path);
+    Json(serde_json::json!({ "removed": removed })).into_response()
+}
+
+async fn delete_middleware(State(state): State<Arc<Admin>>, Path(name): Path<String>) -> Response {
+    mutate(&state, |config| {
+        config.http.middlewares.remove(&name);
+    })
+    .await
+}
+
+async fn put_entrypoint(State(state): State<Arc<Admin>>, Path(name): Path<String>, Json(body): Json<EntryPoint>) -> Response {
+    mutate(&state, |config| {
+        config.entry_points.insert(name, body);
+    })
+    .await
+}
+
+async fn delete_entrypoint(State(state): State<Arc<Admin>>, Path(name): Path<String>) -> Response {
+    mutate(&state, |config| {
+        config.entry_points.remove(&name);
+    })
+    .await
+}
+
+async fn certificates(State(state): State<Arc<Admin>>) -> impl IntoResponse {
+    let records: Vec<_> = state.certs.list().into_iter().map(|record| record.public_view()).collect();
+    Json(records)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ProvidedBody {
+    name: String,
+    cert_pem: String,
+    key_pem: String,
+}
+
+async fn install_certificate(State(state): State<Arc<Admin>>, Json(body): Json<ProvidedBody>) -> Response {
+    let record = match import_provided(&body.name, &body.cert_pem, &body.key_pem) {
+        Ok(record) => record,
+        Err(error) => return (StatusCode::BAD_REQUEST, Json(msg(error.to_string()))).into_response(),
+    };
+    let name = record.name.clone();
+    state.certs.clear_renew(&name);
+    state.certs.put(record);
+    (state.publish)();
+    Json(state.certs.list().into_iter().map(|record| record.public_view()).collect::<Vec<_>>()).into_response()
+}
+
+async fn renew_certificate(State(state): State<Arc<Admin>>, Path(name): Path<String>) -> Response {
+    if state.certs.get(&name).is_some_and(|record| record.issuer == PROVIDED_ISSUER) {
+        return (
+            StatusCode::CONFLICT,
+            Json(msg("this certificate was installed by you. Upload a new certificate and key to replace it.")),
+        )
+            .into_response();
+    }
+    state.certs.request_renew(&name);
+    let snapshot = state.snapshot.load_full();
+    let certs = state.certs.clone();
+    let challenges = state.challenges.clone();
+    let publish = state.publish.clone();
+    tokio::spawn(async move {
+        reconcile(&snapshot, &certs, &challenges, false).await;
+        publish();
+    });
+    Json(msg("renewal started")).into_response()
+}
+
+async fn local_ca(State(state): State<Arc<Admin>>) -> Response {
+    match ca_pem(&state.certs) {
+        Ok(pem) => (
+            StatusCode::OK,
+            [
+                (header::CONTENT_TYPE, "application/x-pem-file"),
+                (header::CONTENT_DISPOSITION, "attachment; filename=\"pinghub-local-ca.pem\""),
+            ],
+            pem,
+        )
+            .into_response(),
+        Err(error) => (StatusCode::NOT_FOUND, Json(msg(error.to_string()))).into_response(),
+    }
+}
+
+async fn log_stream(State(state): State<Arc<Admin>>) -> Sse<impl tokio_stream::Stream<Item = Result<Event, std::convert::Infallible>>> {
+    let stream = BroadcastStream::new(state.logs.subscribe()).filter_map(|item| match item {
+        Ok(event) => serde_json::to_string(&event).ok().map(|data| Ok(Event::default().data(data))),
+        Err(_) => None,
+    });
+    Sse::new(stream).keep_alive(KeepAlive::default())
+}
+
+async fn metrics(State(state): State<Arc<Admin>>) -> impl IntoResponse {
+    ([(header::CONTENT_TYPE, "text/plain; version=0.0.4")], state.metrics.prometheus())
+}
+
+async fn assets(uri: axum::http::Uri) -> Response {
+    if uri.path() == "/api" || uri.path().starts_with("/api/") {
+        return (StatusCode::NOT_FOUND, Json(msg("endpoint not found"))).into_response();
+    }
+    let path = uri.path().trim_start_matches('/');
+    let path = if path.is_empty() { "index.html" } else { path };
+    if let Some(file) = Assets::get(path) {
+        return (
+            [(header::CONTENT_TYPE, content_type(path))],
+            file.data.into_owned(),
+        )
+            .into_response();
+    }
+    if let Some(file) = Assets::get("index.html") {
+        return (
+            [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
+            file.data.into_owned(),
+        )
+            .into_response();
+    }
+    (StatusCode::NOT_FOUND, "console is not built").into_response()
+}
+
+pub(crate) async fn mutate(state: &Arc<Admin>, change: impl FnOnce(&mut Config)) -> Response {
+    let _guard = state.write.lock().await;
+    let mut config = state.snapshot.load().config.clone();
+    let old = config.clone();
+    change(&mut config);
+    restore_secrets(&mut config, &old);
+    commit_locked(state, config).await
+}
+
+async fn commit(state: &Arc<Admin>, mut config: Config) -> Response {
+    let _guard = state.write.lock().await;
+    let latest = state.snapshot.load().config.clone();
+    restore_secrets(&mut config, &latest);
+    commit_locked(state, config).await
+}
+
+async fn commit_locked(state: &Arc<Admin>, config: Config) -> Response {
+    let version = state.snapshot.load().version + 1;
+    let checked = match tokio::task::spawn_blocking(move || checked_config(config)).await {
+        Ok(checked) => checked,
+        Err(_) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(msg("config check was interrupted"))).into_response(),
+    };
+    let (yaml, config) = match checked {
+        Ok(ready) => ready,
+        Err(CheckError::Yaml(error)) => return (StatusCode::UNPROCESSABLE_ENTITY, Json(msg(error))).into_response(),
+        Err(CheckError::Invalid(errors)) => return errors_response(errors),
+    };
+    let compiled = compile(&config, version);
+    let install = match &state.stage_listeners {
+        Some(stage) => match stage(&compiled) {
+            Ok(install) => Some(install),
+            Err(error) => return (StatusCode::CONFLICT, Json(msg(error))).into_response(),
+        },
+        None => None,
+    };
+    let history = state.history.clone();
+    let saved = match tokio::task::spawn_blocking(move || history.record(&yaml, &config)).await {
+        Ok(saved) => saved,
+        Err(_) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(msg("config compile was interrupted"))).into_response(),
+    };
+    if let Err(error) = saved {
+        return (StatusCode::INTERNAL_SERVER_ERROR, Json(msg(error.to_string()))).into_response();
+    }
+    if let Some(install) = install {
+        install();
+    }
+    let observe = &compiled.config.observe;
+    retain_applied(&state.metrics, &compiled);
+    if let Some(prepare) = &state.prepare_tls {
+        prepare(&compiled);
+    }
+    state.logs.set_enabled(observe.access_log);
+    state.metrics.set_inspector(observe.request_inspector);
+    state.traces.set_endpoint(&observe.traces);
+    let _ = state.traces.set_ca_pem(&observe.traces_ca_pem);
+    state.snapshot.store(Arc::new(compiled));
+    let generation = state.applied.borrow().wrapping_add(1);
+    let _ = state.applied.send(generation);
+    let snapshot = state.snapshot.load_full();
+    let certs = state.certs.clone();
+    let challenges = state.challenges.clone();
+    let publish = state.publish.clone();
+    tokio::spawn(async move {
+        reconcile(&snapshot, &certs, &challenges, false).await;
+        publish();
+    });
+    Json(view(state)).into_response()
+}
+
+enum CheckError {
+    Yaml(String),
+    Invalid(Vec<ValidationError>),
+}
+
+/// Encode and validate away from the accept loop.
+fn checked_config(config: Config) -> Result<(String, Config), CheckError> {
+    let yaml = serde_yaml::to_string(&config).map_err(|error| CheckError::Yaml(error.to_string()))?;
+    load_yaml(&yaml).map_err(CheckError::Invalid)?;
+    Ok((yaml, config))
+}
+
+fn retain_applied(metrics: &Metrics, snapshot: &pinghub_config::CompiledSnapshot) {
+    let mut routers = HashSet::new();
+    for router in &snapshot.routers {
+        routers.insert(router.name.to_string());
+    }
+    metrics.retain_routers(&routers);
+    let mut live = HashSet::new();
+    for service in snapshot.services.values() {
+        for server in &service.servers {
+            live.insert(server.url.clone());
+        }
+    }
+    metrics.retain_upstreams(&live);
+}
+
+fn view(state: &Admin) -> ConfigView {
+    let snapshot = state.snapshot.load();
+    let redacted = redact(&snapshot.config);
+    let yaml = serde_yaml::to_string(&redacted).unwrap_or_default();
+    ConfigView {
+        version: snapshot.version,
+        yaml,
+        config: redacted,
+        warnings: listen_warnings(&state.bound.load(), &snapshot.config),
+    }
+}
+
+fn listen_warnings(bound: &[BoundListener], config: &Config) -> Vec<String> {
+    let mut warnings = Vec::new();
+    for (name, entry) in &config.entry_points {
+        if entry.tcp.is_some() {
+            continue;
+        }
+        let tls = entry.http.tls.is_some();
+        let live = bound.iter().any(|item| item.address == entry.address && item.tls == tls);
+        if !live {
+            warnings.push(format!(
+                "entrypoint `{name}` on {} is waiting to bind",
+                entry.address
+            ));
+        }
+    }
+    for item in bound {
+        let still = config.entry_points.values().any(|entry| {
+            entry.tcp.is_none() && entry.address == item.address && entry.http.tls.is_some() == item.tls
+        });
+        if !still {
+            warnings.push(format!("{} is closing", item.address));
+        }
+    }
+    warnings
+}
+
+fn restore_secrets(config: &mut Config, previous: &Config) {
+    for (name, middleware) in config.http.middlewares.iter_mut() {
+        let Middleware::BasicAuth { basic_auth } = middleware else {
+            continue;
+        };
+        let Some(Middleware::BasicAuth { basic_auth: stored }) = previous.http.middlewares.get(name) else {
+            continue;
+        };
+        for user in basic_auth.users.iter_mut() {
+            let Some((id, secret)) = user.split_once(':') else {
+                continue;
+            };
+            if secret != "***" {
+                continue;
+            }
+            if let Some(found) = stored.users.iter().find(|item| item.split_once(':').is_some_and(|(stored_id, _)| stored_id == id)) {
+                *user = found.clone();
+            }
+        }
+    }
+    for (name, middleware) in config.http.middlewares.iter_mut() {
+        let Middleware::ApiKey { api_key } = middleware else {
+            continue;
+        };
+        let Some(Middleware::ApiKey { api_key: stored }) = previous.http.middlewares.get(name) else {
+            continue;
+        };
+        for key in api_key.keys.iter_mut() {
+            let Some((prefix, secret)) = key.split_once(':') else {
+                continue;
+            };
+            if secret != "***" {
+                continue;
+            }
+            if let Some(found) = stored.keys.iter().find(|item| item.starts_with(prefix)) {
+                *key = found.clone();
+            }
+        }
+    }
+    for (name, service) in config.http.services.iter_mut() {
+        let Some(tls) = &mut service.load_balancer.tls else { continue };
+        if tls.key_pem != "***" {
+            continue;
+        }
+        let Some(stored) = previous.http.services.get(name).and_then(|item| item.load_balancer.tls.as_ref()) else {
+            continue;
+        };
+        tls.key_pem = stored.key_pem.clone();
+    }
+}
+
+fn session_token(state: &Admin, headers: &HeaderMap) -> Option<String> {
+    let token = cookie(headers, "pinghub_session")?;
+    let mut sessions = state.sessions.lock().expect("sessions");
+    let expires = sessions.get(&token).copied()?;
+    if expires < Instant::now() {
+        sessions.remove(&token);
+        return None;
+    }
+    Some(token)
+}
+
+fn cookie(headers: &HeaderMap, name: &str) -> Option<String> {
+    let raw = headers.get(header::COOKIE)?.to_str().ok()?;
+    for part in raw.split(';') {
+        let (key, value) = part.trim().split_once('=')?;
+        if key == name {
+            return Some(value.to_string());
+        }
+    }
+    None
+}
+
+fn is_loopback(state: &Admin) -> bool {
+    state
+        .snapshot
+        .load()
+        .config
+        .admin
+        .address
+        .parse::<SocketAddr>()
+        .is_ok_and(|addr| addr.ip().is_loopback())
+}
+
+fn ct_eq(left: &str, right: &str) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    left.as_bytes().ct_eq(right.as_bytes()).into()
+}
+
+fn fresh_token() -> String {
+    let mut bytes = [0u8; 32];
+    let _ = getrandom::getrandom(&mut bytes);
+    if bytes.iter().all(|byte| *byte == 0) {
+        let tick = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+        bytes.copy_from_slice(&sha2::Sha256::digest(tick.to_le_bytes()));
+    }
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn field_errors(errors: Vec<ValidationError>) -> Vec<FieldError> {
+    errors
+        .into_iter()
+        .map(|error| FieldError { path: error.path, message: error.message })
+        .collect()
+}
+
+fn errors_response(errors: Vec<ValidationError>) -> Response {
+    (
+        StatusCode::UNPROCESSABLE_ENTITY,
+        Json(ValidateView { ok: false, errors: field_errors(errors) }),
+    )
+        .into_response()
+}
+
+fn msg(message: impl Into<String>) -> Message {
+    Message { message: message.into() }
+}
+
+fn content_type(path: &str) -> &'static str {
+    if path.ends_with(".js") {
+        "text/javascript; charset=utf-8"
+    } else if path.ends_with(".css") {
+        "text/css; charset=utf-8"
+    } else if path.ends_with(".svg") {
+        "image/svg+xml"
+    } else if path.ends_with(".woff2") {
+        "font/woff2"
+    } else if path.ends_with(".png") {
+        "image/png"
+    } else if path.ends_with(".json") {
+        "application/json"
+    } else {
+        "text/html; charset=utf-8"
+    }
+}
+
+#[derive(Deserialize)]
+struct LoginBody {
+    user: String,
+    password: String,
+}
+
+#[derive(Deserialize)]
+struct YamlBody {
+    yaml: String,
+}
+
+#[derive(serde::Deserialize)]
+struct NginxBody {
+    nginx: String,
+}
+
+#[derive(serde::Serialize)]
+struct NginxView {
+    nginx: String,
+}
+
+#[derive(serde::Deserialize)]
+struct ExplainBody {
+    #[serde(default)]
+    method: String,
+    host: String,
+    #[serde(default)]
+    path: String,
+    #[serde(default)]
+    entry_point: String,
+}
+
+#[derive(serde::Serialize)]
+struct ExplainView {
+    winner: Option<String>,
+    routers: Vec<ExplainRow>,
+}
+
+#[derive(serde::Serialize)]
+struct ExplainRow {
+    name: String,
+    rule: String,
+    service: String,
+    entry_points: Vec<String>,
+    on_entry: bool,
+    matched: bool,
+    winner: bool,
+    clauses: Vec<ExplainClause>,
+}
+
+#[derive(serde::Serialize)]
+struct ExplainClause {
+    text: String,
+    matched: bool,
+}
+
+#[derive(Serialize)]
+struct SessionView {
+    #[serde(rename = "cicdEnabled")]
+    cicd_enabled: bool,
+    authenticated: bool,
+    user: String,
+}
+
+#[derive(Serialize)]
+struct Message {
+    message: String,
+}
+
+#[derive(Serialize)]
+struct FieldError {
+    path: String,
+    message: String,
+}
+
+#[derive(Serialize)]
+struct ValidateView {
+    ok: bool,
+    errors: Vec<FieldError>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ConfigView {
+    version: u64,
+    yaml: String,
+    config: Config,
+    warnings: Vec<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pinghub_config::BasicAuth;
+
+    #[test]
+    fn redacted_basic_auth_keeps_the_stored_password() {
+        let mut previous = Config::default();
+        previous.http.middlewares.insert(
+            "auth".into(),
+            Middleware::BasicAuth {
+                basic_auth: BasicAuth { users: vec!["ada:secret".into()] },
+            },
+        );
+        let mut next = previous.clone();
+        if let Middleware::BasicAuth { basic_auth } = next.http.middlewares.get_mut("auth").unwrap() {
+            basic_auth.users = vec!["ada:***".into(), "bea:new".into()];
+        }
+        restore_secrets(&mut next, &previous);
+        let Middleware::BasicAuth { basic_auth } = &next.http.middlewares["auth"] else {
+            panic!("auth middleware");
+        };
+        assert_eq!(basic_auth.users, vec!["ada:secret".to_string(), "bea:new".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn two_config_edits_both_stick() {
+        let root = std::env::temp_dir().join(format!("pinghub-admin-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let snapshot = Arc::new(arc_swap::ArcSwap::from_pointee(compile(&Config::default(), 1)));
+        let (traces, _) = TraceHub::open();
+        let admin = Arc::new(Admin::new(
+            snapshot,
+            Arc::new(HistoryStore::new(root.join("history"))),
+            Arc::new(CertStore::open(root.join("certs")).unwrap()),
+            Arc::new(ChallengeStore::new()),
+            Arc::new(Metrics::new()),
+            Arc::new(LogHub::new()),
+            traces,
+            Arc::new(ChainEnv::new()),
+            "admin".into(),
+            "secret".into(),
+            Arc::new(arc_swap::ArcSwap::from_pointee(Vec::new())),
+            Arc::new(|| {}),
+            pinghub_supervisor::Supervisor::open(root.join("run")).unwrap(),
+            Host::open(root.join("host"), "127.0.0.1:9").unwrap(),
+        ));
+        let left = admin.clone();
+        let right = admin.clone();
+        let (first, second) = tokio::join!(
+            mutate(&left, |config| config.observe.access_log = true),
+            mutate(&right, |config| config.observe.traces = "http://127.0.0.1:9/v1/traces".into()),
+        );
+        assert_eq!(first.status(), StatusCode::OK);
+        assert_eq!(second.status(), StatusCode::OK);
+        let saved = admin.snapshot.load();
+        assert!(saved.config.observe.access_log);
+        assert_eq!(saved.config.observe.traces, "http://127.0.0.1:9/v1/traces");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn a_removed_route_leaves_the_overview_when_config_is_applied() {
+        let root = std::env::temp_dir().join(format!("pinghub-admin-retain-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let snapshot = Arc::new(arc_swap::ArcSwap::from_pointee(compile(&Config::default(), 1)));
+        let (traces, _) = TraceHub::open();
+        let metrics = Arc::new(Metrics::new());
+        metrics.record_io("app", 200, 1, 0, 0);
+        metrics.record_io("gone", 200, 1, 0, 0);
+        metrics.set_upstream(pinghub_observe::UpstreamStat {
+            service: "app".into(),
+            url: "http://127.0.0.1:3000".into(),
+            healthy: true,
+            in_flight: 1,
+            fails: 0,
+        });
+        metrics.set_upstream(pinghub_observe::UpstreamStat {
+            service: "old".into(),
+            url: "http://old".into(),
+            healthy: true,
+            in_flight: 0,
+            fails: 0,
+        });
+        let admin = Arc::new(Admin::new(
+            snapshot,
+            Arc::new(HistoryStore::new(root.join("history"))),
+            Arc::new(CertStore::open(root.join("certs")).unwrap()),
+            Arc::new(ChallengeStore::new()),
+            metrics,
+            Arc::new(LogHub::new()),
+            traces,
+            Arc::new(ChainEnv::new()),
+            "admin".into(),
+            "secret".into(),
+            Arc::new(arc_swap::ArcSwap::from_pointee(Vec::new())),
+            Arc::new(|| {}),
+            pinghub_supervisor::Supervisor::open(root.join("run")).unwrap(),
+            Host::open(root.join("host"), "127.0.0.1:9").unwrap(),
+        ));
+        let config = load_yaml(
+            r#"
+entryPoints:
+  web:
+    address: ":8080"
+http:
+  routers:
+    app:
+      rule: Host(`localhost`)
+      entryPoints: [web]
+      service: app
+  services:
+    app:
+      loadBalancer:
+        servers:
+          - url: http://127.0.0.1:3000
+"#,
+        )
+        .expect("config");
+        let response = commit(&admin, config).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let overview = admin.metrics.overview();
+        let names: Vec<_> = overview.routers.into_iter().map(|router| router.name).collect();
+        assert_eq!(names, vec!["app".to_string()]);
+        assert_eq!(overview.upstreams.len(), 1);
+        assert_eq!(overview.upstreams[0].url, "http://127.0.0.1:3000");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}

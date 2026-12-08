@@ -1,0 +1,1144 @@
+//! In-process workflow runner. The proxy never waits on it.
+
+use std::collections::{BTreeMap, HashMap};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use chrono::{DateTime, Local};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use subtle::ConstantTimeEq;
+use tokio::sync::Notify;
+
+use crate::cron::{self, Cron};
+use crate::exec::{self, End, StepMark};
+use crate::junit::Counts;
+use crate::model::{
+    default_timeout, merge_env, merge_pipeline, redact_context, redact_pipeline, starter, validate_name, valid_branch, Catalog, Context, Job, JobKind, Pipeline, Source, Step, Trigger,
+};
+
+pub(crate) struct Launch {
+    pub run_id: String,
+    pub job: String,
+    pub pipeline: String,
+    pub steps: Vec<Step>,
+    pub workspace: PathBuf,
+    pub handoff: PathBuf,
+    pub log_path: PathBuf,
+    pub artifact_root: PathBuf,
+    pub cache_root: PathBuf,
+    pub env: BTreeMap<String, String>,
+    pub timeout: Duration,
+    pub source: Source,
+    pub branch: String,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Status {
+    Queued,
+    Running,
+    Success,
+    Failed,
+    Canceled,
+    Interrupted,
+    Holding,
+    Blocked,
+    Skipped,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StoredRun {
+    pub id: String,
+    pub pipeline: String,
+    pub workflow: String,
+    pub status: Status,
+    pub branch: String,
+    pub created_unix: u64,
+    pub jobs: Vec<StoredJob>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub promotion: Option<StoredPromotion>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StoredJob {
+    pub name: String,
+    pub status: Status,
+    #[serde(default)]
+    pub requires: Vec<String>,
+    pub kind: JobKind,
+    pub timeout_secs: u64,
+    pub steps: Vec<StoredStep>,
+    #[serde(default)]
+    pub tests: Counts,
+    #[serde(default)]
+    pub artifacts: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StoredStep {
+    pub step: Step,
+    pub status: Status,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StoredPromotion {
+    pub project: String,
+    pub service: String,
+    pub applied: bool,
+    #[serde(default)]
+    pub attempting: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub error: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PipelineSummary {
+    pub name: String,
+    pub description: String,
+    pub source: String,
+    pub detail: String,
+    pub latest: Option<RunSummary>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunSummary {
+    pub id: String,
+    pub pipeline: String,
+    pub workflow: String,
+    pub status: Status,
+    pub branch: String,
+    pub created_unix: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContextView {
+    pub name: String,
+    pub env: BTreeMap<String, String>,
+}
+
+type Promoter = Arc<dyn Fn(&str, &str) -> Result<(), String> + Send + Sync>;
+
+struct State {
+    catalog: Catalog,
+    runs: Vec<StoredRun>,
+    next_id: u64,
+    schedule_mark: BTreeMap<String, String>,
+}
+
+struct Inner {
+    active: bool,
+    root: PathBuf,
+    state: Mutex<State>,
+    notify: Notify,
+    pids: Mutex<HashMap<(String, String), u32>>,
+    promoter: Mutex<Option<Promoter>>,
+}
+
+#[derive(Clone)]
+pub struct Hub {
+    inner: Arc<Inner>,
+}
+
+impl Hub {
+    pub fn inactive() -> Self {
+        Self::from_parts(PathBuf::new(), false, State { catalog: Catalog::default(), runs: Vec::new(), next_id: 1, schedule_mark: BTreeMap::new() })
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.inner.active
+    }
+
+    pub fn open(root: impl Into<PathBuf>) -> Result<Self, String> {
+        let root = root.into();
+        for dir in ["cicd/runs", "cicd/logs", "cicd/caches", "cicd/artifacts", "cicd/workspaces"] {
+            fs::create_dir_all(root.join(dir)).map_err(|error| error.to_string())?;
+        }
+        let catalog = load_catalog(&root)?;
+        let mut runs = load_runs(&root);
+        for run in &mut runs {
+            let lost_worker = run.jobs.iter().any(|j| j.status == Status::Running);
+            let uncertain = run.promotion.as_ref().is_some_and(|p| p.attempting && !p.applied);
+            if lost_worker || uncertain {
+                run.status = Status::Interrupted;
+                if let Some(promotion) = run.promotion.as_mut().filter(|p| p.attempting) {
+                    promotion.attempting = false;
+                    promotion.error = "Promotion was interrupted. Verify the deployment before rerunning.".into();
+                }
+                settle(run);
+                save_run(&root, run)?;
+            }
+        }
+        let next_id = runs.iter().filter_map(|run| run.id.strip_prefix('r')?.parse::<u64>().ok()).max().unwrap_or(0) + 1;
+        let next_id = fs::read_to_string(root.join("cicd/next-run-id")).ok()
+            .and_then(|value| value.trim().parse::<u64>().ok()).unwrap_or(1).max(next_id);
+        atomic_write(&root.join("cicd/next-run-id"), next_id.to_string().as_bytes())?;
+        prune_disk(&root, &mut runs);
+        let schedule_mark = load_schedule(&root);
+        Ok(Self::from_parts(root, true, State { catalog, runs, next_id, schedule_mark }))
+    }
+
+    fn from_parts(root: PathBuf, active: bool, state: State) -> Self {
+        Self {
+            inner: Arc::new(Inner {
+                active,
+                root,
+                state: Mutex::new(state),
+                notify: Notify::new(),
+                pids: Mutex::new(HashMap::new()),
+                promoter: Mutex::new(None),
+            }),
+        }
+    }
+
+    pub fn set_promoter(&self, promoter: Promoter) {
+        *self.inner.promoter.lock().expect("cicd promoter") = Some(promoter);
+    }
+
+    pub async fn serve(&self, shutdown: impl std::future::Future<Output = ()> + Send) {
+        if !self.inner.active {
+            return;
+        }
+        tokio::pin!(shutdown);
+        loop {
+            self.spawn_ready(Local::now());
+            tokio::select! {
+                _ = &mut shutdown => {
+                    self.interrupt();
+                    break;
+                }
+                _ = self.inner.notify.notified() => {}
+                _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+            }
+        }
+    }
+
+    pub async fn drive(&self) {
+        for _ in 0..40 {
+            let launches = self.prepare(Local::now());
+            if launches.is_empty() && !self.has_running() {
+                return;
+            }
+            let mut tasks = Vec::new();
+            for launch in launches {
+                let hub = self.clone();
+                tasks.push(tokio::spawn(async move { exec::execute(&hub, launch).await }));
+            }
+            if tasks.is_empty() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                continue;
+            }
+            for task in tasks {
+                let _ = task.await;
+            }
+        }
+    }
+
+    pub fn schedule_at(&self, when: DateTime<Local>) -> usize {
+        let Ok(mut state) = self.lock() else { return 0 };
+        let added = schedule_locked(&mut state, when);
+        let _ = persist(&self.inner.root, &state);
+        added
+    }
+
+    pub fn list(&self) -> Vec<PipelineSummary> {
+        let Ok(state) = self.lock() else { return Vec::new() };
+        state
+            .catalog
+            .pipelines
+            .iter()
+            .map(|(name, pipeline)| PipelineSummary {
+                name: name.clone(),
+                description: pipeline.description.clone(),
+                source: match &pipeline.source {
+                    Source::Git { .. } => "git".into(),
+                    Source::Path { .. } => "path".into(),
+                },
+                detail: match &pipeline.source {
+                    Source::Git { url, branch } => format!("{url} {branch}"),
+                    Source::Path { path } => path.clone(),
+                },
+                latest: state.runs.iter().rev().find(|run| &run.pipeline == name).map(summary_of),
+            })
+            .collect()
+    }
+
+    pub fn pipeline_yaml(&self, name: &str) -> Result<String, String> {
+        let state = self.lock()?;
+        let pipeline = state.catalog.pipelines.get(name).ok_or_else(|| "pipeline not found".to_string())?;
+        serde_yaml::to_string(&redact_pipeline(pipeline)).map_err(|error| error.to_string())
+    }
+
+    pub fn save_pipeline_yaml(&self, name: &str, yaml: &str) -> Result<(), String> {
+        validate_name(name)?;
+        let incoming: Pipeline = serde_yaml::from_str(yaml).map_err(|error| error.to_string())?;
+        let mut state = self.lock()?;
+        let previous = state.catalog.pipelines.get(name).cloned();
+        let pipeline = merge_pipeline(previous.as_ref(), incoming)?;
+        if !pipeline.context.is_empty() && !state.catalog.contexts.contains_key(&pipeline.context) {
+            return Err(format!("context `{}` is missing", pipeline.context));
+        }
+        state.catalog.pipelines.insert(name.to_string(), pipeline);
+        save_catalog(&self.inner.root, &state.catalog)
+    }
+
+    pub fn delete_pipeline(&self, name: &str) -> Result<(), String> {
+        let mut state = self.lock()?;
+        if state.catalog.pipelines.remove(name).is_none() {
+            return Err("pipeline not found".into());
+        }
+        save_catalog(&self.inner.root, &state.catalog)
+    }
+
+    pub fn create_starter(&self, name: &str, description: &str, source: Source, project: &str, service: &str) -> Result<(), String> {
+        validate_name(name)?;
+        let pipeline = starter(description, source, project, service)?;
+        let mut state = self.lock()?;
+        if state.catalog.pipelines.contains_key(name) {
+            return Err("pipeline already exists".into());
+        }
+        state.catalog.pipelines.insert(name.to_string(), pipeline);
+        save_catalog(&self.inner.root, &state.catalog)
+    }
+
+    pub fn enqueue(&self, name: &str, workflow: Option<&str>, branch: Option<&str>) -> Result<String, String> {
+        let mut state = self.lock()?;
+        let id = enqueue_locked(&mut state, name, workflow, branch, None)?;
+        persist(&self.inner.root, &state)?;
+        drop(state);
+        self.inner.notify.notify_one();
+        Ok(id)
+    }
+
+    pub fn rerun(&self, id: &str, from_failed: bool) -> Result<String, String> {
+        let mut state = self.lock()?;
+        let (pipeline, workflow, branch) = {
+            let run = state.runs.iter().find(|run| run.id == id).ok_or("run not found")?;
+            if matches!(run.status, Status::Queued | Status::Running) { return Err("the run is still active".into()); }
+            (run.pipeline.clone(), run.workflow.clone(), run.branch.clone())
+        };
+        let from = if from_failed { Some(id) } else { None };
+        let branch = if branch.is_empty() { None } else { Some(branch.as_str()) };
+        let new_id = enqueue_locked(&mut state, &pipeline, Some(&workflow), branch, from)?;
+        persist(&self.inner.root, &state)?;
+        drop(state);
+        self.inner.notify.notify_one();
+        Ok(new_id)
+    }
+
+    pub fn webhook(&self, name: &str, body: &[u8], signature: &str) -> Result<String, String> {
+        let mut state = self.lock()?;
+        let pipeline = state.catalog.pipelines.get(name).cloned().ok_or("pipeline not found")?;
+        let secret = pipeline
+            .triggers
+            .iter()
+            .find_map(|trigger| match trigger {
+                Trigger::Webhook { secret } => Some(secret.clone()),
+                _ => None,
+            })
+            .ok_or("this pipeline has no webhook")?;
+        let mac = hmac_sha256(secret.as_bytes(), body);
+        let provided = decode_sig(signature).unwrap_or([0u8; 32]);
+        if !bool::from(mac.ct_eq(&provided)) {
+            return Err("bad signature".into());
+        }
+        let branch = hook_branch(body)?;
+        let id = enqueue_locked(&mut state, name, None, branch.as_deref(), None)?;
+        persist(&self.inner.root, &state)?;
+        drop(state);
+        self.inner.notify.notify_one();
+        Ok(id)
+    }
+
+    pub fn list_runs(&self, pipeline: &str) -> Result<Vec<RunSummary>, String> {
+        let state = self.lock()?;
+        Ok(state.runs.iter().rev().filter(|run| pipeline.is_empty() || run.pipeline == pipeline).map(summary_of).collect())
+    }
+
+    pub fn get_run(&self, id: &str) -> Result<StoredRun, String> {
+        let state = self.lock()?;
+        state.runs.iter().find(|run| run.id == id).cloned().ok_or_else(|| "run not found".into())
+    }
+
+    pub fn job_log(&self, id: &str, job: &str, tail: usize) -> Result<String, String> {
+        let state = self.lock()?;
+        let run = state.runs.iter().find(|run| run.id == id).ok_or("run not found")?;
+        if !run.jobs.iter().any(|item| item.name == job) {
+            return Err("job not found".into());
+        }
+        let path = self.inner.root.join("cicd/logs").join(id).join(format!("{job}.log"));
+        drop(state);
+        Ok(tail_file(&path, tail))
+    }
+
+    pub fn cancel(&self, id: &str) -> Result<(), String> {
+        self.stop(id, Status::Canceled)
+    }
+
+    pub fn approve(&self, id: &str, job: &str) -> Result<(), String> {
+        let mut state = self.lock()?;
+        let run = state.runs.iter_mut().find(|run| run.id == id).ok_or("run not found")?;
+        if matches!(run.status, Status::Canceled | Status::Interrupted | Status::Success | Status::Failed) {
+            return Err("run has stopped".into());
+        }
+        let found = run.jobs.iter_mut().find(|item| item.name == job).ok_or("job not found")?;
+        if found.kind != JobKind::Approval || found.status != Status::Holding {
+            return Err("that job is not waiting for approval".into());
+        }
+        found.status = Status::Success;
+        settle(run);
+        let snapshot = run.clone();
+        save_run(&self.inner.root, &snapshot)?;
+        drop(state);
+        self.inner.notify.notify_one();
+        Ok(())
+    }
+
+    pub fn contexts(&self) -> Result<Vec<ContextView>, String> {
+        let state = self.lock()?;
+        Ok(state
+            .catalog
+            .contexts
+            .iter()
+            .map(|(name, context)| ContextView { name: name.clone(), env: redact_context(context).env })
+            .collect())
+    }
+
+    pub fn save_context(&self, name: &str, env: BTreeMap<String, String>) -> Result<(), String> {
+        validate_name(name)?;
+        let mut state = self.lock()?;
+        let previous = state.catalog.contexts.get(name).cloned().unwrap_or_default();
+        let merged = merge_env(&previous.env, env)?;
+        state.catalog.contexts.insert(name.to_string(), Context { env: merged });
+        save_catalog(&self.inner.root, &state.catalog)
+    }
+
+    pub fn delete_context(&self, name: &str) -> Result<(), String> {
+        let mut state = self.lock()?;
+        if state.catalog.pipelines.values().any(|pipeline| pipeline.context == name) {
+            return Err("a pipeline still uses this context".into());
+        }
+        if state.catalog.contexts.remove(name).is_none() {
+            return Err("context not found".into());
+        }
+        save_catalog(&self.inner.root, &state.catalog)
+    }
+
+    pub fn artifact(&self, id: &str, job: &str, path: &str) -> Result<Vec<u8>, String> {
+        let state = self.lock()?;
+        let run = state.runs.iter().find(|run| run.id == id).ok_or("run not found")?;
+        let job_state = run.jobs.iter().find(|item| item.name == job).ok_or("job not found")?;
+        let wanted = path.replace('\\', "/");
+        if !job_state.artifacts.iter().any(|name| name == &wanted) {
+            return Err("artifact not found".into());
+        }
+        let file = crate::exec::joined(&self.inner.root.join("cicd/artifacts").join(id).join(job), &wanted)?;
+        let bytes = fs::read(&file).map_err(|_| "artifact not found".to_string())?;
+        if bytes.len() > 32 * 1024 * 1024 {
+            return Err("artifact is over the 32 MiB cap".into());
+        }
+        Ok(bytes)
+    }
+
+    pub fn badge_svg(&self, name: &str) -> Result<String, String> {
+        let state = self.lock()?;
+        if !state.catalog.pipelines.contains_key(name) {
+            return Err("pipeline not found".into());
+        }
+        let status = state.runs.iter().rev().find(|run| run.pipeline == name).map(|run| run.status);
+        Ok(render_badge(status))
+    }
+
+    pub(crate) fn job_should_stop(&self, run_id: &str) -> bool {
+        self.lock().ok().and_then(|state| state.runs.iter().find(|run| run.id == run_id).map(|run| matches!(run.status, Status::Canceled | Status::Interrupted))).unwrap_or(true)
+    }
+
+    pub(crate) fn note_pid(&self, run_id: &str, job: &str, pid: u32) {
+        self.inner.pids.lock().expect("cicd pids").insert((run_id.into(), job.into()), pid);
+    }
+
+    pub(crate) fn clear_pid(&self, run_id: &str, job: &str) {
+        self.inner.pids.lock().expect("cicd pids").remove(&(run_id.into(), job.into()));
+    }
+
+    pub(crate) fn mark_step(&self, run_id: &str, job: &str, index: usize, mark: StepMark, detail: &str) {
+        let Ok(mut state) = self.lock() else { return };
+        let Some(run) = state.runs.iter_mut().find(|run| run.id == run_id) else { return };
+        let Some(job) = run.jobs.iter_mut().find(|item| item.name == job) else { return };
+        let Some(step) = job.steps.get_mut(index) else { return };
+        step.status = match mark {
+            StepMark::Running => Status::Running,
+            StepMark::Success => Status::Success,
+            StepMark::Failed => Status::Failed,
+        };
+        step.detail = detail.chars().take(400).collect();
+        let snapshot = run.clone();
+        let _ = save_run(&self.inner.root, &snapshot);
+    }
+
+    pub(crate) fn note_tests(&self, run_id: &str, job: &str, counts: Counts) {
+        let Ok(mut state) = self.lock() else { return };
+        if let Some(job) = state.runs.iter_mut().find(|run| run.id == run_id).and_then(|run| run.jobs.iter_mut().find(|item| item.name == job)) {
+            job.tests = counts;
+        }
+    }
+
+    pub(crate) fn note_artifacts(&self, run_id: &str, job: &str, names: Vec<String>) {
+        let Ok(mut state) = self.lock() else { return };
+        if let Some(job) = state.runs.iter_mut().find(|run| run.id == run_id).and_then(|run| run.jobs.iter_mut().find(|item| item.name == job)) {
+            job.artifacts = names;
+        }
+    }
+
+    pub(crate) fn note_promotion(&self, run_id: &str, project: &str, service: &str) {
+        let Ok(mut state) = self.lock() else { return };
+        if let Some(run) = state.runs.iter_mut().find(|run| run.id == run_id) {
+            run.promotion = Some(StoredPromotion { project: project.into(), service: service.into(), applied: false, attempting: false, error: String::new() });
+            let snapshot = run.clone();
+            let _ = save_run(&self.inner.root, &snapshot);
+        }
+    }
+
+    pub(crate) fn finish_job(&self, launch: &Launch, end: End) {
+        let mut promotion = None;
+        {
+            let Ok(mut state) = self.lock() else { return };
+            let Some(run) = state.runs.iter_mut().find(|run| run.id == launch.run_id) else { return };
+            let stopping = matches!(run.status, Status::Canceled | Status::Interrupted);
+            if let Some(job) = run.jobs.iter_mut().find(|job| job.name == launch.job) {
+                job.status = if stopping {
+                    run.status
+                } else {
+                    match end {
+                        End::Success => Status::Success,
+                        End::Failed => Status::Failed,
+                        End::Stopped => Status::Canceled,
+                    }
+                };
+            }
+            settle(run);
+            if run.status == Status::Success {
+                if let Some(promo) = run.promotion.as_mut() {
+                    if !promo.applied && !promo.attempting && promo.error.is_empty() {
+                        promo.attempting = true;
+                        run.status = Status::Running;
+                        promotion = Some((promo.project.clone(), promo.service.clone()));
+                    }
+                }
+            }
+            let snapshot = run.clone();
+            if let Err(error) = save_run(&self.inner.root, &snapshot) {
+                tracing::error!(%error, "pipeline outcome could not be saved");
+                return;
+            }
+        }
+        self.inner.notify.notify_one();
+        if let Some((project, service)) = promotion {
+            self.apply_promotion(&launch.run_id, &project, &service);
+        }
+    }
+
+    fn apply_promotion(&self, run_id: &str, project: &str, service: &str) {
+        if !self.lock().is_ok_and(|state| state.runs.iter().any(|run| {
+            run.id == run_id && run.status == Status::Running && run.promotion.as_ref().is_some_and(|item| item.attempting)
+        })) {
+            return;
+        }
+        let promoter = self.inner.promoter.lock().expect("cicd promoter").clone();
+        let result = promoter.ok_or_else(|| "promotion is unavailable".to_string())
+            .and_then(|promote| promote(project, service));
+        let Ok(mut state) = self.lock() else { return };
+        let Some(run) = state.runs.iter_mut().find(|run| run.id == run_id) else { return };
+        let Some(promo) = run.promotion.as_mut() else { return };
+        promo.attempting = false;
+        promo.applied = result.is_ok();
+        if let Err(error) = result {
+            promo.error = error.chars().take(400).collect();
+        }
+        settle(run);
+        if let Err(error) = save_run(&self.inner.root, run) {
+            tracing::error!(%error, "promotion outcome could not be saved");
+        }
+        self.inner.notify.notify_one();
+    }
+
+    fn spawn_ready(&self, now: DateTime<Local>) {
+        for launch in self.prepare(now) {
+            let hub = self.clone();
+            tokio::spawn(async move { exec::execute(&hub, launch).await });
+        }
+    }
+
+    fn prepare(&self, now: DateTime<Local>) -> Vec<Launch> {
+        if !self.inner.active {
+            return Vec::new();
+        }
+        let Ok(mut state) = self.lock() else { return Vec::new() };
+        let before = snapshot(&state);
+        schedule_locked(&mut state, now);
+        let caps: BTreeMap<String, u32> = state.catalog.pipelines.iter().map(|(name, pipeline)| (name.clone(), pipeline.concurrency)).collect();
+        let mut running_count: BTreeMap<String, u32> = BTreeMap::new();
+        for run in &state.runs {
+            if run.status == Status::Running {
+                *running_count.entry(run.pipeline.clone()).or_default() += 1;
+            }
+        }
+        for run in &mut state.runs {
+            if run.status != Status::Queued {
+                continue;
+            }
+            let cap = caps.get(&run.pipeline).copied().unwrap_or(1);
+            let used = running_count.get(&run.pipeline).copied().unwrap_or(0);
+            if used < cap {
+                run.status = Status::Running;
+                *running_count.entry(run.pipeline.clone()).or_default() += 1;
+            }
+        }
+        let mut plans = Vec::new();
+        for run in &mut state.runs {
+            if run.status != Status::Running {
+                continue;
+            }
+            block_dependents(run);
+            let running_jobs = run.jobs.iter().filter(|job| job.status == Status::Running).count();
+            let mut slots = 2usize.saturating_sub(running_jobs);
+            let ready: Vec<String> = run
+                .jobs
+                .iter()
+                .filter(|job| job.status == Status::Queued && deps_met(job, &run.jobs))
+                .map(|job| job.name.clone())
+                .collect();
+            for name in ready {
+                if slots == 0 {
+                    break;
+                }
+                let Some(job) = run.jobs.iter_mut().find(|job| job.name == name) else { continue };
+                if job.kind == JobKind::Approval {
+                    job.status = Status::Holding;
+                    continue;
+                }
+                job.status = Status::Running;
+                slots -= 1;
+                plans.push((run.id.clone(), name));
+            }
+        }
+        let mut launches = Vec::new();
+        for (run_id, job_name) in plans {
+            match build_launch(&state, &self.inner.root, &run_id, &job_name) {
+                Some(launch) => launches.push(launch),
+                None => {
+                    if let Some(job) = state.runs.iter_mut().find(|run| run.id == run_id).and_then(|run| run.jobs.iter_mut().find(|job| job.name == job_name)) {
+                        job.status = Status::Failed;
+                        if let Some(step) = job.steps.first_mut() {
+                            step.status = Status::Failed;
+                            step.detail = "context is missing".into();
+                        }
+                    }
+                }
+            }
+        }
+        for run in &mut state.runs {
+            if run.status == Status::Running {
+                settle(run);
+            }
+        }
+        if snapshot(&state) != before {
+            let _ = persist(&self.inner.root, &state);
+        }
+        launches
+    }
+
+    fn stop(&self, id: &str, status: Status) -> Result<(), String> {
+        let mut state = self.lock()?;
+        let run = state.runs.iter_mut().find(|run| run.id == id).ok_or("run not found")?;
+        if matches!(run.status, Status::Success | Status::Failed | Status::Canceled | Status::Interrupted) {
+            return Err("run has stopped".into());
+        }
+        if run.promotion.as_ref().is_some_and(|promotion| promotion.attempting) {
+            return Err("deployment promotion is in progress; verify its outcome from the run".into());
+        }
+        run.status = status;
+        settle(run);
+        let snapshot = run.clone();
+        save_run(&self.inner.root, &snapshot)?;
+        drop(state);
+        self.kill_run(id);
+        self.inner.notify.notify_one();
+        Ok(())
+    }
+
+    fn interrupt(&self) {
+        let Ok(mut state) = self.lock() else { return };
+        let mut ids = Vec::new();
+        for run in &mut state.runs {
+            if matches!(run.status, Status::Queued | Status::Running) {
+                run.status = Status::Interrupted;
+                settle(run);
+                ids.push(run.id.clone());
+                let _ = save_run(&self.inner.root, run);
+            }
+        }
+        drop(state);
+        for id in ids {
+            self.kill_run(&id);
+        }
+    }
+
+    fn kill_run(&self, id: &str) {
+        let pids: Vec<u32> = self
+            .inner
+            .pids
+            .lock()
+            .expect("cicd pids")
+            .iter()
+            .filter(|((run, _), _)| run == id)
+            .map(|(_, pid)| *pid)
+            .collect();
+        for pid in pids {
+            exec::kill_tree(pid);
+        }
+    }
+
+    fn has_running(&self) -> bool {
+        self.lock().ok().is_some_and(|state| state.runs.iter().any(|run| run.jobs.iter().any(|job| job.status == Status::Running)))
+    }
+
+    fn lock(&self) -> Result<std::sync::MutexGuard<'_, State>, String> {
+        if !self.inner.active {
+            return Err("pipelines are not available".into());
+        }
+        Ok(self.inner.state.lock().unwrap_or_else(|error| error.into_inner()))
+    }
+}
+
+fn schedule_locked(state: &mut State, now: DateTime<Local>) -> usize {
+    let key = cron::minute_key(now);
+    let names: Vec<String> = state.catalog.pipelines.keys().cloned().collect();
+    let mut added = 0;
+    for name in names {
+        let Some(pipeline) = state.catalog.pipelines.get(&name).cloned() else { continue };
+        let due = pipeline.triggers.iter().any(|trigger| match trigger {
+            Trigger::Schedule { cron } => Cron::parse(cron).is_ok_and(|cron| cron.matches(now)),
+            _ => false,
+        });
+        if !due || state.schedule_mark.get(&name) == Some(&key) {
+            continue;
+        }
+        state.schedule_mark.insert(name.clone(), key.clone());
+        if enqueue_locked(state, &name, None, None, None).is_ok() {
+            added += 1;
+        }
+    }
+    added
+}
+
+fn enqueue_locked(state: &mut State, name: &str, workflow: Option<&str>, branch: Option<&str>, from_run: Option<&str>) -> Result<String, String> {
+    let pipeline = state.catalog.pipelines.get(name).cloned().ok_or("pipeline not found")?;
+    if !pipeline.context.is_empty() && !state.catalog.contexts.contains_key(&pipeline.context) {
+        return Err(format!("context `{}` is missing", pipeline.context));
+    }
+    let chosen = match workflow {
+        Some(wanted) => pipeline.workflows.iter().find(|item| item.name == wanted).cloned().ok_or("workflow not found")?,
+        None => pipeline.workflows.first().cloned().ok_or("a pipeline needs a workflow")?,
+    };
+    let branch = match branch {
+        Some(value) => {
+            if !valid_branch(value) {
+                return Err("branch is not allowed".into());
+            }
+            value.to_string()
+        }
+        None => match &pipeline.source {
+            Source::Git { branch, .. } => branch.clone(),
+            Source::Path { .. } => String::new(),
+        },
+    };
+    let previous = from_run.and_then(|id| state.runs.iter().find(|run| run.id == id).cloned());
+    let id = format!("r{}", state.next_id);
+    state.next_id += 1;
+    let public_id = id.clone();
+    let mut jobs = Vec::new();
+    for job in &chosen.jobs {
+        let work_is_reusable = matches!(pipeline.source, Source::Path { .. })
+            && chosen.jobs.iter().flat_map(|job| &job.steps).all(|step| !matches!(
+                step, Step::AttachWorkspace | Step::PersistToWorkspace { .. } | Step::StoreArtifacts { .. } | Step::Promote { .. }
+            ));
+        let skipped = work_is_reusable && previous.as_ref().is_some_and(|earlier| {
+            earlier.jobs.iter().any(|item| item.name == job.name && item.status == Status::Success
+                && item.steps.iter().map(|stored| &stored.step).eq(job.steps.iter()))
+                && !ancestor_failed(&job.name, &chosen.jobs, &earlier.jobs)
+        });
+        let status = if skipped { Status::Skipped } else { Status::Queued };
+        jobs.push(stored_job(job, status));
+    }
+    state.runs.push(StoredRun {
+        id,
+        pipeline: name.into(),
+        workflow: chosen.name,
+        status: Status::Queued,
+        branch,
+        created_unix: now_unix(),
+        jobs,
+        promotion: None,
+    });
+    Ok(public_id)
+}
+
+fn stored_job(job: &Job, status: Status) -> StoredJob {
+    let step_status = if status == Status::Skipped { Status::Skipped } else { Status::Queued };
+    StoredJob {
+        name: job.name.clone(),
+        status,
+        requires: job.requires.clone(),
+        kind: job.kind,
+        timeout_secs: if job.timeout_secs == 0 { default_timeout() } else { job.timeout_secs },
+        steps: job.steps.iter().cloned().map(|step| StoredStep { step, status: step_status, detail: String::new() }).collect(),
+        tests: Counts::default(),
+        artifacts: Vec::new(),
+    }
+}
+
+fn ancestor_failed(name: &str, jobs: &[Job], previous: &[StoredJob]) -> bool {
+    let mut stack = vec![name.to_string()];
+    let mut seen = std::collections::BTreeSet::new();
+    while let Some(current) = stack.pop() {
+        if !seen.insert(current.clone()) {
+            continue;
+        }
+        let Some(job) = jobs.iter().find(|job| job.name == current) else { return true };
+        for need in &job.requires {
+            let status = previous.iter().find(|item| item.name == *need).map(|item| item.status);
+            if !matches!(status, Some(Status::Success) | Some(Status::Skipped)) {
+                return true;
+            }
+            stack.push(need.clone());
+        }
+    }
+    false
+}
+
+fn build_launch(state: &State, root: &Path, run_id: &str, job_name: &str) -> Option<Launch> {
+    let run = state.runs.iter().find(|run| run.id == run_id)?;
+    let pipeline = state.catalog.pipelines.get(&run.pipeline)?;
+    let job = run.jobs.iter().find(|job| job.name == job_name)?;
+    let env = if pipeline.context.is_empty() {
+        BTreeMap::new()
+    } else {
+        state.catalog.contexts.get(&pipeline.context)?.env.clone()
+    };
+    let workspace = match &pipeline.source {
+        Source::Path { path } => PathBuf::from(path),
+        Source::Git { .. } => root.join("cicd/workspaces").join(run_id).join("src"),
+    };
+    Some(Launch {
+        run_id: run.id.clone(),
+        job: job.name.clone(),
+        pipeline: run.pipeline.clone(),
+        steps: job.steps.iter().map(|step| step.step.clone()).collect(),
+        workspace,
+        handoff: root.join("cicd/workspaces").join(run_id).join("handoff"),
+        log_path: root.join("cicd/logs").join(run_id).join(format!("{job_name}.log")),
+        artifact_root: root.join("cicd/artifacts").join(run_id).join(job_name),
+        cache_root: root.join("cicd/caches"),
+        env,
+        timeout: Duration::from_secs(job.timeout_secs.max(1)),
+        source: pipeline.source.clone(),
+        branch: run.branch.clone(),
+    })
+}
+
+fn deps_met(job: &StoredJob, jobs: &[StoredJob]) -> bool {
+    job.requires.iter().all(|need| jobs.iter().any(|other| &other.name == need && matches!(other.status, Status::Success | Status::Skipped)))
+}
+
+fn block_dependents(run: &mut StoredRun) {
+    loop {
+        let snapshot: Vec<(String, Status)> = run.jobs.iter().map(|job| (job.name.clone(), job.status)).collect();
+        let mut changed = false;
+        for job in &mut run.jobs {
+            if job.status != Status::Queued {
+                continue;
+            }
+            let blocked = job.requires.iter().any(|need| {
+                snapshot.iter().any(|(name, status)| name == need && matches!(status, Status::Failed | Status::Canceled | Status::Blocked | Status::Interrupted))
+            });
+            if blocked {
+                job.status = Status::Blocked;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+}
+
+fn settle(run: &mut StoredRun) {
+    if matches!(run.status, Status::Canceled | Status::Interrupted) {
+        for job in &mut run.jobs {
+            if matches!(job.status, Status::Queued | Status::Holding | Status::Running) {
+                job.status = run.status;
+            }
+        }
+        return;
+    }
+    block_dependents(run);
+    let busy = run.jobs.iter().any(|job| matches!(job.status, Status::Queued | Status::Running | Status::Holding));
+    if busy {
+        if run.status == Status::Queued {
+            run.status = Status::Running;
+        }
+        return;
+    }
+    if run.promotion.as_ref().is_some_and(|p| p.attempting) {
+        run.status = Status::Running;
+        return;
+    }
+    run.status = if run.promotion.as_ref().is_some_and(|p| !p.error.is_empty())
+        || run.jobs.iter().any(|job| matches!(job.status, Status::Failed | Status::Blocked | Status::Canceled)) {
+        Status::Failed
+    } else {
+        Status::Success
+    };
+}
+
+fn prune_disk(root: &Path, runs: &mut Vec<StoredRun>) {
+    let Some(days) = std::env::var("PINGHUB_CICD_RETENTION_DAYS").ok().and_then(|value| value.parse::<u64>().ok()).filter(|days| *days > 0) else { return };
+    let cutoff = now_unix().saturating_sub(days.saturating_mul(86_400));
+    runs.retain(|run| {
+        if run.created_unix >= cutoff || matches!(run.status, Status::Queued | Status::Running) {
+            return true;
+        }
+        if !run.id.strip_prefix('r').is_some_and(|id| !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_digit())) {
+            return true;
+        }
+        for directory in ["cicd/logs", "cicd/artifacts", "cicd/workspaces"] {
+            if let Err(error) = fs::remove_dir_all(root.join(directory).join(&run.id)) {
+                if error.kind() != std::io::ErrorKind::NotFound {
+                    tracing::warn!(%error, run = %run.id, "pipeline retention could not remove files");
+                    return true;
+                }
+            }
+        }
+        match fs::remove_file(root.join("cicd/runs").join(format!("{}.json", run.id))) {
+            Ok(()) => false,
+            Err(error) => error.kind() != std::io::ErrorKind::NotFound,
+        }
+    });
+}
+
+fn snapshot(state: &State) -> String {
+    let mut text = String::new();
+    for (name, mark) in &state.schedule_mark {
+        text.push_str(name);
+        text.push('=');
+        text.push_str(mark);
+        text.push('\n');
+    }
+    for run in &state.runs {
+        text.push_str(&run.id);
+        text.push(':');
+        text.push_str(&format!("{:?}", run.status));
+        for job in &run.jobs {
+            text.push(' ');
+            text.push_str(&job.name);
+            text.push('=');
+            text.push_str(&format!("{:?}", job.status));
+        }
+        text.push('\n');
+    }
+    text
+}
+
+fn summary_of(run: &StoredRun) -> RunSummary {
+    RunSummary {
+        id: run.id.clone(),
+        pipeline: run.pipeline.clone(),
+        workflow: run.workflow.clone(),
+        status: run.status,
+        branch: run.branch.clone(),
+        created_unix: run.created_unix,
+    }
+}
+
+fn persist(root: &Path, state: &State) -> Result<(), String> {
+    atomic_write(&root.join("cicd/next-run-id"), state.next_id.to_string().as_bytes())?;
+    save_catalog(root, &state.catalog)?;
+    for run in &state.runs {
+        save_run(root, run)?;
+    }
+    save_schedule(root, &state.schedule_mark)
+}
+
+fn load_catalog(root: &Path) -> Result<Catalog, String> {
+    let path = root.join("pipelines.yaml");
+    if !path.exists() {
+        let catalog = Catalog::default();
+        save_catalog(root, &catalog)?;
+        return Ok(catalog);
+    }
+    let text = fs::read_to_string(&path).map_err(|error| error.to_string())?;
+    serde_yaml::from_str(&text).map_err(|error| format!("pipelines.yaml: {error}"))
+}
+
+fn save_catalog(root: &Path, catalog: &Catalog) -> Result<(), String> {
+    let text = serde_yaml::to_string(catalog).map_err(|error| error.to_string())?;
+    atomic_write(&root.join("pipelines.yaml"), text.as_bytes())
+}
+
+fn load_runs(root: &Path) -> Vec<StoredRun> {
+    let mut runs = Vec::new();
+    let Ok(entries) = fs::read_dir(root.join("cicd/runs")) else { return runs };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if !name.starts_with('r') || !name.ends_with(".json") {
+            continue;
+        }
+        let Ok(text) = fs::read_to_string(entry.path()) else { continue };
+        match serde_json::from_str::<StoredRun>(&text) {
+            Ok(run) => runs.push(run),
+            Err(error) => tracing::warn!(%error, "skipping a pipeline run record"),
+        }
+    }
+    runs.sort_by_key(|run| run.created_unix);
+    runs
+}
+
+fn save_run(root: &Path, run: &StoredRun) -> Result<(), String> {
+    if !run.id.starts_with('r') || !run.id[1..].chars().all(|c| c.is_ascii_digit()) {
+        return Err("run id is not usable".into());
+    }
+    let text = serde_json::to_vec_pretty(run).map_err(|error| error.to_string())?;
+    atomic_write(&root.join("cicd/runs").join(format!("{}.json", run.id)), &text)
+}
+
+fn load_schedule(root: &Path) -> BTreeMap<String, String> {
+    let path = root.join("cicd/schedule.json");
+    let Ok(text) = fs::read_to_string(path) else { return BTreeMap::new() };
+    serde_json::from_str(&text).unwrap_or_default()
+}
+
+fn save_schedule(root: &Path, marks: &BTreeMap<String, String>) -> Result<(), String> {
+    let text = serde_json::to_vec(marks).map_err(|error| error.to_string())?;
+    atomic_write(&root.join("cicd/schedule.json"), &text)
+}
+
+fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+    }
+    let tmp = path.with_extension("tmp");
+    fs::write(&tmp, bytes).map_err(|error| error.to_string())?;
+    fs::rename(&tmp, path).map_err(|error| error.to_string())
+}
+
+fn tail_file(path: &Path, lines: usize) -> String {
+    let Ok(text) = fs::read_to_string(path) else { return String::new() };
+    let text = if text.len() > 64 * 1024 { text[text.len() - 64 * 1024..].to_string() } else { text };
+    let all: Vec<&str> = text.lines().collect();
+    let skip = all.len().saturating_sub(lines.max(1));
+    all[skip..].join("\n")
+}
+
+fn now_unix() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|value| value.as_secs()).unwrap_or(0)
+}
+
+fn hook_branch(body: &[u8]) -> Result<Option<String>, String> {
+    if body.iter().all(|byte| byte.is_ascii_whitespace()) {
+        return Ok(None);
+    }
+    #[derive(Deserialize)]
+    struct HookBody {
+        #[serde(default)]
+        branch: String,
+        #[serde(default, rename = "ref")]
+        git_ref: String,
+    }
+    let parsed: HookBody = serde_json::from_slice(body).map_err(|_| "webhook body must be a json object".to_string())?;
+    let branch = if !parsed.branch.is_empty() {
+        parsed.branch
+    } else if let Some(rest) = parsed.git_ref.strip_prefix("refs/heads/") {
+        rest.to_string()
+    } else if parsed.git_ref.is_empty() {
+        return Ok(None);
+    } else {
+        return Err("branch is not allowed".into());
+    };
+    if !valid_branch(&branch) {
+        return Err("branch is not allowed".into());
+    }
+    Ok(Some(branch))
+}
+
+fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; 32] {
+    let mut block = [0u8; 64];
+    if key.len() > 64 {
+        let digest = Sha256::digest(key);
+        block[..32].copy_from_slice(&digest);
+    } else {
+        block[..key.len()].copy_from_slice(key);
+    }
+    let mut ipad = [0x36u8; 64];
+    let mut opad = [0x5cu8; 64];
+    for index in 0..64 {
+        ipad[index] ^= block[index];
+        opad[index] ^= block[index];
+    }
+    let mut inner = Sha256::new();
+    inner.update(ipad);
+    inner.update(message);
+    let inner = inner.finalize();
+    let mut outer = Sha256::new();
+    outer.update(opad);
+    outer.update(inner);
+    let outer = outer.finalize();
+    let mut mac = [0u8; 32];
+    mac.copy_from_slice(&outer);
+    mac
+}
+
+fn decode_sig(signature: &str) -> Option<[u8; 32]> {
+    let hex = signature.trim().strip_prefix("sha256=")?;
+    if hex.len() != 64 {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for (index, byte) in out.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&hex[index * 2..index * 2 + 2], 16).ok()?;
+    }
+    Some(out)
+}
+
+fn render_badge(status: Option<Status>) -> String {
+    let word = match status {
+        None => "none",
+        Some(Status::Success | Status::Skipped) => "success",
+        Some(Status::Failed | Status::Blocked) => "failed",
+        Some(Status::Canceled) => "canceled",
+        Some(Status::Interrupted) => "interrupted",
+        Some(Status::Running | Status::Holding) => "running",
+        Some(Status::Queued) => "queued",
+    };
+    let color = match word {
+        "success" => "#0d8572",
+        "failed" | "canceled" | "interrupted" => "#c23d56",
+        "running" | "queued" => "#3a57c4",
+        _ => "#465472",
+    };
+    format!(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="118" height="20" role="img" aria-label="pipeline {word}"><rect width="58" height="20" fill="#243049"/><rect x="58" width="60" height="20" fill="{color}"/><text x="29" y="14" text-anchor="middle" fill="#e8eef8" font-family="sans-serif" font-size="11">pipeline</text><text x="88" y="14" text-anchor="middle" fill="#f6f8ff" font-family="sans-serif" font-size="11">{word}</text></svg>"##
+    )
+}

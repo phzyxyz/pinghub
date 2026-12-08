@@ -1,0 +1,142 @@
+import { useState } from "react";
+import { send } from "../api";
+import { formatBytes } from "../charts";
+import { useLive } from "../live";
+
+type Profile = "http" | "grpc" | "static" | "database" | "stream" | "tcp" | "worker";
+type Workload = { id: string; name: string; group: string; profile: Profile; state: string; routes: string[] };
+type Process = { pid: number; parent?: number; cpu?: number; memory: number; ready?: boolean; restarts?: number; status?: string };
+type Detail = {
+  workload: Workload;
+  http?: { requests: number; errors: number; p95Ms?: number; bytesOut: number };
+  database?: { connections: number; transactions: number; transactionsPerSecond?: number };
+  assetCache?: { hits: number; misses: number; bytesOut: number; files: number };
+  connections: { sse: number; websocket: number; grpc: number; tcp: number };
+  sessionTotals: { opened: number; closed: number; bytesIn: number; bytesOut: number };
+  sessions: { id: number; lane: string; ageMs: number; bytesIn: number; bytesOut: number }[];
+  processes: Process[];
+  exported?: {
+    connections?: number; operationsPerSecond?: number; requestsPerSecond?: number;
+    workers: { pid: number; requestRate?: number }[];
+  };
+  lastExit?: number;
+  inspector?: boolean;
+};
+const LABELS = { http: "HTTP", grpc: "gRPC", static: "Static delivery", database: "Database", stream: "Stream", tcp: "TCP tunnel", worker: "Worker" };
+const ALL = Object.keys(LABELS) as Profile[];
+
+export function WorkloadsPage() {
+  const [rows, setRows] = useState<Workload[]>([]);
+  const [filter, setFilter] = useState<Profile | "">("");
+  const [current, setCurrent] = useState<Workload>();
+  const [detail, setDetail] = useState<Detail>();
+  const [error, setError] = useState("");
+
+  useLive(async (signal) => {
+    try {
+      if (current) {
+        const next = await send<Detail>("/api/workloads/" + encodeURIComponent(current.id), { signal });
+        if (!signal.aborted) setDetail(next);
+      } else {
+        setRows(await send<Workload[]>("/api/workloads", { signal }));
+      }
+      setError("");
+    } catch (failure) {
+      if (!signal.aborted) setError((failure as Error).message);
+    }
+  }, true, current?.id);
+
+  return <>
+    <header className="top"><div>
+      <h1>{current ? current.name : "Workloads"}</h1>
+      <p className="lede">{current ? current.group + " · " + LABELS[current.profile] : "Routes, processes, deployments, and tunnels"}</p>
+    </div>{current && <button className="btn ghost" onClick={() => { setCurrent(undefined); setDetail(undefined); }}>All workloads</button>}</header>
+    {error && <p className="error" role="alert">{error}</p>}
+    {current ? detail ? <WorkloadDetail detail={detail} /> : <p className="sub" role="status">Reading workload metrics…</p> :
+      <article className="card">
+        <label className="row"><span>Workload type</span><select value={filter} onChange={(event) => setFilter(event.target.value as Profile | "")}>
+          <option value="">All types</option>
+          {ALL.map((profile) => <option key={profile} value={profile}>{LABELS[profile]}</option>)}
+        </select></label>
+        <ul className="job-list">{rows.filter((row) => !filter || row.profile === filter).map((row) =>
+          <li key={row.id}><button className="job-row" onClick={() => { setCurrent(row); setDetail(undefined); }}>
+            <span>{row.name}<small>{row.group} · {LABELS[row.profile]}</small></span>
+            <span className="state-tag" data-state={row.state}>{row.state}</span>
+          </button></li>
+        )}</ul>
+        {!rows.some((row) => !filter || row.profile === filter) && <p className="sub">No workloads in this view.</p>}
+      </article>}
+  </>;
+}
+
+type RequestSummary = { atMs: number; route: string; status: number; durationMs: number; protocol: string; bytesOut: number };
+
+function WorkloadDetail({ detail }: { detail: Detail }) {
+  const [requests, setRequests] = useState<RequestSummary[]>();
+  const [requestError, setRequestError] = useState("");
+  async function inspect() {
+    try {
+      setRequests(await send<RequestSummary[]>("/api/workloads/" + encodeURIComponent(detail.workload.id) + "/requests"));
+      setRequestError("");
+    } catch (reason) { setRequestError((reason as Error).message); }
+  }
+  const { workload, http, processes, connections, sessions, database, exported, assetCache } = detail;
+  const active = connections.tcp + connections.grpc + connections.sse + connections.websocket;
+  return <div className="cluster">
+    <section className="system-deck workload-deck" aria-label={LABELS[workload.profile] + " metrics"}>
+      {workload.profile === "database" ? <>
+        <Readout label="Database connections" value={n(exported?.connections ?? database?.connections, 0)} />
+        <Readout label={exported ? "Operations / s" : "Transactions / s"} value={n(exported?.operationsPerSecond ?? database?.transactionsPerSecond, 2)} />
+        {database && <Readout label="Transactions since reset" value={n(database.transactions, 0)} />}
+      </> : (workload.profile === "tcp" || workload.profile === "stream") ? <>
+        <Readout label="Open sessions" value={n(active, 0)} />
+        <Readout label="Closed since startup" value={n(detail.sessionTotals.closed, 0)} />
+        <Readout label="Oldest displayed session" value={sessions.length ? Math.floor(Math.max(...sessions.map((item) => item.ageMs)) / 1000) + " s" : "—"} />
+      </> : workload.profile === "worker" ? <>
+        <Readout label="Processes" value={String(processes.length)} />
+        <Readout label="Ready instances" value={String(processes.filter((item) => item.ready).length)} />
+        <Readout label="Last exit code" value={n(detail.lastExit, 0)} />
+      </> : <>
+        <Readout label={workload.profile === "static" ? "Deliveries / s" : "Requests / s"} value={n(http ? http.requests / 60 : undefined, 2)} />
+        <Readout label={workload.profile === "static" ? "Bytes served · last minute" : "Recent p95 latency"} value={workload.profile === "static"
+          ? http ? formatBytes(http.bytesOut) : "—" : http?.p95Ms != null ? http.p95Ms + " ms" : "—"} />
+        <Readout label={workload.profile === "static" ? "Cache hits" : "Error responses · last minute"} value={n(workload.profile === "static" ? assetCache?.hits : http?.errors, 0)} />
+      </>}
+    </section>
+    {workload.profile === "database" && !database && !exported && <p className="sub">Engine statistics are unavailable for this connection.</p>}
+    {workload.profile !== "database" && exported?.requestsPerSecond != null && <article className="card">
+      <h2>Application metrics</h2>
+      <dl className="job-summary"><dt>Instrumented requests / s</dt><dd>{n(exported.requestsPerSecond, 2)}</dd></dl>
+    </article>}
+    {workload.profile === "static" && assetCache && <article className="card"><h2>Asset cache</h2><dl className="job-summary">
+      <dt>Misses</dt><dd>{assetCache.misses}</dd><dt>Cached variants</dt><dd>{assetCache.files}</dd>
+    </dl></article>}
+    {(workload.id.startsWith("process:") || processes.length > 0) && <article className="card">
+      <h2>Process tree</h2>
+      {processes.length > 0 ? <table><thead><tr><th>PID</th><th>Parent</th><th>CPU</th><th>Memory</th><th>Readiness</th><th>Restarts</th>{!!exported?.workers.length && <th>Requests / s</th>}</tr></thead>
+        <tbody>{processes.map((item) => <tr key={item.pid}>
+          <td className="mono">{item.pid}</td><td>{item.parent ?? "—"}</td><td>{item.cpu == null ? "—" : item.cpu.toFixed(1) + "%"}</td>
+          <td>{formatBytes(item.memory)}</td><td>{item.ready == null ? "—" : item.ready ? "Ready" : item.status || "Starting"}</td><td>{item.restarts ?? "—"}</td>
+          {!!exported?.workers.length && <td>{n(exported.workers.find((worker) => worker.pid === item.pid)?.requestRate, 2)}</td>}
+        </tr>)}</tbody>
+      </table> : <p className="sub">No running processes.</p>}
+      {workload.profile === "http" && <p className="sub">Request metrics are attributed to routes with a known upstream association.</p>}
+    </article>}
+    {(workload.profile === "tcp" || workload.profile === "grpc" || workload.profile === "stream" || active > 0) && <article className="card">
+      <h2>Live sessions <span className="mono">{active}</span></h2>
+      {!!sessions.length && <table><thead><tr><th>Protocol</th><th>Age</th><th>In</th><th>Out</th></tr></thead>
+        <tbody>{sessions.map((item) => <tr key={item.id}><td>{item.lane}</td><td>{Math.floor(item.ageMs / 1000)} s</td><td>{formatBytes(item.bytesIn)}</td><td>{formatBytes(item.bytesOut)}</td></tr>)}</tbody>
+      </table>}
+    </article>}
+    {detail.inspector && <article className="card">
+      <div className="job-heading"><h2>Recent requests</h2><button className="btn ghost" onClick={() => void inspect()}>{requests ? "Refresh requests" : "Inspect requests"}</button></div>
+      {requestError && <p className="error" role="alert">{requestError}</p>}
+      {requests && (requests.length ? <table><thead><tr><th>Time</th><th>Route</th><th>Protocol</th><th>Status</th><th>Duration</th><th>Out</th></tr></thead>
+        <tbody>{requests.map((event, index) => <tr key={event.atMs + "-" + index}><td>{new Date(event.atMs).toLocaleTimeString()}</td><td>{event.route}</td><td>{event.protocol}</td><td>{event.status}</td><td>{event.durationMs} ms</td><td>{formatBytes(event.bytesOut)}</td></tr>)}</tbody>
+      </table> : <p className="sub">No requests in the current five-minute window.</p>)}
+    </article>}
+  </div>;
+}
+
+function Readout({ label, value }: { label: string; value: string }) { return <article className="system-stat"><h2>{label}</h2><strong>{value}</strong></article>; }
+function n(value: number | null | undefined, precision: number) { return value == null ? "—" : value.toFixed(precision); }

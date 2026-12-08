@@ -1,0 +1,29 @@
+[package]
+name = "pinghub-admin"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+arc-swap.workspace = true
+axum.workspace = true
+getrandom = "0.2"
+pinghub-acme = { path = "../pinghub-acme" }
+pinghub-config = { path = "../pinghub-config" }
+pinghub-match = { path = "../pinghub-match" }
+pinghub-middleware = { path = "../pinghub-middleware" }
+pinghub-observe = { path = "../pinghub-observe" }
+pinghub-host = { path = "../pinghub-host" }
+pinghub-supervisor = { path = "../pinghub-supervisor" }
+pinghub-cicd = { path = "../pinghub-cicd" }
+rust-embed = "8"
+serde.workspace = true
+serde_json.workspace = true
+serde_yaml.workspace = true
+sha2.workspace = true
+subtle.workspace = true
+tokio.workspace = true
+tokio-stream = { version = "0.1", features = ["sync"] }
+tracing.workspace = true
+roxmltree = "0.20"

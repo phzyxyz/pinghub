@@ -1,0 +1,44 @@
+[package]
+name = "pinghub-proxy"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+arc-swap.workspace = true
+async-trait.workspace = true
+brotli = "3.5"
+zstd = "0.13"
+bytes.workspace = true
+flate2.workspace = true
+h3 = "0.0.8"
+h3-quinn = "0.0.10"
+http.workspace = true
+ipnet.workspace = true
+quinn = "0.11"
+pingora = { workspace = true, features = ["proxy", "rustls"] }
+pingora-rustls = "0.9"
+rustls-pemfile = "2"
+pinghub-acme = { path = "../pinghub-acme" }
+pinghub-config = { path = "../pinghub-config" }
+pinghub-match = { path = "../pinghub-match" }
+pinghub-middleware = { path = "../pinghub-middleware" }
+pinghub-observe = { path = "../pinghub-observe" }
+sha1 = "0.10"
+sha2.workspace = true
+socket2 = "0.6"
+tokio.workspace = true
+x509-parser.workspace = true
+tracing.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = ["Win32_Networking_WinSock"] }
+
+[dev-dependencies]
+rcgen.workspace = true
+
+[dev-dependencies.tokio]
+workspace = true
+features = ["test-util"]

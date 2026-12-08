@@ -1,0 +1,1280 @@
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use axum::extract::{Path as IdPath, State};
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use pinghub_config::{parse_listen, parse_upstream, write_atomic};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Map, Value};
+use tokio::process::Command;
+
+use crate::{
+    fresh_token,
+    host::{attach, detach},
+    msg, Admin,
+};
+
+pub fn routes(app: Router<Arc<Admin>>) -> Router<Arc<Admin>> {
+    app.route("/api/deployments", get(index).post(save))
+        .route("/api/deployments/{name}", get(detail))
+        .route("/api/deployments/{name}/dockerfile", get(dockerfile))
+        .route("/api/deployments/{name}/apply", post(apply))
+        .route("/api/deployments/{name}/rollback", post(rollback))
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+enum Engine {
+    Docker,
+    Podman,
+}
+
+impl Engine {
+    fn program(self) -> &'static str {
+        match self {
+            Self::Docker => "docker",
+            Self::Podman => "podman",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Serialize)]
+struct Recipe {
+    id: &'static str,
+    title: &'static str,
+    workload: &'static str,
+    versions: &'static [&'static str],
+    repository: &'static str,
+    port: u16,
+    memory: u32,
+}
+
+const CATALOG: &[Recipe] = &[
+    Recipe {
+        id: "react",
+        title: "React + Vite",
+        workload: "static",
+        versions: &["22", "24"],
+        repository: "",
+        port: 8080,
+        memory: 128,
+    },
+    Recipe {
+        id: "vue",
+        title: "Vue + Vite",
+        workload: "static",
+        versions: &["22", "24"],
+        repository: "",
+        port: 8080,
+        memory: 128,
+    },
+    Recipe {
+        id: "nuxt",
+        title: "Nuxt",
+        workload: "http",
+        versions: &["22", "24"],
+        repository: "",
+        port: 3000,
+        memory: 384,
+    },
+    Recipe {
+        id: "fastapi",
+        title: "FastAPI",
+        workload: "http",
+        versions: &["3.12", "3.13"],
+        repository: "",
+        port: 8000,
+        memory: 256,
+    },
+    Recipe {
+        id: "express",
+        title: "Node.js + Express",
+        workload: "http",
+        versions: &["22", "24"],
+        repository: "",
+        port: 3000,
+        memory: 256,
+    },
+    Recipe {
+        id: "mern",
+        title: "React + Express",
+        workload: "http",
+        versions: &["22", "24"],
+        repository: "",
+        port: 3000,
+        memory: 384,
+    },
+    Recipe {
+        id: "mean",
+        title: "Angular + Express",
+        workload: "http",
+        versions: &["22", "24"],
+        repository: "",
+        port: 3000,
+        memory: 384,
+    },
+    Recipe {
+        id: "postgres",
+        title: "PostgreSQL",
+        workload: "database",
+        versions: &["16", "17"],
+        repository: "docker.io/library/postgres",
+        port: 5432,
+        memory: 384,
+    },
+    Recipe {
+        id: "mysql",
+        title: "MySQL Community",
+        workload: "database",
+        versions: &["8.4"],
+        repository: "docker.io/library/mysql",
+        port: 3306,
+        memory: 768,
+    },
+    Recipe {
+        id: "pgvector",
+        title: "PostgreSQL + pgvector",
+        workload: "database",
+        versions: &["pg16", "pg17"],
+        repository: "docker.io/pgvector/pgvector",
+        port: 5432,
+        memory: 512,
+    },
+    Recipe {
+        id: "qdrant",
+        title: "Qdrant",
+        workload: "database",
+        versions: &["v1.15.5", "v1.16.3"],
+        repository: "docker.io/qdrant/qdrant",
+        port: 6333,
+        memory: 1024,
+    },
+];
+
+#[derive(Clone, Deserialize, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Spec {
+    recipe: String,
+    version: String,
+    engine: Engine,
+    #[serde(default)]
+    image: String,
+    #[serde(default)]
+    existing: String,
+    #[serde(default)]
+    hostname: String,
+    #[serde(default = "default_readiness")]
+    readiness: String,
+    #[serde(default)]
+    host_port: Option<u16>,
+    #[serde(default)]
+    memory_mib: Option<u32>,
+    #[serde(default)]
+    cpus: Option<f32>,
+    #[serde(default)]
+    workers: Option<u8>,
+    #[serde(default)]
+    connect_mongo: bool,
+}
+
+fn default_readiness() -> String {
+    "/".into()
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Event {
+    phase: String,
+    at_unix: u64,
+    message: String,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Revision {
+    spec: Spec,
+    image: String,
+    compose: String,
+    #[serde(default)]
+    slot: Option<String>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Record {
+    name: String,
+    draft: Spec,
+    current: Option<Revision>,
+    previous: Option<Revision>,
+    pending: Option<Revision>,
+    events: Vec<Event>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Draft {
+    name: String,
+    spec: Spec,
+}
+
+impl Record {
+    fn event(
+        &mut self,
+        root: &Path,
+        phase: &str,
+        message: impl Into<String>,
+    ) -> Result<(), String> {
+        let at_unix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        self.events.push(Event {
+            phase: phase.into(),
+            at_unix,
+            message: message.into(),
+        });
+        if self.events.len() > 128 {
+            self.events.remove(0);
+        }
+        let text =
+            serde_json::to_vec(self).map_err(|_| "Could not encode the deployment record.")?;
+        write_atomic(&root.join(&self.name).join("deployment.json"), &text)
+            .map_err(|_| "Could not save the deployment record.".into())
+    }
+
+    fn phase(&self) -> &str {
+        self.events
+            .last()
+            .map(|event| event.phase.as_str())
+            .unwrap_or("draft")
+    }
+
+    fn active(&self) -> bool {
+        matches!(
+            self.phase(),
+            "queued" | "preparing" | "starting" | "reverting"
+        )
+    }
+
+    fn view(&self, export: bool) -> Value {
+        let recipe = recipe(&self.draft.recipe).ok();
+        let compose = if export {
+            recipe.and_then(|recipe| {
+                compose(recipe, &self.draft, &export_image(self, recipe), false).ok()
+            })
+        } else {
+            None
+        };
+        let secrets = recipe
+            .map(|recipe| secret_keys(recipe, &self.draft))
+            .unwrap_or_default();
+        json!({
+            "name": self.name, "spec": self.draft, "phase": self.phase(), "events": self.events,
+            "compose": compose, "secrets": secrets,
+            "healthy": self.current.as_ref().filter(|_| self.phase() != "recoveryRequired").map(|revision| &revision.image),
+            "canRollback": self.previous.is_some() || self.phase() == "recoveryRequired",
+        })
+    }
+}
+
+fn root(state: &Admin) -> PathBuf {
+    state.history.root().join("deployments")
+}
+
+fn execution_engine() -> Option<Engine> {
+    match std::env::var("PINGHUB_DEPLOYMENT_ENGINE").as_deref() {
+        Ok("docker") => Some(Engine::Docker),
+        Ok("podman") => Some(Engine::Podman),
+        _ => None,
+    }
+}
+
+fn recipe(id: &str) -> Result<Recipe, String> {
+    CATALOG
+        .iter()
+        .find(|recipe| recipe.id == id)
+        .copied()
+        .ok_or_else(|| "Unknown deployment template.".into())
+}
+
+fn slug(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 40
+        && name.starts_with(|letter: char| letter.is_ascii_lowercase())
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+}
+
+fn read_record(root: &Path, name: &str) -> Result<Record, String> {
+    if !slug(name) {
+        return Err("Unknown deployment.".into());
+    }
+    let data = std::fs::read(root.join(name).join("deployment.json"))
+        .map_err(|_| "Unknown deployment.")?;
+    serde_json::from_slice(&data).map_err(|_| "Could not read the deployment record.".into())
+}
+
+fn all(root: &Path) -> Vec<Record> {
+    let mut records: Vec<_> = std::fs::read_dir(root)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| read_record(root, entry.file_name().to_str()?).ok())
+        .collect();
+    records.sort_by(|a, b| a.name.cmp(&b.name));
+    records
+}
+
+async fn index(State(state): State<Arc<Admin>>) -> Json<Value> {
+    let records = all(&root(&state));
+    Json(json!({
+        "catalog": CATALOG, "executionEngine": execution_engine(),
+        "deployments": records.iter().map(|record| record.view(false)).collect::<Vec<_>>()
+    }))
+}
+
+async fn detail(State(state): State<Arc<Admin>>, IdPath(name): IdPath<String>) -> Response {
+    match read_record(&root(&state), &name) {
+        Ok(record) => Json(record.view(true)).into_response(),
+        Err(error) => problem(StatusCode::NOT_FOUND, error),
+    }
+}
+
+async fn dockerfile(State(state): State<Arc<Admin>>, IdPath(name): IdPath<String>) -> Response {
+    let revision = read_record(&root(&state), &name).ok();
+    let template = revision
+        .as_ref()
+        .and_then(|deployment| recipe(&deployment.draft.recipe).ok());
+    let Some(recipe) = template.filter(|recipe| recipe.repository.is_empty()) else {
+        return problem(
+            StatusCode::NOT_FOUND,
+            "This deployment does not build an application image.",
+        );
+    };
+    let script = match recipe.id {
+        "react" | "vue" => {
+            r#"ARG BUILD_IMAGE
+ARG STATIC_IMAGE
+FROM $BUILD_IMAGE AS build
+WORKDIR /app
+COPY package.json package-lock.json ./
+RUN npm ci
+COPY . .
+RUN npm run build
+FROM $STATIC_IMAGE
+COPY --from=build /app/dist /srv
+EXPOSE 8080
+CMD ["httpd", "-f", "-p", "8080", "-h", "/srv"]
+"#
+        }
+        "nuxt" => {
+            r#"ARG BUILD_IMAGE
+FROM $BUILD_IMAGE AS build
+WORKDIR /app
+COPY package.json package-lock.json ./
+RUN npm ci
+COPY . .
+RUN npm run build
+FROM $BUILD_IMAGE
+WORKDIR /app
+COPY --from=build /app/.output ./
+ENV NITRO_HOST=0.0.0.0
+EXPOSE 3000
+CMD ["node", "server/index.mjs"]
+"#
+        }
+        "fastapi" => {
+            r#"ARG BUILD_IMAGE
+FROM $BUILD_IMAGE
+WORKDIR /app
+COPY requirements.txt ./
+RUN python -m pip install --no-cache-dir --require-hashes -r requirements.txt
+COPY . .
+ENV WEB_CONCURRENCY=1
+EXPOSE 8000
+CMD ["sh", "-c", "exec python -m uvicorn app:app --host 0.0.0.0 --port 8000 --workers \"$WEB_CONCURRENCY\""]
+"#
+        }
+        _ => {
+            r#"ARG BUILD_IMAGE
+FROM $BUILD_IMAGE AS build
+WORKDIR /app
+COPY . .
+RUN npm ci && npm run build --if-present && npm prune --omit=dev
+FROM $BUILD_IMAGE
+WORKDIR /app
+COPY --from=build /app ./
+ENV HOST=0.0.0.0
+EXPOSE 3000
+CMD ["npm", "start"]
+"#
+        }
+    };
+    (
+        [(
+            axum::http::header::CONTENT_TYPE,
+            "text/plain; charset=utf-8",
+        )],
+        script,
+    )
+        .into_response()
+}
+
+fn problem(code: StatusCode, error: impl Into<String>) -> Response {
+    (code, Json(msg(error))).into_response()
+}
+
+fn is_digest(image: &str) -> bool {
+    let Some((repository, digest)) = image.rsplit_once("@sha256:") else {
+        return false;
+    };
+    !repository.is_empty()
+        && !repository.starts_with('-')
+        && repository.contains('/')
+        && repository
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"./:_-".contains(&byte))
+        && digest.len() == 64
+        && digest.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+fn validate(spec: &Spec) -> Result<Recipe, String> {
+    let recipe = recipe(&spec.recipe)?;
+    if !recipe.versions.contains(&spec.version.as_str()) {
+        return Err("Select a supported runtime version.".into());
+    }
+    if !spec.hostname.is_empty()
+        && (spec.hostname.len() > 253
+            || spec.hostname.split('.').any(|label| {
+                label.is_empty()
+                    || label.starts_with('-')
+                    || label.ends_with('-')
+                    || !label
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+            }))
+    {
+        return Err("Enter a valid route hostname.".into());
+    }
+    if !spec.readiness.starts_with('/')
+        || spec.readiness.starts_with("//")
+        || spec.readiness.len() > 128
+        || !spec
+            .readiness
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"-_/.".contains(&byte))
+    {
+        return Err("Enter a local readiness path such as /healthz.".into());
+    }
+    if spec
+        .memory_mib
+        .is_some_and(|memory| !(64..=32768).contains(&memory))
+        || spec.cpus.is_some_and(|cpus| !(0.25..=32.0).contains(&cpus))
+        || spec
+            .workers
+            .is_some_and(|workers| recipe.id != "fastapi" || !(1..=32).contains(&workers))
+        || spec.host_port.is_some_and(|port| port < 1024)
+    {
+        return Err(
+            "The worker count, port, or resource limit is outside this template's range.".into(),
+        );
+    }
+    if spec.connect_mongo && !matches!(recipe.id, "mern" | "mean") {
+        return Err(
+            "External MongoDB is supported by the React and Angular Express templates.".into(),
+        );
+    }
+    if recipe.workload == "database" && (spec.host_port.is_some() || !spec.hostname.is_empty()) {
+        return Err(
+            "Database ports are private. Public database traffic requires a dedicated TCP tunnel."
+                .into(),
+        );
+    }
+    if !spec.existing.is_empty() {
+        if recipe.workload != "database" {
+            parse_upstream(&spec.existing)
+                .ok_or_else(|| "Use an HTTP or HTTPS upstream origin.")?;
+            let (_, authority) = spec.existing.split_once("://").unwrap_or_default();
+            if !(spec.existing.starts_with("http://") || spec.existing.starts_with("https://"))
+                || authority.contains(['@', '?', '#'])
+                || authority.trim_end_matches('/').contains('/')
+            {
+                return Err(
+                    "Use an HTTP or HTTPS origin without credentials, a path, or a query.".into(),
+                );
+            }
+        } else {
+            parse_listen(&spec.existing).ok_or_else(|| "Enter a private database IP and port.")?;
+        }
+    } else if !spec.image.is_empty()
+        && (!is_digest(&spec.image)
+            || !recipe.repository.is_empty()
+                && spec.image.split('@').next() != Some(recipe.repository))
+    {
+        return Err("Enter a registry image digest from the selected catalog repository.".into());
+    }
+    Ok(recipe)
+}
+
+async fn save(State(state): State<Arc<Admin>>, Json(draft): Json<Draft>) -> Response {
+    if !slug(&draft.name) {
+        return problem(
+            StatusCode::BAD_REQUEST,
+            "Use lowercase letters, numbers, and hyphens, starting with a letter.",
+        );
+    }
+    let template = match validate(&draft.spec) {
+        Ok(recipe) => recipe,
+        Err(error) => return problem(StatusCode::BAD_REQUEST, error),
+    };
+    let _gate = state.deployment.lock().await;
+    let root = root(&state);
+    let mut record = match read_record(&root, &draft.name) {
+        Ok(record) => record,
+        Err(_) if root.join(&draft.name).join("deployment.json").exists() => {
+            return problem(
+                StatusCode::CONFLICT,
+                "The existing deployment record could not be loaded.",
+            );
+        }
+        Err(_) if all(&root).len() >= 128 => {
+            return problem(StatusCode::CONFLICT, "Local deployment history is full.");
+        }
+        Err(_) => Record {
+            name: draft.name,
+            draft: draft.spec.clone(),
+            current: None,
+            previous: None,
+            pending: None,
+            events: vec![],
+        },
+    };
+    if record.active() || record.phase() == "recoveryRequired" {
+        return problem(
+            StatusCode::CONFLICT,
+            "Resolve the active deployment or recovery first.",
+        );
+    }
+    if let Some(current) = &record.current {
+        if current.spec.recipe != draft.spec.recipe
+            || current.spec.engine != draft.spec.engine
+            || current.spec.existing.is_empty() != draft.spec.existing.is_empty()
+            || template.workload == "database" && current.spec.version != draft.spec.version
+        {
+            return problem(
+                StatusCode::CONFLICT,
+                "Use a separate deployment for engine changes or a managed database version migration.",
+            );
+        }
+    }
+    record.draft = draft.spec;
+    if std::fs::create_dir_all(root.join(&record.name)).is_err() {
+        return problem(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Could not open deployment history.",
+        );
+    }
+    match record.event(&root, "draft", "Deployment plan saved") {
+        Ok(()) => Json(record.view(true)).into_response(),
+        Err(error) => problem(StatusCode::INTERNAL_SERVER_ERROR, error),
+    }
+}
+
+async fn apply(State(state): State<Arc<Admin>>, IdPath(name): IdPath<String>) -> Response {
+    begin(state, name, false).await
+}
+
+async fn rollback(State(state): State<Arc<Admin>>, IdPath(name): IdPath<String>) -> Response {
+    begin(state, name, true).await
+}
+
+async fn begin(state: Arc<Admin>, name: String, rollback: bool) -> Response {
+    let _gate = state.deployment.lock().await;
+    let root = root(&state);
+    let mut record = match read_record(&root, &name) {
+        Ok(record) => record,
+        Err(error) => return problem(StatusCode::NOT_FOUND, error),
+    };
+    if all(&root).iter().any(Record::active) {
+        return problem(
+            StatusCode::CONFLICT,
+            "A deployment is already running on this host.",
+        );
+    }
+    let recovering = record.phase() == "recoveryRequired";
+    if rollback && record.previous.is_none() && !recovering {
+        return problem(
+            StatusCode::CONFLICT,
+            "There is no verified revision to restore.",
+        );
+    }
+    if !rollback && recovering {
+        return problem(
+            StatusCode::CONFLICT,
+            "Recover the pending revision before starting a new deployment.",
+        );
+    }
+    let spec = if rollback && !recovering {
+        &record.previous.as_ref().unwrap().spec
+    } else {
+        &record.draft
+    };
+    if spec.existing.is_empty() && execution_engine() != Some(spec.engine) {
+        return problem(
+            StatusCode::CONFLICT,
+            "Export the Compose bundle or enable its selected host engine.",
+        );
+    }
+    if let Err(error) = record.event(&root, "queued", "Deployment queued") {
+        return problem(StatusCode::INTERNAL_SERVER_ERROR, error);
+    }
+    let response = (StatusCode::ACCEPTED, Json(record.view(false))).into_response();
+    let state = state.clone();
+    tokio::spawn(async move {
+        if recovering {
+            recover(&state, &root, &mut record, "Recovery requested").await;
+        } else if let Err(error) = execute(&state, &root, &mut record, rollback).await {
+            if record.pending.is_some() {
+                recover(&state, &root, &mut record, error).await;
+            } else {
+                let _ = record.event(&root, "failed", error);
+            }
+        }
+    });
+    response
+}
+
+async fn execute(
+    state: &Arc<Admin>,
+    root: &Path,
+    record: &mut Record,
+    rollback: bool,
+) -> Result<(), String> {
+    record.event(
+        root,
+        "preparing",
+        "Checking the template and deployment engine",
+    )?;
+    let revision = if rollback {
+        record
+            .previous
+            .clone()
+            .ok_or("No verified revision is available.")?
+    } else {
+        let template = validate(&record.draft)?;
+        make_revision(root, &record.name, template, &record.draft).await?
+    };
+    record.pending = Some(revision.clone());
+    record.event(
+        root,
+        "starting",
+        "Starting the selected revision and checking readiness",
+    )?;
+    activate(state, root, &record.name, &revision).await?;
+    let _gate = state.deployment.lock().await;
+    let prior = record.current.clone();
+    let older = record.previous.clone();
+    record.previous = record.current.replace(revision.clone());
+    record.pending = None;
+    if let Err(error) = record.event(root, "healthy", "Readiness checks passed") {
+        record.current = prior;
+        record.previous = older;
+        record.pending = Some(revision);
+        return Err(error);
+    }
+    if let Some(prior) = &prior {
+        if separate_projects(prior, &revision) {
+            if let Err(error) = stop_revision(root, &record.name, prior).await {
+                let _ = record.event(
+                    root,
+                    "healthy",
+                    format!(
+                        "New revision is serving. The previous container remains running. {error}"
+                    ),
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn recover(state: &Arc<Admin>, root: &Path, record: &mut Record, message: impl Into<String>) {
+    if record.event(root, "reverting", message).is_err() {
+        return;
+    }
+    let result = async {
+        if let Some(previous) = &record.current {
+            activate(state, root, &record.name, previous).await?;
+        }
+        if let Some(pending) = &record.pending {
+            if record
+                .current
+                .as_ref()
+                .is_none_or(|current| separate_projects(current, pending))
+            {
+                stop_revision(root, &record.name, pending).await?;
+            }
+        }
+        Ok::<(), String>(())
+    }
+    .await;
+    match result {
+        Ok(()) => {
+            record.pending = None;
+            let _ = record.event(
+                root,
+                "failed",
+                "The attempted deployment failed and the prior state was restored",
+            );
+        }
+        Err(error) => {
+            let _ = record.event(root, "recoveryRequired", error);
+        }
+    }
+}
+
+fn export_image(record: &Record, recipe: Recipe) -> String {
+    if let Some(revision) = record
+        .current
+        .as_ref()
+        .filter(|current| current.spec == record.draft)
+    {
+        return revision.image.clone();
+    }
+    if !record.draft.image.is_empty() {
+        return record.draft.image.clone();
+    }
+    if recipe.repository.is_empty() {
+        return secret_ref("PINGHUB_APP_IMAGE");
+    }
+    format!("{}:{}", recipe.repository, record.draft.version)
+}
+
+fn secret_keys(recipe: Recipe, spec: &Spec) -> Vec<&'static str> {
+    match recipe.id {
+        "postgres" | "pgvector" => vec!["POSTGRES_PASSWORD"],
+        "mysql" => vec!["MYSQL_ROOT_PASSWORD", "MYSQL_PASSWORD"],
+        "qdrant" => vec!["QDRANT_API_KEY"],
+        "mern" | "mean" if spec.connect_mongo => vec!["MONGODB_URI"],
+        _ => vec![],
+    }
+}
+
+fn secret_ref(name: &str) -> String {
+    let open = '$'.to_string() + "{";
+    format!("{open}{name}:?Provide {name}}}")
+}
+
+fn compose(recipe: Recipe, spec: &Spec, image: &str, managed: bool) -> Result<String, String> {
+    if !spec.existing.is_empty() {
+        return Err("Existing service connections do not need Compose.".into());
+    }
+    let mut environment = Map::new();
+    let mut container = json!({
+        "image": image, "restart": "unless-stopped", "init": true,
+        "mem_limit": format!("{}m", spec.memory_mib.unwrap_or(recipe.memory)),
+        "cpus": spec.cpus.unwrap_or(1.0), "expose": [recipe.port],
+    });
+    let mut data_volume = None;
+    match recipe.id {
+        "postgres" | "pgvector" => {
+            environment.insert("POSTGRES_USER".into(), json!("pinghub"));
+            environment.insert("POSTGRES_DB".into(), json!("app"));
+            environment.insert(
+                "POSTGRES_PASSWORD".into(),
+                json!(secret_ref("POSTGRES_PASSWORD")),
+            );
+            data_volume = Some("/var/lib/postgresql/data");
+            container["healthcheck"] = json!({"test": ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "pinghub", "-d", "app"], "interval": "3s", "timeout": "2s", "retries": 20});
+        }
+        "mysql" => {
+            environment.insert("MYSQL_DATABASE".into(), json!("app"));
+            environment.insert("MYSQL_USER".into(), json!("pinghub"));
+            environment.insert("MYSQL_PASSWORD".into(), json!(secret_ref("MYSQL_PASSWORD")));
+            environment.insert(
+                "MYSQL_ROOT_PASSWORD".into(),
+                json!(secret_ref("MYSQL_ROOT_PASSWORD")),
+            );
+            data_volume = Some("/var/lib/mysql");
+            container["healthcheck"] = json!({"test": ["CMD", "mysqladmin", "ping", "--host=127.0.0.1", "--silent"], "interval": "3s", "timeout": "2s", "retries": 30});
+        }
+        "qdrant" => {
+            environment.insert(
+                "QDRANT__SERVICE__API_KEY".into(),
+                json!(secret_ref("QDRANT_API_KEY")),
+            );
+            data_volume = Some("/qdrant/storage");
+        }
+        "fastapi" => {
+            if let Some(workers) = spec.workers {
+                environment.insert("WEB_CONCURRENCY".into(), json!(workers.to_string()));
+            }
+        }
+        "mern" | "mean" if spec.connect_mongo => {
+            environment.insert("MONGODB_URI".into(), json!(secret_ref("MONGODB_URI")));
+        }
+        _ => {}
+    }
+    if !environment.is_empty() {
+        container["environment"] = Value::Object(environment);
+    }
+    let mut spec_doc = json!({ "services": { "app": container } });
+    if let Some(target) = data_volume {
+        spec_doc["services"]["app"]["volumes"] = json!([format!("data:{target}")]);
+        spec_doc["volumes"] = json!({ "data": {} });
+    } else if let Some(network) = managed
+        .then(|| std::env::var("PINGHUB_DEPLOYMENT_NETWORK").ok())
+        .flatten()
+    {
+        if !slug(&network) {
+            return Err("Invalid approved host engine network name.".into());
+        }
+        let alias = format!("{}-app", secret_ref("COMPOSE_PROJECT_NAME"));
+        spec_doc["services"]["app"]["networks"] = json!({ "proxy": { "aliases": [alias] } });
+        spec_doc["networks"] = json!({ "proxy": { "external": true, "name": network } });
+    } else {
+        let port = if managed && spec.host_port.is_none() {
+            String::new()
+        } else {
+            public_port(recipe, spec).to_string()
+        };
+        spec_doc["services"]["app"]["ports"] = json!([format!("127.0.0.1:{port}:{}", recipe.port)]);
+    }
+    serde_yaml::to_string(&spec_doc).map_err(|_| "Could not generate a Compose bundle.".into())
+}
+
+fn public_port(recipe: Recipe, spec: &Spec) -> u16 {
+    spec.host_port.unwrap_or(recipe.port + 10000)
+}
+
+async fn make_revision(
+    root: &Path,
+    name: &str,
+    recipe: Recipe,
+    spec: &Spec,
+) -> Result<Revision, String> {
+    if !spec.existing.is_empty() {
+        return Ok(Revision {
+            spec: spec.clone(),
+            image: String::new(),
+            compose: String::new(),
+            slot: None,
+        });
+    }
+    let provider = spec.engine.program();
+    let mut version = Command::new(provider);
+    version.args(["compose", "version"]);
+    run(
+        version,
+        15,
+        "The configured engine did not provide Compose.",
+    )
+    .await?;
+    let mut image = spec.image.clone();
+    if image.is_empty() {
+        if recipe.repository.is_empty() {
+            return Err(
+                "Build the application from its lockfile and enter its image digest.".into(),
+            );
+        }
+        let tag = format!("{}:{}", recipe.repository, spec.version);
+        let mut pull = Command::new(provider);
+        pull.args(["pull", &tag]);
+        run(pull, 180, "Could not pull the selected catalog image.").await?;
+        let mut inspect = Command::new(provider);
+        inspect.args([
+            "image",
+            "inspect",
+            "--format",
+            "{{json .RepoDigests}}",
+            &tag,
+        ]);
+        let result = run(inspect, 15, "Could not verify the image digest.").await?;
+        let digests: Vec<String> = serde_json::from_str(result.trim())
+            .map_err(|_| "Could not read the resolved image digest.")?;
+        image = digests
+            .iter()
+            .filter_map(|digest| digest.rsplit_once('@'))
+            .find_map(|(repository, digest)| {
+                let same = repository == recipe.repository
+                    || recipe.repository.strip_prefix("docker.io/") == Some(repository)
+                    || recipe.repository.strip_prefix("docker.io/library/") == Some(repository);
+                let canonical = format!("{}@{digest}", recipe.repository);
+                (same && is_digest(&canonical)).then_some(canonical)
+            })
+            .ok_or("The engine did not identify an immutable digest in the catalog repository.")?;
+    }
+    let bundle = compose(recipe, spec, &image, true)?;
+    ensure_credentials(&root.join(name), recipe, spec)?;
+    let slot = (recipe.workload != "database"
+        && (spec.host_port.is_none() || std::env::var_os("PINGHUB_DEPLOYMENT_NETWORK").is_some()))
+    .then(|| fresh_token()[..10].to_string());
+    Ok(Revision {
+        spec: spec.clone(),
+        image,
+        compose: bundle,
+        slot,
+    })
+}
+
+fn ensure_credentials(path: &Path, recipe: Recipe, spec: &Spec) -> Result<(), String> {
+    let file = path.join("credentials.env");
+    let mut text = std::fs::read_to_string(&file).unwrap_or_default();
+    for key in secret_keys(recipe, spec) {
+        if text
+            .lines()
+            .any(|line| line.split_once('=').is_some_and(|(name, _)| name == key))
+        {
+            continue;
+        }
+        let value = if key == "MONGODB_URI" {
+            let value = std::env::var("PINGHUB_DEPLOYMENT_MONGODB_URI")
+                .map_err(|_| "Set the existing MongoDB URI in the host environment.")?;
+            if !(value.starts_with("mongodb://") || value.starts_with("mongodb+srv://"))
+                || value.contains(['\n', '\r', '\''])
+            {
+                return Err("The host MongoDB URI has an invalid format.".into());
+            }
+            value
+        } else {
+            fresh_token()
+        };
+        text.push_str(&format!("{key}='{value}'\n"));
+    }
+    write_atomic(&file, text.as_bytes())
+        .map_err(|_| "Could not prepare private engine credentials.".into())
+}
+
+fn project(name: &str, slot: Option<&str>) -> String {
+    match slot {
+        Some(slot) => format!("pinghub-{name}-{slot}"),
+        None => format!("pinghub-{name}"),
+    }
+}
+
+fn compose_file(slot: Option<&str>) -> String {
+    slot.map_or_else(
+        || "compose.yaml".to_string(),
+        |slot| format!("compose-{slot}.yaml"),
+    )
+}
+
+fn engine_command(engine: Engine, root: &Path, name: &str, slot: Option<&str>) -> Command {
+    let mut command = Command::new(engine.program());
+    command.current_dir(root.join(name)).arg("compose").args([
+        "-p",
+        &project(name, slot),
+        "-f",
+        &compose_file(slot),
+        "--env-file",
+        "credentials.env",
+    ]);
+    for name in [
+        "POSTGRES_PASSWORD",
+        "MYSQL_PASSWORD",
+        "MYSQL_ROOT_PASSWORD",
+        "QDRANT_API_KEY",
+        "MONGODB_URI",
+    ] {
+        command.env_remove(name);
+    }
+    command
+}
+
+fn separate_projects(left: &Revision, right: &Revision) -> bool {
+    left.spec.existing.is_empty() && right.spec.existing.is_empty() && left.slot != right.slot
+}
+
+async fn activate(
+    state: &Arc<Admin>,
+    root: &Path,
+    name: &str,
+    revision: &Revision,
+) -> Result<(), String> {
+    let spec = &revision.spec;
+    let recipe = validate(spec)?;
+    let endpoint = if !spec.existing.is_empty() {
+        if recipe.workload == "database" {
+            let address =
+                parse_listen(&spec.existing).ok_or_else(|| "Invalid database endpoint.")?;
+            tokio::time::timeout(
+                Duration::from_secs(3),
+                tokio::net::TcpStream::connect(address),
+            )
+            .await
+            .map_err(|_| "The existing database connection timed out.")?
+            .map_err(|_| "The existing database endpoint is unavailable.")?;
+            return Ok(());
+        }
+        spec.existing.trim_end_matches('/').to_owned()
+    } else {
+        if execution_engine() != Some(spec.engine) {
+            return Err("The approved engine changed before activation.".into());
+        }
+        let slot = revision.slot.as_deref();
+        write_atomic(
+            &root.join(name).join(compose_file(slot)),
+            revision.compose.as_bytes(),
+        )
+        .map_err(|_| "Could not write the selected Compose revision.")?;
+        let mut command = engine_command(spec.engine, root, name, slot);
+        command
+            .args(["up", "-d", "--no-build"])
+            // A detached runtime can keep the Compose provider's output pipes open.
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        run(
+            command,
+            150,
+            "Compose could not activate the selected revision.",
+        )
+        .await?;
+        if recipe.workload == "database" {
+            return wait_database(spec.engine, name, recipe).await;
+        }
+        let document: Value = serde_yaml::from_str(&revision.compose)
+            .map_err(|_| "The stored Compose bundle could not be read.")?;
+        if document["networks"]["proxy"]["external"].as_bool() == Some(true) {
+            format!("http://{}-app:{}", project(name, slot), recipe.port)
+        } else if revision.slot.is_some() {
+            let mut command = Command::new(spec.engine.program());
+            let id = deployment_container(spec.engine, name, slot).await?;
+            command.args(["port", &id, &format!("{}/tcp", recipe.port)]);
+            let mapping = run(command, 8, "Could not find the private application port.").await?;
+            let address = mapping
+                .lines()
+                .find_map(|line| parse_listen(line.trim()))
+                .filter(|address| address.ip().is_loopback())
+                .ok_or("Compose did not report a loopback application port.")?;
+            format!("http://{address}")
+        } else {
+            format!("http://127.0.0.1:{}", public_port(recipe, spec))
+        }
+    };
+    let readiness = format!("{endpoint}{}", spec.readiness);
+    let until = Instant::now() + Duration::from_secs(60);
+    loop {
+        let mut probe = Command::new("curl");
+        probe.args([
+            "-q",
+            "--noproxy",
+            "*",
+            "--fail",
+            "--silent",
+            "--max-time",
+            "2",
+            "--output",
+            if cfg!(windows) { "NUL" } else { "/dev/null" },
+            "--",
+            &readiness,
+        ]);
+        if run(probe, 3, "Application readiness probe failed.")
+            .await
+            .is_ok()
+        {
+            break;
+        }
+        if Instant::now() >= until {
+            return Err("Application did not become ready on the configured path.".into());
+        }
+        tokio::time::sleep(Duration::from_millis(650)).await;
+    }
+    let route = format!("deployment-{name}");
+    let changed = if !spec.hostname.is_empty() {
+        attach(state, &route, &spec.hostname, &endpoint)
+            .await
+            .status()
+            .is_success()
+    } else if state
+        .snapshot
+        .load()
+        .config
+        .http
+        .routers
+        .contains_key(&route)
+    {
+        detach(state, &route).await.status().is_success()
+    } else {
+        true
+    };
+    if !changed {
+        return Err(
+            "Application reached readiness, but Pinghub could not update its route.".into(),
+        );
+    }
+    Ok(())
+}
+
+async fn deployment_container(
+    engine: Engine,
+    name: &str,
+    slot: Option<&str>,
+) -> Result<String, String> {
+    let mut command = Command::new(engine.program());
+    command.args([
+        "ps",
+        "--quiet",
+        "--filter",
+        &format!("label=com.docker.compose.project={}", project(name, slot)),
+        "--filter",
+        "label=com.docker.compose.service=app",
+    ]);
+    let result = run(command, 6, "Could not find the deployment container.").await?;
+    let id = result.trim();
+    if id.is_empty() || !id.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(
+            "The deployment did not have exactly one running application container.".into(),
+        );
+    }
+    Ok(id.to_owned())
+}
+
+async fn wait_database(engine: Engine, name: &str, recipe: Recipe) -> Result<(), String> {
+    let until = Instant::now() + Duration::from_secs(70);
+    loop {
+        if let Ok(id) = deployment_container(engine, name, None).await {
+            let mut check = Command::new(engine.program());
+            let active_check = recipe.id == "qdrant" || engine == Engine::Podman;
+            if recipe.id == "qdrant" {
+                check.args(["exec", &id, "bash", "-c", r#"exec 3<>/dev/tcp/127.0.0.1/6333 && printf 'GET /readyz HTTP/1.1\r\nHost: localhost\r\napi-key: %s\r\nConnection: close\r\n\r\n' "$QDRANT__SERVICE__API_KEY" >&3 && IFS= read -r response <&3 && [[ "$response" == "HTTP/1.1 200 "* ]]"#]);
+            } else if engine == Engine::Podman {
+                // Rootless Podman can run without a systemd health timer.
+                check.args(["healthcheck", "run", &id]);
+            } else {
+                check.args(["inspect", "--format", "{{.State.Health.Status}}", &id]);
+            }
+            if run(check, 8, "Database readiness check failed.")
+                .await
+                .is_ok_and(|result| active_check || result.trim() == "healthy")
+            {
+                return Ok(());
+            }
+        }
+        if Instant::now() >= until {
+            return Err("Database did not pass its readiness check.".into());
+        }
+        tokio::time::sleep(Duration::from_millis(750)).await;
+    }
+}
+
+async fn stop_revision(root: &Path, name: &str, revision: &Revision) -> Result<(), String> {
+    if !revision.spec.existing.is_empty() {
+        return Ok(());
+    }
+    if execution_engine() != Some(revision.spec.engine) {
+        return Err("The host engine changed before recovery.".into());
+    }
+    let slot = revision.slot.as_deref();
+    let work = root.join(name);
+    let compose = work.join(compose_file(slot));
+    if !compose.exists() {
+        return Ok(());
+    }
+    let mut command = engine_command(revision.spec.engine, root, name, slot);
+    command.args(["down", "--timeout", "15"]);
+    run(
+        command,
+        30,
+        "Could not stop the previous deployment. Its named data volumes were retained.",
+    )
+    .await?;
+    if slot.is_some() {
+        let _ = std::fs::remove_file(compose);
+    }
+    Ok(())
+}
+
+pub async fn reconcile(state: Arc<Admin>) {
+    let root = root(&state);
+    let _gate = state.deployment.lock().await;
+    for mut record in all(&root).into_iter().filter(Record::active) {
+        let phase = if record.pending.is_some() {
+            "recoveryRequired"
+        } else {
+            "failed"
+        };
+        let _ = record.event(
+            &root,
+            phase,
+            "Daemon restarted during deployment. Check the container state before retrying.",
+        );
+    }
+}
+
+async fn run(mut command: Command, seconds: u64, error: &str) -> Result<String, String> {
+    command.stdin(Stdio::null()).kill_on_drop(true);
+    let output = tokio::time::timeout(Duration::from_secs(seconds), command.output())
+        .await
+        .map_err(|_| format!("{error} The operation timed out."))?
+        .map_err(|_| error.to_owned())?;
+    if !output.status.success() || output.stdout.len() > 256 * 1024 {
+        return Err(error.into());
+    }
+    String::from_utf8(output.stdout).map_err(|_| error.into())
+}
+
+pub(crate) fn workloads(state: &Admin) -> Vec<(String, &'static str, String)> {
+    all(&root(state))
+        .into_iter()
+        .filter_map(|record| {
+            let active = record.current.as_ref()?;
+            let kind = recipe(&active.spec.recipe).ok()?.workload;
+            Some((record.name, kind, record.events.last()?.phase.clone()))
+        })
+        .collect()
+}
+
+pub(crate) async fn database_counters(state: &Admin, name: &str) -> Option<(u64, u64)> {
+    if std::env::var("PINGHUB_DEPLOYMENT_DB_METRICS").as_deref() != Ok("true") {
+        return None;
+    }
+    let root = root(state);
+    let record = read_record(&root, name).ok()?;
+    let revision = record.current.as_ref()?;
+    let spec = &revision.spec;
+    if !matches!(spec.recipe.as_str(), "postgres" | "pgvector")
+        || !spec.existing.is_empty()
+        || execution_engine() != Some(spec.engine)
+    {
+        return None;
+    }
+    let id = deployment_container(spec.engine, name, None).await.ok()?;
+    let mut query = Command::new(spec.engine.program());
+    query.args(["exec", &id, "psql", "-XqAt", "-U", "pinghub", "-d", "app",
+        "--set", "ON_ERROR_STOP=1", "--command",
+        "SET statement_timeout TO '1s'; SET default_transaction_read_only TO on; SELECT numbackends, xact_commit + xact_rollback FROM pg_stat_database WHERE datname = current_database();"]);
+    let text = run(query, 4, "Database statistics could not be sampled.")
+        .await
+        .ok()?;
+    let (connections, transactions) = text.trim().split_once('|')?;
+    Some((connections.parse().ok()?, transactions.parse().ok()?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn database_bundle_retains_private_storage_and_uses_a_password_reference() {
+        let spec: Spec =
+            serde_json::from_value(json!({"recipe":"postgres", "version":"17", "engine":"podman"}))
+                .unwrap();
+        let recipe = validate(&spec).unwrap();
+        let encoded = compose(recipe, &spec, "postgres:17", false).unwrap();
+        let compose: Value = serde_yaml::from_str(&encoded).unwrap();
+        let service = &compose["services"]["app"];
+        assert!(service.get("ports").is_none());
+        assert!(service["volumes"][0].as_str().unwrap().starts_with("data:"));
+        assert_eq!(service["healthcheck"]["test"][3], "127.0.0.1");
+        assert!(service["environment"]["POSTGRES_PASSWORD"]
+            .as_str()
+            .unwrap()
+            .contains("Provide"));
+    }
+}

@@ -1,0 +1,672 @@
+use std::collections::BTreeMap;
+use std::net::SocketAddr;
+
+use pinghub_config::{
+    Config, EntryPoint, EntryPointHttp, EntrypointTls, Router, Service, Strategy, UpstreamServer,
+};
+use serde_json::{Map, Value};
+
+pub(crate) fn translate(
+    kind: &str,
+    text: &str,
+    host: &str,
+    listen: &str,
+) -> Result<Config, String> {
+    let imported = match kind {
+        "nginx" => pinghub_config::from_nginx_import(text),
+        "traefik" => traefik(text, listen),
+        "caddy" => caddy(text),
+        "apache" => apache(text),
+        "tomcat" => tomcat(text, host, listen),
+        _ => Err("Choose Nginx, Caddy, Traefik, Apache HTTP Server, or Tomcat.".into()),
+    }?;
+    if imported.http.routers.is_empty() {
+        return Err("No supported reverse-proxy routes were found.".into());
+    }
+    let yaml = serde_yaml::to_string(&imported).map_err(|error| error.to_string())?;
+    pinghub_config::load_yaml(&yaml).map_err(|errors| {
+        errors
+            .iter()
+            .map(|error| format!("{}: {}", error.path, error.message))
+            .collect::<Vec<_>>()
+            .join("\n")
+    })?;
+    Ok(imported)
+}
+
+fn route(
+    config: &mut Config,
+    address: &str,
+    tls: bool,
+    hosts: &[&str],
+    path: &str,
+    urls: &[String],
+) -> Result<(), String> {
+    let address = address
+        .parse::<SocketAddr>()
+        .map_err(|_| "Use an explicit listener address.")?;
+    if urls.is_empty()
+        || hosts.iter().any(|host| host.contains(['`', '*', '$']))
+        || path.contains(['`', '$', '*'])
+    {
+        return Err(
+            "A wildcard, dynamic matcher, or empty upstream needs manual translation.".into(),
+        );
+    }
+    let entry = if let Some((name, existing)) = config
+        .entry_points
+        .iter()
+        .find(|(_, value)| value.address == address.to_string())
+    {
+        if tls != existing.http.tls.is_some() {
+            return Err("A listener mixes TLS and HTTP.".into());
+        }
+        name.clone()
+    } else {
+        let name = format!("listen-{}", config.entry_points.len() + 1);
+        config.entry_points.insert(
+            name.clone(),
+            EntryPoint {
+                address: address.to_string(),
+                http: EntryPointHttp {
+                    tls: tls.then(EntrypointTls::default),
+                    ..Default::default()
+                },
+                tcp: None,
+                proxy_protocol: None,
+            },
+        );
+        name
+    };
+    let key = format!("route-{}", config.http.routers.len() + 1);
+    let mut service: Service =
+        serde_json::from_value(serde_json::json!({})).map_err(|e| e.to_string())?;
+    service.load_balancer.servers = urls
+        .iter()
+        .map(|url| UpstreamServer {
+            url: url.clone(),
+            weight: 1,
+        })
+        .collect();
+    config.http.services.insert(key.clone(), service);
+    let prefix = format!("PathPrefix(`{path}`)");
+    let rule = if hosts.is_empty() {
+        prefix
+    } else {
+        let hosts = hosts
+            .iter()
+            .map(|host| format!("Host(`{host}`)"))
+            .collect::<Vec<_>>()
+            .join(" || ");
+        format!("({hosts}) && {prefix}")
+    };
+    config.http.routers.insert(
+        key.clone(),
+        Router {
+            rule,
+            entry_points: vec![entry],
+            middlewares: vec![],
+            service: key,
+            priority: None,
+            tls: None,
+        },
+    );
+    Ok(())
+}
+
+fn caddy(text: &str) -> Result<Config, String> {
+    let input: Value = serde_json::from_str(text)
+        .map_err(|_| "Provide effective Caddy JSON or select an approved Caddyfile source.")?;
+    let servers = input
+        .pointer("/apps/http/servers")
+        .and_then(Value::as_object)
+        .ok_or("Caddy JSON contains no HTTP servers.")?;
+    let mut config = Config::default();
+    config.entry_points.clear();
+    let apps = input.get("apps").and_then(Value::as_object).unwrap();
+    if apps.keys().any(|key| key != "http" && key != "tls") {
+        return Err("This Caddy configuration includes additional apps.".into());
+    }
+    for server in servers.values() {
+        if let Some(policies) = server.get("tls_connection_policies") {
+            let default = policies.as_array().is_some_and(|rows| {
+                rows.is_empty()
+                    || matches!(rows.as_slice(), [policy] if policy.as_object().is_some_and(Map::is_empty))
+            });
+            if !default {
+                return Err("Custom Caddy TLS policies, including client authentication, need manual translation.".into());
+            }
+        }
+        let addresses = server
+            .get("listen")
+            .and_then(Value::as_array)
+            .ok_or("Caddy listener missing.")?;
+        let routes = server
+            .get("routes")
+            .and_then(Value::as_array)
+            .ok_or("Caddy routes missing.")?;
+        for addr in addresses.iter().filter_map(Value::as_str) {
+            let bind = normalize(addr);
+            let tls = addr.ends_with(":443") || server.get("tls_connection_policies").is_some();
+            if tls
+                && server
+                    .pointer("/automatic_https/disable_redirects")
+                    .and_then(Value::as_bool)
+                    != Some(true)
+            {
+                return Err(
+                    "Caddy automatic redirects require an explicit migration review.".into(),
+                );
+            }
+            visit_caddy(routes, &mut config, &bind, tls, &[], "/", 0)?;
+        }
+    }
+    Ok(config)
+}
+
+fn visit_caddy(
+    routes: &[Value],
+    config: &mut Config,
+    bind: &str,
+    tls: bool,
+    parent_hosts: &[&str],
+    parent_path: &str,
+    depth: usize,
+) -> Result<(), String> {
+    if depth > 16 {
+        return Err("Caddy routes are nested too deeply.".into());
+    }
+    for item in routes {
+        let matchers = item.get("match").and_then(Value::as_array);
+        if matchers.is_some_and(|m| {
+            m.len() > 1
+                || m.iter().any(|m| {
+                    m.as_object().is_none_or(|fields| {
+                        fields.keys().any(|key| key != "host" && key != "path")
+                    })
+                })
+        }) {
+            return Err(
+                "Caddy route uses a matcher or matcher combination that needs review.".into(),
+            );
+        }
+        let matcher = matchers.and_then(|m| m.first());
+        let hosts = matcher
+            .and_then(|m| m.get("host"))
+            .and_then(Value::as_array)
+            .map(|m| m.iter().filter_map(Value::as_str).collect::<Vec<_>>());
+        if hosts.is_some() && !parent_hosts.is_empty() {
+            return Err("Nested Caddy host matchers need review.".into());
+        }
+        let hosts = hosts.as_deref().unwrap_or(parent_hosts);
+        let paths = matcher
+            .and_then(|m| m.get("path"))
+            .and_then(Value::as_array);
+        let path = if let Some(paths) = paths {
+            if paths.len() != 1 || parent_path != "/" {
+                return Err("Multiple Caddy paths need review.".into());
+            }
+            let value = paths[0].as_str().ok_or("Invalid Caddy path.")?;
+            value
+                .strip_suffix('*')
+                .filter(|value| value.ends_with('/'))
+                .ok_or("Exact or partial Caddy path needs review.")?
+        } else {
+            parent_path
+        };
+        let handlers = item
+            .get("handle")
+            .and_then(Value::as_array)
+            .ok_or("Caddy route has no handler.")?;
+        if handlers.len() != 1 {
+            return Err("A Caddy handler chain needs manual translation.".into());
+        }
+        let handler = &handlers[0];
+        match handler.get("handler").and_then(Value::as_str) {
+            Some("subroute") => visit_caddy(
+                handler
+                    .get("routes")
+                    .and_then(Value::as_array)
+                    .ok_or("Invalid Caddy subroute.")?,
+                config,
+                bind,
+                tls,
+                hosts,
+                path,
+                depth + 1,
+            )?,
+            Some("reverse_proxy") => {
+                if handler
+                    .as_object()
+                    .unwrap()
+                    .keys()
+                    .any(|k| k != "handler" && k != "upstreams")
+                {
+                    return Err(
+                        "Custom Caddy upstream transport, health, or middleware needs review."
+                            .into(),
+                    );
+                }
+                let urls = handler
+                    .get("upstreams")
+                    .and_then(Value::as_array)
+                    .ok_or("Caddy upstreams missing.")?
+                    .iter()
+                    .map(|entry| {
+                        let dial = entry
+                            .get("dial")
+                            .and_then(Value::as_str)
+                            .ok_or("Invalid Caddy upstream.")?;
+                        if dial.contains(['{', '}', '/', '$']) {
+                            return Err("Dynamic Caddy upstream needs review.");
+                        }
+                        Ok(format!("http://{dial}"))
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                route(config, bind, tls, hosts, path, &urls)?;
+                let key = format!("route-{}", config.http.routers.len());
+                if let Some(service) = config.http.services.get_mut(&key) {
+                    service.load_balancer.strategy = Strategy::Random;
+                }
+            }
+            _ => return Err("Caddy handler requires manual translation.".into()),
+        }
+    }
+    Ok(())
+}
+
+fn traefik(text: &str, bind: &str) -> Result<Config, String> {
+    let mut value: Value = serde_yaml::from_str(text)
+        .map_err(|_| "Provide a Traefik YAML file-provider configuration.")?;
+    let fields = value
+        .as_object_mut()
+        .ok_or("Traefik configuration must be a mapping.")?;
+    if fields
+        .keys()
+        .any(|key| !["entryPoints", "http", "providers"].contains(&key.as_str()))
+    {
+        return Err("Traefik has additional configuration that needs review.".into());
+    }
+    if let Some(providers) = fields.remove("providers") {
+        if providers
+            .as_object()
+            .is_none_or(|p| p.keys().any(|key| key != "file"))
+        {
+            return Err(
+                "Traefik live discovery needs an explicit replacement before migration.".into(),
+            );
+        }
+    }
+    let entry_points = fields
+        .entry("entryPoints")
+        .or_insert_with(|| serde_json::json!({}));
+    let entries = entry_points
+        .as_object_mut()
+        .ok_or("Invalid Traefik entrypoints.")?;
+    for entry in entries.values_mut() {
+        if entry
+            .as_object()
+            .is_none_or(|e| e.keys().any(|key| key != "address"))
+        {
+            return Err("Traefik entrypoint options need manual translation.".into());
+        }
+        if let Some(address) = entry.get("address").and_then(Value::as_str) {
+            *entry = serde_json::json!({ "address": normalize(address) });
+        }
+    }
+    if entries.is_empty() {
+        if bind.is_empty() {
+            return Err("Supply the listener from Traefik's static configuration.".into());
+        }
+        let router_map = fields
+            .get_mut("http")
+            .and_then(|http| http.get_mut("routers"))
+            .and_then(Value::as_object_mut)
+            .ok_or("Traefik configuration has no routers.")?;
+        let mut aliases = BTreeMap::new();
+        for router in router_map.values() {
+            for entry in router
+                .get("entryPoints")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+            {
+                aliases.insert(entry.to_string(), ());
+            }
+        }
+        if aliases.len() > 1 {
+            return Err("Supply Traefik's named entrypoints to resolve multiple listeners.".into());
+        }
+        let alias = aliases.into_keys().next().unwrap_or_else(|| "web".into());
+        fields.insert(
+            "entryPoints".into(),
+            serde_json::json!({(alias): {"address": normalize(bind)}}),
+        );
+    }
+    if let Some(routers) = fields
+        .get_mut("http")
+        .and_then(|http| http.get_mut("routers"))
+        .and_then(Value::as_object_mut)
+    {
+        for router in routers.values_mut() {
+            if let Some(rule) = router.get("rule").and_then(Value::as_str) {
+                router["rule"] = Value::String(traefik_rule(rule)?);
+            }
+        }
+    }
+    serde_json::from_value(value)
+        .map_err(|error| format!("Traefik option needs manual translation: {error}"))
+}
+
+fn traefik_rule(rule: &str) -> Result<String, String> {
+    let backtick = char::from(96);
+    let mut delimiter = None;
+    let mut normalized = String::with_capacity(rule.len());
+    let mut letters = rule.chars();
+    while let Some(letter) = letters.next() {
+        match (letter, delimiter) {
+            ('"', None) => {
+                delimiter = Some('"');
+                normalized.push(backtick);
+            }
+            (ch, None) if ch == backtick => {
+                delimiter = Some(backtick);
+                normalized.push(ch);
+            }
+            (ch, Some(active)) if ch == active => {
+                delimiter = None;
+                normalized.push(backtick);
+            }
+            ('\\', Some('"')) => {
+                let next = letters.next().ok_or("Incomplete Traefik match string.")?;
+                if !matches!(next, '\\' | '"') {
+                    return Err("Escaped Traefik match string needs review.".into());
+                }
+                normalized.push(next);
+            }
+            (ch, Some('"')) if ch == backtick => {
+                return Err("Literal backticks in Traefik match strings need review.".into())
+            }
+            (ch, _) => normalized.push(ch),
+        }
+    }
+    if delimiter.is_some() {
+        return Err("Incomplete Traefik match string.".into());
+    }
+    Ok(normalized)
+}
+
+fn normalize(address: &str) -> String {
+    if let Some(port) = address
+        .strip_prefix(':')
+        .or_else(|| address.strip_prefix("*:"))
+    {
+        format!("0.0.0.0:{port}")
+    } else if address.parse::<u16>().is_ok() {
+        format!("0.0.0.0:{address}")
+    } else {
+        address.into()
+    }
+}
+
+fn apache(text: &str) -> Result<Config, String> {
+    let mut config = Config::default();
+    config.entry_points.clear();
+    let mut current = None;
+    let mut names = Vec::new();
+    let mut routes: Vec<(&str, String)> = Vec::new();
+    let mut tls = false;
+    let mut preserve_host = false;
+    for line in text.lines().map(str::trim) {
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some(address) = line
+            .strip_prefix("<VirtualHost ")
+            .and_then(|text| text.strip_suffix('>'))
+        {
+            if current.replace(normalize(address.trim())).is_some() {
+                return Err("Nested virtual hosts need review.".into());
+            }
+            continue;
+        }
+        if line.eq_ignore_ascii_case("</VirtualHost>") {
+            let addr = current
+                .take()
+                .ok_or("Unexpected end of Apache virtual host.")?;
+            if routes.is_empty() {
+                return Err(
+                    "A virtual host serves content outside the reverse-proxy subset.".into(),
+                );
+            }
+            for (path, url) in routes.drain(..) {
+                route(&mut config, &addr, tls, &names, path, &[url])?;
+                let key = format!("route-{}", config.http.routers.len());
+                if let Some(service) = config.http.services.get_mut(&key) {
+                    service.load_balancer.pass_host_header = preserve_host;
+                }
+            }
+            preserve_host = false;
+            names.clear();
+            tls = false;
+            continue;
+        }
+        let words: Vec<_> = line
+            .split_whitespace()
+            .map(|value| value.trim_matches('"'))
+            .collect();
+        match words.as_slice() {
+            [directive, name]
+                if directive.eq_ignore_ascii_case("ServerName") && current.is_some() =>
+            {
+                names.push(*name)
+            }
+            [directive, values @ ..]
+                if directive.eq_ignore_ascii_case("ServerAlias") && current.is_some() =>
+            {
+                names.extend_from_slice(values)
+            }
+            [directive, path, url]
+                if directive.eq_ignore_ascii_case("ProxyPass") && current.is_some() =>
+            {
+                let rest = url
+                    .split_once("://")
+                    .map(|(_, rest)| rest)
+                    .ok_or("Invalid Apache upstream.")?;
+                if !["/", ""].contains(&rest.find('/').map(|index| &rest[index..]).unwrap_or(""))
+                    || *path != "/"
+                {
+                    return Err("Apache prefix rewriting needs manual translation.".into());
+                }
+                routes.push((*path, url.trim_end_matches('/').to_string()));
+            }
+            [directive, path, url] if directive.eq_ignore_ascii_case("ProxyPassReverse") => {
+                if !routes.iter().any(|(prefix, upstream)| {
+                    *prefix == *path && upstream == url.trim_end_matches('/')
+                }) {
+                    return Err(
+                        "Apache reverse redirect rewriting needs manual translation.".into(),
+                    );
+                }
+            }
+            [directive, value]
+                if directive.eq_ignore_ascii_case("ProxyPreserveHost") && current.is_some() =>
+            {
+                preserve_host = value.eq_ignore_ascii_case("on")
+            }
+            [directive, value]
+                if directive.eq_ignore_ascii_case("SSLEngine")
+                    && *value == "on"
+                    && current.is_some() =>
+            {
+                tls = true
+            }
+            [directive, _]
+                if matches!(
+                    directive.to_ascii_lowercase().as_str(),
+                    "listen"
+                        | "serverroot"
+                        | "pidfile"
+                        | "errorlog"
+                        | "loglevel"
+                        | "serveradmin"
+                        | "sslcertificatefile"
+                        | "sslcertificatekeyfile"
+                ) => {}
+            [directive, _, _]
+                if directive.eq_ignore_ascii_case("LoadModule")
+                    || directive.eq_ignore_ascii_case("CustomLog") => {}
+            _ => {
+                return Err(format!(
+                    "Apache directive {} needs manual translation.",
+                    words[0]
+                ))
+            }
+        }
+    }
+    if current.is_some() {
+        return Err("Apache virtual host is incomplete.".into());
+    }
+    Ok(config)
+}
+
+fn tomcat(text: &str, host: &str, bind: &str) -> Result<Config, String> {
+    if host.is_empty() || bind.is_empty() {
+        return Err("Set a Pinghub listener and a route hostname for Tomcat.".into());
+    }
+    let document =
+        roxmltree::Document::parse(text).map_err(|_| "Provide a valid Tomcat server.xml.")?;
+    let ports: Vec<_> = document
+        .descendants()
+        .filter(|node| {
+            node.has_tag_name("Connector")
+                && node.attribute("SSLEnabled") != Some("true")
+                && node
+                    .attribute("protocol")
+                    .unwrap_or("HTTP/1.1")
+                    .to_ascii_lowercase()
+                    .contains("http")
+        })
+        .filter_map(|node| node.attribute("port")?.parse::<u16>().ok())
+        .collect();
+    let [port] = ports.as_slice() else {
+        return Err("Supply a Tomcat server.xml with exactly one plain HTTP connector.".into());
+    };
+    let mut config = Config::default();
+    config.entry_points.clear();
+    route(
+        &mut config,
+        &normalize(bind),
+        false,
+        &[host],
+        "/",
+        &[format!("http://127.0.0.1:{port}")],
+    )?;
+    Ok(config)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nginx_effective_exports_include_virtual_hosts_without_merging_origins() {
+        let config = translate("nginx", r#"
+# configuration file /etc/nginx/nginx.conf:
+events {}
+http { include /etc/nginx/sites/*.conf; }
+# configuration file /etc/nginx/sites/one.conf:
+server { listen 127.0.0.1:18080; server_name one.test; location / { proxy_pass http://127.0.0.1:18081; } }
+# configuration file /etc/nginx/sites/two.conf:
+server { listen 127.0.0.1:18080; server_name two.test; location / { proxy_pass http://127.0.0.1:18082; } }
+"#, "", "").unwrap();
+        assert_eq!(config.entry_points.len(), 1);
+        assert_eq!(config.http.routers.len(), 2);
+        assert_eq!(config.http.services.len(), 2);
+        let upstreams: Vec<_> = config
+            .http
+            .services
+            .values()
+            .map(|service| service.load_balancer.servers[0].url.as_str())
+            .collect();
+        assert!(upstreams.contains(&"http://127.0.0.1:18081"));
+        assert!(upstreams.contains(&"http://127.0.0.1:18082"));
+        let certificates = pinghub_config::nginx_certificate_references(r#"
+# configuration file /etc/nginx/sites/secure.conf:
+server {
+    ssl_certificate "/srv/certs/example cert.pem";
+    ssl_certificate_key "/srv/certs/private.key";
+    ssl_certificate "data:embedded";
+}
+"#);
+        assert_eq!(certificates, ["/srv/certs/example cert.pem"]);
+    }
+
+    #[test]
+    fn caddy_and_traefik_translate_file_provider_routes() {
+        let caddy = translate("caddy", r#"{
+            "apps": {"http": {"servers": {"fixture": {"listen": [":18080"],
+            "routes": [{"match": [{"host": ["test.example"], "path": ["/api/*"]}],
+            "handle": [{"handler": "reverse_proxy", "upstreams": [{"dial": "127.0.0.1:18081"}]}]}]}}}}
+        }"#, "", "").unwrap();
+        assert_eq!(caddy.http.routers.len(), 1);
+        let client_auth = translate("caddy", r#"{
+            "apps": {"http": {"servers": {"fixture": {"listen": [":443"],
+            "automatic_https": {"disable_redirects": true},
+            "tls_connection_policies": [{"client_authentication": {"mode": "require_and_verify"}}],
+            "routes": [{"handle": [{"handler": "reverse_proxy", "upstreams": [{"dial": "127.0.0.1:18081"}]}]}]}}}}
+        }"#, "", "").unwrap_err();
+        assert!(client_auth.contains("client authentication"));
+        let traefik = translate(
+            "traefik",
+            r#"
+http:
+  routers:
+    route:
+      entryPoints: [web]
+      rule: Host("fixture.test")
+      service: backend
+  services:
+    backend:
+      loadBalancer:
+        servers:
+          - url: http://127.0.0.1:18081
+"#,
+            "",
+            "127.0.0.1:18080",
+        )
+        .unwrap();
+        assert_eq!(traefik.entry_points["web"].address, "127.0.0.1:18080");
+        assert!(translate("traefik", "providers:\n  docker: {}\n", "", "").is_err());
+    }
+
+    #[test]
+    fn apache_and_tomcat_keep_application_endpoints() {
+        let apache = translate(
+            "apache",
+            r#"
+Listen 18080
+<VirtualHost *:18080>
+    ServerName fixture.test
+    ProxyPass / http://127.0.0.1:18081/
+    ProxyPassReverse / http://127.0.0.1:18081/
+</VirtualHost>
+"#,
+            "",
+            "",
+        )
+        .unwrap();
+        assert!(
+            !apache.http.services["route-1"]
+                .load_balancer
+                .pass_host_header
+        );
+        let tomcat = translate("tomcat", r#"<Server><Service name="Catalina"><Connector port="18081" protocol="HTTP/1.1" /></Service></Server>"#,
+            "fixture.test", "127.0.0.1:18080").unwrap();
+        assert_eq!(
+            tomcat.http.services["route-1"].load_balancer.servers[0].url,
+            "http://127.0.0.1:18081"
+        );
+    }
+}
