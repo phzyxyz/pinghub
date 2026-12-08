@@ -1,16 +1,14 @@
 # Pinghub validation report
 
-**Campaign in progress.** The Ubuntu follow-up sequence and cleanup are still running. Results below distinguish completed evidence from planned checks.
-
-The lab campaign exercises the migration and deployment workflows, workload telemetry, dashboard, and protocol regressions. The Desktop previews use live requests against the demo proxy. No production service was migrated or deployed.
+The lab campaign exercised migration, deployments, workload telemetry, dashboard controls, and proxy protocol regressions. The desktop previews used live requests against the demo proxy. Production services were outside the campaign.
 
 ## Native builds and reliability
 
 | Platform | Evidence |
 |---|---|
-| macOS | Locked workspace suite passed 343 tests. The real gRPC fixture, TLS tunnel, mTLS client identity rotation, and OCSP fixtures passed. A native same-binary handoff continued serving the original HTTP listener after the first process exited. |
-| Windows | The native MSVC build and workspace suite passed 347 tests. The migration importers passed their targeted retest after the final preview changes. The native control-plane lab verified rejected Apply on an occupied port, disabled CI and the bounded request inspector, and Tomcat connector attachment and rollback. The Windows service fixture verified stop, disable, rollback, and restoration of delayed automatic startup. |
-| Ubuntu 26.04.1 LTS | Locked workspace suite passed 344 tests. All four native control-plane scenarios passed, including per-worker request attribution and replacement with two and four Uvicorn workers. |
+| macOS | The locked workspace suite passed 343 tests, and the final targeted admin suite passed 9. Real gRPC, the TLS tunnel, mTLS client identity rotation, and OCSP passed. A native same-binary handoff continued serving the original HTTP listener after the first process exited. |
+| Windows | The native MSVC build and workspace suite passed 347 tests. The final targeted admin suite passed 9. The native control-plane lab verified rejected Apply on an occupied port, disabled CI, the bounded request inspector, and Tomcat connector attachment and rollback. The Windows service fixture verified stop, disable, rollback, and restoration of delayed automatic startup. |
+| Ubuntu 26.04.1 LTS | The locked workspace suite passed 344 tests. All four native control-plane scenarios passed, including per-worker request attribution and replacement with two and four Uvicorn workers. |
 
 The native Windows Tomcat connector fixture uses a local HTTP origin. A separate native Pinghub test imported the connector of Apache Tomcat 11.0.29 and served the same JSP before and after adding the Pinghub route. Rollback preserved the running JVM. The benchmark runs Tomcat with a Java forwarding servlet.
 
@@ -40,13 +38,15 @@ The native lab verified connecting an existing HTTP origin, attaching its route 
 
 | Workload | Validation criteria |
 |---|---|
-| PostgreSQL and pgvector | Passed on Docker. SQL and vector queries succeeded. The PostgreSQL data survived container recreation. Both exposed transaction counters without publishing a host port. |
+| PostgreSQL and pgvector | Passed on Docker. SQL and vector queries succeeded. PostgreSQL data survived container recreation on Docker and rootless Podman. The database exposed transaction counters and published no host ports on either engine. |
 | MySQL Community | Passed real SQL with the database kept private. |
 | Qdrant | Passed a real vector write and search over the private endpoint. |
-| Web app revisions | Passed initial revision, replacement readiness, stable host routing, and rollback to the original digest. |
+| Web app revisions | Docker passed initial revision, replacement readiness, stable host routing, and rollback to the original digest. Rootless Podman passed image-digest deployment, automatic loopback port assignment, readiness, and proxied HTTP delivery. |
 | MERN with external MongoDB | Passed the exported lockfile-based build, routed React + Express, and a real write to a separate private MongoDB container. |
 | FastAPI | Passed with two and four Uvicorn workers, worker-specific request attribution through the exporter, and process replacement. |
-| Engine access | Packaged Pinghub exported a runnable private PostgreSQL Compose bundle with engine access off. Explicit Docker access produced a healthy sibling database with no published ports and a verified SQL query. The nested rootless Podman retest is in progress. |
+| Engine access | Packaged Pinghub exported a runnable private PostgreSQL Compose bundle with engine access off. Explicit Docker access produced a healthy sibling database with no published ports and a verified SQL query. Rootless Podman 5.7.0 ran with its Compose provider under a disposable Ubuntu container. |
+
+The Podman Compose provider has different output and arguments for container and port lookup. The final build uses engine commands with Compose project and service labels to find a running container and read its loopback binding. It actively checks database readiness when Podman runs without a systemd health timer. The final Ubuntu Docker retest passed all five deployment scenarios after this change.
 
 Engine-specific metrics require a source that reports them. Pinghub obtains PostgreSQL and pgvector transaction counters from the engine when enabled. Other engines can expose counters through an approved metrics exporter. Worker request attribution requires the same upstream identity or process labels that Pinghub can observe.
 
@@ -57,6 +57,8 @@ Generated Dockerfiles built and served real React, Vue, Nuxt, FastAPI, Express, 
 Chromium passed 40 checks, including all console sections in both themes at 360 CSS pixels. WebKit and native Ubuntu Firefox opened every section. The System chart switched traffic modes, accepted keyboard navigation, gave exact readings from live samples, handled a 360-pixel touch viewport, and stopped polling while hidden. The navigation and core controls displayed a visible keyboard focus indicator. A separate check verified the four main pages at 200% zoom in both themes. The migration review and history persisted across a page refresh. The console drove a Tomcat attachment, verified approval gating, displayed the ordered activity, rolled back, and displayed a failed staging probe in both themes. Deployments rendered a private PostgreSQL bundle. Pipeline, project, site, certificate, router and access log controls ran against the local daemon. The end-to-end suite passed all 11 application checks. A killed CI worker was recorded as interrupted, an unsuccessful promotion reported failure, and retention preserved run ID monotonicity.
 
 Initial JavaScript and CSS compressed to approximately 109.2 KiB (111.8 kB), within the 120 KiB target. The browser icon is a 240-byte gzipped local SVG. The System graph uses the real one-second sample series, with visual interpolation between samples. The CPU and memory instruments read host counters. Detailed views load on demand.
+
+The follow-up UI review found a shared CSS rule that overrides the Topology grid, inconsistent units in Quotas, and keyboard focus indicators that are difficult to see on form fields. These findings are open for the separately scoped UI polish.
 
 ## Benchmark setup
 
@@ -114,6 +116,10 @@ Request errors recorded by the load generator were 54 ECONNRESET/0.
 The late-run snapshot recorded 172 writable container-layer bytes and 0 restarts.
 The same snapshot counted 10 established proxy TCP connections.
 
+A focused native Ubuntu retest ran two additional mixed windows at 1,500 requests per second. Each window completed 180,000 requests without errors or load shed, with p99 at 2.75 ms and 2.70 ms. The client used connection pools capped at 128 and 64 sockets. The observed peaks were 29 and 18 open sockets.
+
+A separate concurrent SSE check verified the configured per-IP connection limit. All 64 simultaneous streams completed. When 96 connected from the same IP, 64 completed and 32 closed before receiving a response. This identifies one condition that can produce resets. The original soak did not capture the connection count at the time of its 54 resets, so their cause remains unconfirmed.
+
 ### Control-plane work under load
 
 The load driver exercised a stable, unrelated proxy route while each operation ran. The latency figures cover the entire 45-second window, including time after the operation finished. CPU, connection and memory samples were taken from the native Pinghub process. CPU uses 100 kernel ticks per second on this host. A fully busy logical core is 100%.
@@ -125,3 +131,7 @@ The load driver exercised a stable, unrelated proxy route while each operation r
 | deployment | 23.96 s | 0 | 2.40 ms | 2.75 ms | 70.94% | 39.22 MiB | 15 | 1,998 B |
 | ci | 2.81 s | 0 | 2.50 ms | 2.80 ms | 76.04% | 39.54 MiB | 15 | 4,354,774 B |
 | idle-after | — | 0 | 2.50 ms | 2.75 ms | 79.84% | 40.10 MiB | 22 | 0 B |
+
+## Lab cleanup
+
+The campaign removed its temporary workspaces, test containers, networks, volumes, and service registrations across macOS, Ubuntu, and Windows. One packaged fixture left root-owned files, which were removed from its dedicated directories. An earlier Windows fixture refused a normal stop, so its verified fixture process was stopped and the service registration was confirmed absent. The source, built console assets, screenshots, and this report were retained.
