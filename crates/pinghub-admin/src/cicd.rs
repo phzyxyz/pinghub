@@ -47,9 +47,13 @@ async fn list(State(state): State<Arc<Admin>>) -> impl IntoResponse {
 }
 
 async fn yaml(State(state): State<Arc<Admin>>, Path(name): Path<String>) -> Response {
-    match state.cicd.pipeline_yaml(&name) {
-        Ok(yaml) => Json(json!({ "yaml": yaml })).into_response(),
-        Err(error) => fail(error),
+    let definition = match state.cicd.pipeline_definition(&name) {
+        Ok(definition) => definition,
+        Err(error) => return fail(error),
+    };
+    match serde_yaml::to_string(&definition) {
+        Ok(yaml) => Json(json!({ "yaml": yaml, "definition": definition })).into_response(),
+        Err(error) => fail(error.to_string()),
     }
 }
 

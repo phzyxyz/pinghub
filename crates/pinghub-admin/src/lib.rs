@@ -29,6 +29,7 @@ use serde::{Deserialize, Serialize};
 
 mod cicd;
 mod deployment;
+mod directories;
 mod host;
 mod migration;
 mod migration_control;
@@ -135,7 +136,6 @@ struct Lock {
     until: Option<Instant>,
 }
 
-// Rebuild ui/dist and touch this line so the embedded console includes the new bundle.
 #[derive(RustEmbed)]
 #[folder = "../../ui/dist/"]
 // The binary embeds ui/dist. Listeners follow Apply. A TLS listener can require a client certificate.
@@ -200,7 +200,7 @@ fn router(state: Arc<Admin>) -> Router {
         .route("/api/logs", get(log_stream))
         .route("/metrics", get(metrics));
     let app = proc::routes(app);
-    let app = if state.cicd.is_active() { cicd::routes(app) } else { app };
+    let app = if state.cicd.is_active() { directories::routes(cicd::routes(app)) } else { app };
     host::routes(deployment::routes(migration::routes(workload::routes(app))))
         .fallback(assets)
         .layer(DefaultBodyLimit::max(64 * 1024 * 1024))

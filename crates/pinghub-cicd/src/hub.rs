@@ -274,10 +274,14 @@ impl Hub {
             .collect()
     }
 
-    pub fn pipeline_yaml(&self, name: &str) -> Result<String, String> {
+    pub fn pipeline_definition(&self, name: &str) -> Result<Pipeline, String> {
         let state = self.lock()?;
         let pipeline = state.catalog.pipelines.get(name).ok_or_else(|| "pipeline not found".to_string())?;
-        serde_yaml::to_string(&redact_pipeline(pipeline)).map_err(|error| error.to_string())
+        Ok(redact_pipeline(pipeline))
+    }
+
+    pub fn pipeline_yaml(&self, name: &str) -> Result<String, String> {
+        serde_yaml::to_string(&self.pipeline_definition(name)?).map_err(|error| error.to_string())
     }
 
     pub fn save_pipeline_yaml(&self, name: &str, yaml: &str) -> Result<(), String> {
