@@ -54,7 +54,7 @@ export function WorkloadsPage() {
     {error && <p className="error" role="alert">{error}</p>}
     {current ? detail ? <WorkloadDetail detail={detail} /> : <p className="sub" role="status">Reading workload metrics…</p> :
       <article className="card">
-        <label className="row"><span>Workload type</span><select value={filter} onChange={(event) => setFilter(event.target.value as Profile | "")}>
+        <label><span>Workload type</span><select value={filter} onChange={(event) => setFilter(event.target.value as Profile | "")}>
           <option value="">All types</option>
           {ALL.map((profile) => <option key={profile} value={profile}>{LABELS[profile]}</option>)}
         </select></label>
@@ -124,9 +124,9 @@ function WorkloadDetail({ detail }: { detail: Detail }) {
     </article>}
     {(workload.profile === "tcp" || workload.profile === "grpc" || workload.profile === "stream" || active > 0) && <article className="card">
       <h2>Live sessions <span className="mono">{active}</span></h2>
-      {!!sessions.length && <table><thead><tr><th>Protocol</th><th>Age</th><th>In</th><th>Out</th></tr></thead>
+      {sessions.length ? <table><thead><tr><th>Protocol</th><th>Age</th><th>In</th><th>Out</th></tr></thead>
         <tbody>{sessions.map((item) => <tr key={item.id}><td>{item.lane}</td><td>{Math.floor(item.ageMs / 1000)} s</td><td>{formatBytes(item.bytesIn)}</td><td>{formatBytes(item.bytesOut)}</td></tr>)}</tbody>
-      </table>}
+      </table> : <p className="sub">No active sessions.</p>}
     </article>}
     {detail.inspector && <article className="card">
       <div className="job-heading"><h2>Recent requests</h2><button className="btn ghost" onClick={() => void inspect()}>{requests ? "Refresh requests" : "Inspect requests"}</button></div>

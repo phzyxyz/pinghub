@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { api, type BucketView } from "../api";
+import { formatBytes } from "../charts";
 
 export function StoragePage() {
   const [buckets, setBuckets] = useState<BucketView[]>([]);
@@ -31,7 +32,7 @@ export function StoragePage() {
             event.preventDefault();
             api.saveBucket({ name: name.trim(), public: isPublic, project: project.trim() }).then(() => { setName(""); load(); }).catch((reason: Error) => setError(reason.message));
           }}>
-            <label><span>Bucket</span><input value={name} onChange={(event) => setName(event.target.value)} /></label>
+            <label><span>Bucket</span><input required value={name} onChange={(event) => setName(event.target.value)} /></label>
             <label><span>Project quota</span><input value={project} onChange={(event) => setProject(event.target.value)} /></label>
             <label className="check"><input type="checkbox" checked={isPublic} onChange={(event) => setPublic(event.target.checked)} /><span>Public reads at /o/bucket/key</span></label>
             <button className="btn" type="submit">Create bucket</button>
@@ -50,7 +51,7 @@ export function StoragePage() {
             }} /></label>
             <ul>
               {bucket.objects.map((object) => (
-                <li key={object.key} className="mono">{object.key} · {object.bytes} bytes <button className="btn ghost" type="button" onClick={() => api.deleteObject(bucket.name, object.key).then(load)}>Remove</button></li>
+                <li key={object.key} className="mono">{object.key} · {formatBytes(object.bytes)} <button className="btn ghost" type="button" onClick={() => { if (window.confirm(`Remove ${object.key}?`)) api.deleteObject(bucket.name, object.key).then(load).catch((reason: Error) => setError(reason.message)); }}>Remove</button></li>
               ))}
             </ul>
           </article>

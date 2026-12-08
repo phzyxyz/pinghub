@@ -138,7 +138,10 @@ export function DeploymentsPage() {
         </div>
         {["mern", "mean"].includes(recipe.id) && <label className="job-check"><input type="checkbox" checked={!!spec.connectMongo} onChange={(e) => update({ connectMongo: e.target.checked })} /> Connect to MongoDB through the host secret</label>}
       </details>}
-      <div><button className="btn" disabled={busy}>{busy ? "Saving…" : "Review deployment"}</button></div>
+      <div className="job-actions">
+        <button className="btn" disabled={busy}>{busy ? "Saving…" : "Review deployment"}</button>
+        <button className="btn ghost" type="button" onClick={() => setSpec(undefined)}>Cancel</button>
+      </div>
     </form> : selected ? <div className="job-layout">
       <article className="card">
         <div className="job-heading"><h2>{selected.name}</h2><span className="state-tag" data-state={selected.phase}>{PHASES[selected.phase] || selected.phase}</span></div>
@@ -157,7 +160,7 @@ export function DeploymentsPage() {
           {selected.compose && <button className="btn ghost" aria-expanded={showBundle} onClick={() => setShowBundle(!showBundle)}>{showBundle ? "Hide Compose" : "Review Compose"}</button>}
           {!selected.spec.existing && index?.catalog.find((item) => item.id === selected.spec.recipe)?.repository === "" &&
             <button className="btn ghost" onClick={() => void downloadBuild()}>Download Dockerfile</button>}
-          {selected.canRollback && <button className="btn ghost" disabled={busy || ACTIVE.includes(selected.phase)} onClick={() => void apply("rollback")}>Restore previous revision</button>}
+          {selected.canRollback && <button className="btn ghost" disabled={busy || ACTIVE.includes(selected.phase)} onClick={() => { if (window.confirm(`Restore the previous revision of ${selected.name}?`)) void apply("rollback"); }}>Restore previous revision</button>}
         </div>
         {showBundle && selected.compose && <>
           <pre className="code job-code">{selected.compose}</pre>

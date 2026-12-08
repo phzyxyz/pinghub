@@ -40,6 +40,7 @@
   --on: #fbfdf5;
   --chassis-hi: #faf5e8;
   --chassis-lo: #eeeadf;
+  --aurora-violet: #6353b8;
 }
 body { background: linear-gradient(151deg, var(--panel-2), var(--bg) 45rem); }
 .shell { max-width: 1730px; }
@@ -176,23 +177,28 @@ body { background: linear-gradient(151deg, var(--panel-2), var(--bg) 45rem); }
   font: .72rem var(--mono); color: var(--screen-muted); margin: 0 0 6px;
 }
 .scope-context output { color: var(--aurora-cyan); }
-.scope-layout { display: grid; grid-template-columns: minmax(32px, auto) minmax(0, 1fr); column-gap: 7px; }
+.scope-layout { display: grid; grid-template-columns: minmax(32px, auto) minmax(0, 1fr); column-gap: 7px; row-gap: 6px; }
 .scope-window {
   width: 100%; min-width: 0; aspect-ratio: 3.37;
   min-height: 135px; max-height: 245px; position: relative;
   background: linear-gradient(155deg, #152230, #0c141d 70%);
   outline-offset: 3px;
+  touch-action: pan-y;
 }
 .scope-window:focus-visible { outline: 2px solid var(--aurora-cyan); }
 .scope-window svg { width: 100%; height: 100%; position: absolute; inset: 0; display: block; overflow: visible; }
 .scope-grid { stroke: var(--scope-grid); stroke-width: .75; opacity: .75; vector-effect: non-scaling-stroke; }
 .scope-grid-time { opacity: .49; }
 .scope-trace { fill: none; stroke-linecap: round; stroke-linejoin: round; vector-effect: non-scaling-stroke; }
-.scope-cursor { stroke: var(--aurora-cyan); opacity: .7; stroke-dasharray: 4 3; }
-.scope-marker { stroke: var(--screen); stroke-width: 2; fill: var(--aurora-lime); }
+.scope-cursor { stroke: var(--aurora-cyan); opacity: .7; stroke-dasharray: 4 3; vector-effect: non-scaling-stroke; }
+.scope-dot {
+  position: absolute; width: 9px; height: 9px; border-radius: 50%;
+  background: var(--aurora-lime); border: 2px solid var(--screen);
+  transform: translate(-50%, -50%); pointer-events: none;
+}
 .scope-scale, .scope-time { font: .66rem var(--mono); color: var(--screen-muted); }
 .scope-scale { display: flex; flex-direction: column; justify-content: space-between; align-items: end; padding-block: 4px; }
-.scope-time { display: flex; justify-content: space-between; gap: 5px; margin: 6px 0 0 32px; }
+.scope-time { grid-column: 2; display: flex; justify-content: space-between; gap: 5px; margin: 0; }
 .transfer-strip {
   display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 6px 11px;
   margin-top: 11px; border-top: 1px solid var(--screen-edge); padding-top: 10px;
@@ -242,8 +248,10 @@ main .code, main .log, main .mono, main pre { overflow-wrap: anywhere; }
 }
 @media (max-width: 540px) {
   .console-bar { padding: 7px 12px; }
-  .console-nav a { padding-inline: 6px; font-size: .82rem; }
-  .console-controls .btn { padding-inline: 5px; }
+  .console-nav { flex-wrap: nowrap; overflow-x: auto; scrollbar-width: none; }
+  .console-nav::-webkit-scrollbar { display: none; }
+  .console-nav a { padding-inline: 8px; font-size: .84rem; white-space: nowrap; flex: 0 0 auto; }
+  .console-controls .btn { padding-inline: 8px; }
   .main { padding-inline: 12px; }
   .meter-number { font-size: 2.35rem; }
   .traffic-indicators { gap: 8px; }

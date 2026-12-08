@@ -171,8 +171,10 @@ export function MigrationPage() {
           {selected.changes.changed.map((change) => <li key={"change-" + change}>Update {change}</li>)}
           {selected.changes.removed.map((change) => <li key={"remove-" + change}>Remove {change}</li>)}</ul>
         </details>}
-        {["reviewing", "failed", "blocked", "cancelled"].includes(selected.phase) && <button className="btn ghost" type="button" onClick={revise}>Revise preview</button>}
-        {selected.export && <button className="btn ghost" type="button" onClick={() => download("pinghub-import.yaml", selected.export!)}>Export YAML</button>}
+        {(["reviewing", "failed", "blocked", "cancelled"].includes(selected.phase) || selected.export) && <div className="job-actions">
+          {["reviewing", "failed", "blocked", "cancelled"].includes(selected.phase) && <button className="btn ghost" type="button" onClick={revise}>Revise preview</button>}
+          {selected.export && <button className="btn ghost" type="button" onClick={() => download("pinghub-import.yaml", selected.export!)}>Export YAML</button>}
+        </div>}
         {(selected.phase === "reviewing" || selected.phase === "staging") && <div className="job-actions">
           {selected.phase === "reviewing" && <>
             <label className="job-check"><input type="checkbox" checked={ack} onChange={(event) => setAck(event.target.checked)} />

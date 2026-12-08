@@ -85,18 +85,41 @@ input, select, textarea {
   width: 100%;
   background: var(--panel-2);
   border: 1px solid var(--line);
-  border-radius: 14px;
-  padding: 11px 13px;
+  border-radius: 6px;
+  padding: 10px 12px;
   outline: none;
   transition: border-color 120ms ease;
 }
-textarea { min-height: 96px; resize: vertical; font-family: var(--mono); font-size: 12.5px; line-height: 1.55; }
-input:focus, select:focus, textarea:focus,
-input:focus-visible, select:focus-visible, textarea:focus-visible {
-  outline: none;
-  border-color: color-mix(in srgb, var(--copper) 65%, var(--line));
-  box-shadow: none;
+select:not([multiple]) {
+  appearance: none;
+  padding-right: 34px;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='14' height='14' viewBox='0 0 20 20' fill='none' stroke='%238c9893' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M6 8l4 4 4-4'/%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: right 12px center;
+  background-size: 14px;
 }
+textarea { min-height: 96px; resize: vertical; font-family: var(--mono); font-size: 12.5px; line-height: 1.55; }
+input:focus, select:focus, textarea:focus {
+  border-color: color-mix(in srgb, var(--copper) 65%, var(--line));
+}
+input:focus-visible, select:focus-visible, textarea:focus-visible {
+  outline: 2px solid color-mix(in srgb, var(--copper) 75%, white);
+  outline-offset: 2px;
+  border-color: color-mix(in srgb, var(--copper) 65%, var(--line));
+}
+.skip-link {
+  position: absolute;
+  left: -9999px;
+  top: 8px;
+  z-index: 20;
+  background: var(--copper);
+  color: var(--on);
+  padding: 8px 14px;
+  border-radius: 4px;
+  font-weight: 600;
+  text-decoration: none;
+}
+.skip-link:focus-visible { left: 12px; }
 .row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
 .grow { flex: 1; min-width: 140px; }
 .btn {
@@ -121,7 +144,7 @@ input:focus-visible, select:focus-visible, textarea:focus-visible {
   border: 1px solid color-mix(in srgb, var(--bad) 35%, transparent);
   box-shadow: none;
 }
-.btn:disabled { opacity: 0.55; cursor: wait; }
+.btn:disabled { opacity: 0.55; cursor: not-allowed; }
 .error {
   color: var(--bad);
   white-space: pre-wrap;
@@ -215,8 +238,8 @@ select[multiple] { min-height: 7.5rem; padding: 8px; }
 .check { display: flex; gap: 8px; align-items: center; margin: 10px 0; }
 .check input { width: auto; }
 .server { display: grid; grid-template-columns: 1fr 90px auto; gap: 8px; margin-bottom: 8px; }
-.flow { display: grid; grid-template-columns: repeat(3, 1fr); gap: 14px; }
-.flow .card { min-height: 180px; }
+.topology-flow { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px; }
+.topology-flow .card { min-height: 180px; }
 .pill {
   display: inline-block;
   border: 1px solid var(--line);
@@ -356,7 +379,7 @@ details > summary { cursor: pointer; color: var(--muted); padding: 8px 0; }
 }
 .meter small { display: block; margin-top: 6px; color: var(--faint); font-family: var(--mono); font-size: 11px; }
 .yaml { min-height: 280px; width: 100%; }
-.flow { display: flex; gap: 14px; overflow-x: auto; padding: 8px 0 4px; }
+.pipeline-flow { display: flex; gap: 14px; overflow-x: auto; padding: 8px 0 4px; }
 .flow-col { display: flex; flex-direction: column; gap: 8px; min-width: 160px; }
 .job { text-align: left; display: flex; flex-direction: column; gap: 6px; padding: 10px 12px; border-radius: 12px; border: 1px solid var(--line); background: var(--panel-2); color: var(--ink); }
 .job.on { border-color: color-mix(in srgb, var(--copper) 55%, var(--line)); }
@@ -397,7 +420,7 @@ details.fold summary { cursor: pointer; color: var(--muted); }
     max-height: 42vh;
     margin: 10px 10px 0;
   }
-  .kpis, .kpis.four, .instruments, .cockpit, .grid-2, .split, .flow, .form-grid { grid-template-columns: 1fr; }
+  .kpis, .kpis.four, .instruments, .cockpit, .grid-2, .split, .topology-flow, .form-grid { grid-template-columns: 1fr; }
   .kpis .card + .card, .instruments .card + .card { border-left: 0; border-top: 1px solid var(--line); }
   .main { padding: 8px 16px 48px; }
 }

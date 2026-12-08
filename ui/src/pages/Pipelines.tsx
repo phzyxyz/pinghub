@@ -70,11 +70,11 @@ export function PipelinesPage() {
           <p className="lede">A pipeline is a workflow on this machine. Jobs wait on the jobs they require. An approval holds the rest until you let it through. A signed webhook or a schedule can start the same workflow.</p>
         </div>
       </header>
-      {error && <p className="error">{error}</p>}
+      {error && <p className="error" role="alert">{error}</p>}
       <div className="cluster">
         <article className="sheet">
           <h2>New pipeline</h2>
-          <form className="row" onSubmit={(event) => {
+          <form className="cluster" onSubmit={(event) => {
             event.preventDefault();
             act(api.createPipeline({
               name: name.trim(),
@@ -83,20 +83,22 @@ export function PipelinesPage() {
               service: service.trim(),
             }).then(() => { setName(""); open(name.trim()); refresh(); }));
           }}>
-            <input placeholder="name" value={name} onChange={(event) => setName(event.target.value)} />
-            <select value={kind} onChange={(event) => setKind(event.target.value)}>
-              <option value="path">Directory</option>
-              <option value="git">Git</option>
-            </select>
-            {kind === "path"
-              ? <input className="grow" placeholder="directory on this machine" value={path} onChange={(event) => setPath(event.target.value)} />
-              : <>
-                  <input className="grow" placeholder="https://example.com/app.git" value={url} onChange={(event) => setUrl(event.target.value)} />
-                  <input placeholder="branch" value={branch} onChange={(event) => setBranch(event.target.value)} />
-                </>}
-            <input placeholder="project" value={project} onChange={(event) => setProject(event.target.value)} />
-            <input placeholder="service" value={service} onChange={(event) => setService(event.target.value)} />
-            <button className="btn" type="submit">Create</button>
+            <div className="form-grid">
+              <label><span>Name</span><input required placeholder="app-ci" value={name} onChange={(event) => setName(event.target.value)} /></label>
+              <label><span>Source type</span><select value={kind} onChange={(event) => setKind(event.target.value)}>
+                <option value="path">Directory</option>
+                <option value="git">Git</option>
+              </select></label>
+              {kind === "path"
+                ? <label><span>Directory</span><input placeholder="/var/app" value={path} onChange={(event) => setPath(event.target.value)} /></label>
+                : <>
+                    <label><span>Repository URL</span><input placeholder="https://example.com/app.git" value={url} onChange={(event) => setUrl(event.target.value)} /></label>
+                    <label><span>Branch</span><input placeholder="main" value={branch} onChange={(event) => setBranch(event.target.value)} /></label>
+                  </>}
+              <label><span>Project</span><input placeholder="optional" value={project} onChange={(event) => setProject(event.target.value)} /></label>
+              <label><span>Service</span><input placeholder="optional" value={service} onChange={(event) => setService(event.target.value)} /></label>
+            </div>
+            <div className="actions"><button className="btn" type="submit">Create</button></div>
           </form>
           <p className="hint">The starter runs checkout, a test command, a build command, then an approval named hold. Fill both project and service to add a promote step that starts that process after the workflow succeeds. Edit the commands in the YAML before you rely on them.</p>
         </article>
@@ -113,7 +115,7 @@ export function PipelinesPage() {
               <div className="row">
                 <button className="btn" type="button" onClick={() => act(api.runPipeline(pipeline.name).then((body) => { open(pipeline.name); setRunId(body.id); }))}>Run</button>
                 <button className="btn ghost" type="button" onClick={() => open(pipeline.name)}>Edit</button>
-                <button className="btn danger" type="button" onClick={() => act(api.deletePipeline(pipeline.name).then(() => { if (selected === pipeline.name) open(""); refresh(); }))}>Delete</button>
+                <button className="btn danger" type="button" onClick={() => { if (window.confirm(`Delete pipeline ${pipeline.name}?`)) act(api.deletePipeline(pipeline.name).then(() => { if (selected === pipeline.name) open(""); refresh(); })); }}>Delete</button>
               </div>
             </article>
           ))}
@@ -142,7 +144,7 @@ export function PipelinesPage() {
               <button className="btn ghost" type="button" onClick={() => act(api.rerun(run.id, false).then((body) => setRunId(body.id)))}>Rerun</button>
               <button className="btn ghost" type="button" onClick={() => act(api.rerun(run.id, true).then((body) => setRunId(body.id)))}>Rerun from failed</button>
             </div>
-            <div className="flow">
+            <div className="pipeline-flow">
               {columns(run.jobs).map((column, index) => (
                 <div className="flow-col" key={index}>
                   {column.map((item) => (
@@ -190,16 +192,16 @@ export function PipelinesPage() {
             }
             act(api.saveContext(contextName.trim(), env).then(() => { setContextName(""); setContextEnv(""); refresh(); }));
           }}>
-            <input placeholder="name" value={contextName} onChange={(event) => setContextName(event.target.value)} />
-            <textarea placeholder={"TOKEN=***"} value={contextEnv} onChange={(event) => setContextEnv(event.target.value)} />
-            <button className="btn" type="submit">Save context</button>
+            <label><span>Context name</span><input required placeholder="prod" value={contextName} onChange={(event) => setContextName(event.target.value)} /></label>
+            <label><span>Environment variables (KEY=value)</span><textarea placeholder={"TOKEN=***"} value={contextEnv} onChange={(event) => setContextEnv(event.target.value)} /></label>
+            <div><button className="btn" type="submit">Save context</button></div>
           </form>
           {contexts.map((context) => (
             <div className="row" key={context.name}>
               <strong>{context.name}</strong>
               <span className="hint">{Object.keys(context.env).join(", ") || "empty"}</span>
               <button className="btn ghost" type="button" onClick={() => { setContextName(context.name); setContextEnv(Object.entries(context.env).map(([key, value]) => `${key}=${value}`).join("\n")); }}>Edit</button>
-              <button className="btn danger" type="button" onClick={() => act(api.deleteContext(context.name).then(refresh))}>Delete</button>
+              <button className="btn danger" type="button" onClick={() => { if (window.confirm(`Delete context ${context.name}?`)) act(api.deleteContext(context.name).then(refresh)); }}>Delete</button>
             </div>
           ))}
         </article>

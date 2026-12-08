@@ -53,7 +53,7 @@ export function ProjectsPage() {
           <p className="lede">A project is the owner. Under it sit processes, and its own image CDN and file CDN. A framework template adds the production processes and leaves them stopped.</p>
         </div>
       </header>
-      {error && <p className="error">{error}</p>}
+      {error && <p className="error" role="alert">{error}</p>}
       <div className="cluster">
         <article className="sheet">
           <h2>New project</h2>
@@ -65,8 +65,8 @@ export function ProjectsPage() {
               run(api.saveProject(next, description.trim()).then(() => { setName(""); setDescription(""); }));
             }}
           >
-            <input className="grow" placeholder="name" value={name} onChange={(event) => setName(event.target.value)} />
-            <input className="grow" placeholder="what this group is" value={description} onChange={(event) => setDescription(event.target.value)} />
+            <input className="grow" aria-label="Project name" required placeholder="name" value={name} onChange={(event) => setName(event.target.value)} />
+            <input className="grow" aria-label="Project description" placeholder="what this group is" value={description} onChange={(event) => setDescription(event.target.value)} />
             <button className="btn" type="submit">Create</button>
           </form>
           <p className="hint">Fork and cluster both start one operating-system process per instance. Put those ports behind a Pinghub router. On Windows, npm, npx, yarn, and pnpm run through cmd.</p>
@@ -128,7 +128,7 @@ function ProjectCard({
           <div>
             <h2>{project.name}</h2>
             <div className="row">
-              <input className="grow" value={note} onChange={(event) => setNote(event.target.value)} placeholder="description" />
+              <input className="grow" aria-label={`Description for ${project.name}`} value={note} onChange={(event) => setNote(event.target.value)} placeholder="description" />
               <button className="btn ghost" type="button" onClick={() => run(api.saveProject(project.name, note))}>Save note</button>
             </div>
           </div>

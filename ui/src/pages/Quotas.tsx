@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { api, type QuotaView } from "../api";
+import { formatBytes } from "../charts";
 
 const empty = { project: "", memoryMb: 512, cpuPercent: 100, diskMb: 1024, bandwidthMb: 256, processes: 4, mode: "ceiling" as "ceiling" | "hard" };
 
@@ -13,25 +14,25 @@ export function QuotasPage() {
   return (
     <>
       <header className="top"><div><h1>Quotas</h1><p className="lede">A project cap covers its processes and its hosted files. Ceiling refuses new work. Hard also stops a process that crosses memory or CPU. Zero means no cap.</p></div></header>
-      {error && <p className="error">{error}</p>}
+      {error && <p className="error" role="alert">{error}</p>}
       <div className="cluster">
         <article className="sheet">
           <form className="form-grid" onSubmit={(event) => {
             event.preventDefault();
             api.saveQuota(form).then(() => { setForm(empty); load(); }).catch((reason: Error) => setError(reason.message));
           }}>
-            <label><span>Project</span><input value={form.project} onChange={(event) => setForm({ ...form, project: event.target.value })} placeholder="shop or *" /></label>
+            <label><span>Project</span><input required value={form.project} onChange={(event) => setForm({ ...form, project: event.target.value })} placeholder="shop or *" /></label>
             <label><span>Mode</span>
               <select value={form.mode} onChange={(event) => setForm({ ...form, mode: event.target.value as "hard" | "ceiling" })}>
                 <option value="ceiling">Ceiling</option>
                 <option value="hard">Hard</option>
               </select>
             </label>
-            <label><span>Memory MB</span><input type="number" value={form.memoryMb} onChange={(event) => setForm({ ...form, memoryMb: Number(event.target.value) })} /></label>
-            <label><span>CPU percent</span><input type="number" value={form.cpuPercent} onChange={(event) => setForm({ ...form, cpuPercent: Number(event.target.value) })} /></label>
-            <label><span>Disk MB</span><input type="number" value={form.diskMb} onChange={(event) => setForm({ ...form, diskMb: Number(event.target.value) })} /></label>
-            <label><span>Bandwidth MB / minute</span><input type="number" value={form.bandwidthMb} onChange={(event) => setForm({ ...form, bandwidthMb: Number(event.target.value) })} /></label>
-            <label><span>Processes</span><input type="number" value={form.processes} onChange={(event) => setForm({ ...form, processes: Number(event.target.value) })} /></label>
+            <label><span>Memory MB</span><input type="number" min={0} value={form.memoryMb} onChange={(event) => setForm({ ...form, memoryMb: Number(event.target.value) })} /></label>
+            <label><span>CPU percent</span><input type="number" min={0} value={form.cpuPercent} onChange={(event) => setForm({ ...form, cpuPercent: Number(event.target.value) })} /></label>
+            <label><span>Disk MB</span><input type="number" min={0} value={form.diskMb} onChange={(event) => setForm({ ...form, diskMb: Number(event.target.value) })} /></label>
+            <label><span>Bandwidth MB / minute</span><input type="number" min={0} value={form.bandwidthMb} onChange={(event) => setForm({ ...form, bandwidthMb: Number(event.target.value) })} /></label>
+            <label><span>Processes</span><input type="number" min={0} value={form.processes} onChange={(event) => setForm({ ...form, processes: Number(event.target.value) })} /></label>
             <button className="btn" type="submit">Save cap</button>
           </form>
         </article>
@@ -43,9 +44,9 @@ export function QuotasPage() {
                 <tr key={row.project}>
                   <td>{row.project}</td>
                   <td>{row.mode}</td>
-                  <td>{row.processesUsed} / {row.processes || "∞"}</td>
-                  <td>{row.diskBytes} / {row.diskMb || "∞"} MB</td>
-                  <td>{row.bandwidthBytes} / {row.bandwidthMb || "∞"} MB</td>
+                  <td className="mono">{row.processesUsed} / {row.processes || "∞"}</td>
+                  <td className="mono">{formatBytes(row.diskBytes)} / {row.diskMb ? `${row.diskMb} MB` : "∞"}</td>
+                  <td className="mono">{formatBytes(row.bandwidthBytes)} / {row.bandwidthMb ? `${row.bandwidthMb} MB` : "∞"}</td>
                 </tr>
               ))}
             </tbody>

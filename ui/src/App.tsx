@@ -115,6 +115,7 @@ export function App() {
 
   return (
     <div className="shell">
+      <a className="skip-link" href="#main">Skip to content</a>
       <header className="console-bar">
         <a href="#/overview" className="brand" aria-label="Pinghub System"><BrandGlyph /><strong>Pinghub</strong></a>
         <nav className="console-nav" aria-label="Console">{RUN.filter(([id]) => PRIMARY.has(id)).map(navigationLink)}
@@ -198,8 +199,8 @@ function Login({ onIn }: { onIn: (user: string, enabled: boolean) => void }) {
         <div className="mark"><BrandGlyph /> Pinghub</div>
         <h1>Sign in</h1>
         <label><span>User</span><input value={user} onChange={(event) => setUser(event.target.value)} autoComplete="username" /></label>
-        <label><span>Password</span><input type="password" value={password} onChange={(event) => setPassword(event.target.value)} autoComplete="current-password" /></label>
-        {error && <p className="error">{error}</p>}
+        <label><span>Password</span><input type="password" value={password} onChange={(event) => setPassword(event.target.value)} autoComplete="current-password" autoFocus /></label>
+        {error && <p className="error" role="alert">{error}</p>}
         <button className="btn" disabled={busy}>{busy ? "Checking…" : "Enter"}</button>
       </form>
     </main>
@@ -211,7 +212,7 @@ function Topology({ config }: { config?: PingConfig }) {
   return (
     <>
       <header className="top"><div><h1>Topology</h1><p className="lede">Entrypoints feed routers. Routers pick a service. Services own the upstreams.</p></div></header>
-      <div className="flow">
+      <div className="topology-flow">
         <article className="card">
           <h2>Entrypoints</h2>
           {Object.entries(config.entryPoints).map(([name, entry]) => (
@@ -290,7 +291,7 @@ function Entrypoints({ view, setView }: { view: ConfigView | null; setView: (vie
       )}
       <div className="row">
         <button className="btn" onClick={save}>Save</button>
-        {selected && <button className="btn danger" onClick={() => api.deleteEntrypoint(selected).then((next) => { setView(next); setSelected(Object.keys(next.config.entryPoints)[0] ?? ""); }).catch((reason: Error) => setError(reason.message))}>Delete</button>}
+        {selected && <button className="btn danger" onClick={() => { if (window.confirm(`Delete entrypoint ${selected}?`)) api.deleteEntrypoint(selected).then((next) => { setView(next); setSelected(Object.keys(next.config.entryPoints)[0] ?? ""); }).catch((reason: Error) => setError(reason.message)); }}>Delete</button>}
       </div>
     </Editor>
   );
@@ -344,7 +345,7 @@ function Routers({ view, setView }: { view: ConfigView | null; setView: (view: C
           </label>
           <div className="row">
             <button className="btn" onClick={() => api.putRouter(name, draft).then((next) => { setView(next); setSelected(name); }).catch((reason: Error) => setError(reason.message))}>Save</button>
-            {selected && <button className="btn danger" onClick={() => api.deleteRouter(selected).then((next) => { setView(next); setSelected(Object.keys(next.config.http.routers)[0] ?? ""); }).catch((reason: Error) => setError(reason.message))}>Delete</button>}
+            {selected && <button className="btn danger" onClick={() => { if (window.confirm(`Delete router ${selected}?`)) api.deleteRouter(selected).then((next) => { setView(next); setSelected(Object.keys(next.config.http.routers)[0] ?? ""); }).catch((reason: Error) => setError(reason.message)); }}>Delete</button>}
           </div>
         </>
       )}
@@ -725,7 +726,7 @@ function Logs() {
       </header>
       <div className="log">
         {lines.map((line, index) => (
-          <div key={index} className={line.status >= 500 ? "st5" : line.status >= 400 ? "st4" : line.status >= 300 ? "st3" : "st2"}>
+          <div key={`${line.requestId}-${line.atUnixMs}-${index}`} className={line.status >= 500 ? "st5" : line.status >= 400 ? "st4" : line.status >= 300 ? "st3" : "st2"}>
             {new Date(line.atUnixMs).toLocaleTimeString()} {line.requestId} {line.status} {line.durationMs}ms {line.method} {line.host}{line.path} {line.router} {line.upstream} {line.clientIp} <button className="btn ghost" type="button" onClick={() => { sessionStorage.setItem("pinghub-explain", JSON.stringify({ method: line.method, host: line.host, path: line.path, entryPoint: "" })); window.location.hash = "#/routers"; }}>Why</button>
           </div>
         ))}
@@ -756,16 +757,20 @@ function ConfigPage({ view, setView }: { view: ConfigView | null; setView: (view
           <h1>Config</h1>
           <p className="lede">Version {view?.version ?? "—"}. YAML and nginx edit the same proxy. Apply replaces the live snapshot. The forms on the other pages edit it too. Basic-auth lines that still say *** keep the stored password.</p>
         </div>
-        <div className="themes">
-          <label className="check"><input type="checkbox" checked={!!view?.config.observe?.accessLog} onChange={(event) => api.setAccessLog(event.target.checked).then(setView).catch((reason: Error) => setError(reason.message))} /> JSON access log</label>
-          <label><span>Traces</span><input defaultValue={view?.config.observe?.traces ?? ""} placeholder="http://127.0.0.1:4318/v1/traces" onBlur={(event) => { if (event.target.value !== (view?.config.observe?.traces ?? "")) api.setTraces(event.target.value).then(setView).catch((reason: Error) => setError(reason.message)); }} /></label>
-          <button className={mode === "yaml" ? "on" : ""} type="button" onClick={() => setMode("yaml")}>YAML</button>
-          <button className={mode === "nginx" ? "on" : ""} type="button" onClick={() => setMode("nginx")}>nginx</button>
+        <div className="themes" role="group" aria-label="Config format">
+          <button className={mode === "yaml" ? "on" : ""} aria-pressed={mode === "yaml"} type="button" onClick={() => setMode("yaml")}>YAML</button>
+          <button className={mode === "nginx" ? "on" : ""} aria-pressed={mode === "nginx"} type="button" onClick={() => setMode("nginx")}>nginx</button>
         </div>
       </header>
-      {error && <p className="error">{error}</p>}
-      {note && <p className="sub">{note}</p>}
+      {error && <p className="error" role="alert">{error}</p>}
+      {note && <p className="sub" role="status">{note}</p>}
       <div className="cluster">
+      <article className="card">
+        <div className="form-grid">
+          <label><span>Traces endpoint</span><input defaultValue={view?.config.observe?.traces ?? ""} placeholder="http://127.0.0.1:4318/v1/traces" onBlur={(event) => { if (event.target.value !== (view?.config.observe?.traces ?? "")) api.setTraces(event.target.value).then(setView).catch((reason: Error) => setError(reason.message)); }} /></label>
+          <label className="check"><input type="checkbox" checked={!!view?.config.observe?.accessLog} onChange={(event) => api.setAccessLog(event.target.checked).then(setView).catch((reason: Error) => setError(reason.message))} /> JSON access log</label>
+        </div>
+      </article>
       {mode === "yaml" ? (
         <textarea className="yaml" value={yaml} onChange={(event) => setYaml(event.target.value)} spellCheck={false} />
       ) : (
