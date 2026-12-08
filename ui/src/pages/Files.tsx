@@ -33,7 +33,7 @@ export function FilesPage() {
           <p className="lede">Each file CDN belongs to a project. It stores many paths, keeps the previous version when you replace a file, and can require a signed link.</p>
         </div>
       </header>
-      {error && <p className="error">{error}</p>}
+      {error && <p className="error" role="alert">{error}</p>}
       {!current && (
         <div className="cluster">
           <article className="sheet">
@@ -75,6 +75,15 @@ export function FilesPage() {
 
 function FileDesk({ cdn, base, onBack, onReload, onError }: { cdn: FileCdnView; base: string; onBack: () => void; onReload: () => void; onError: (message: string) => void }) {
   const [folder, setFolder] = useState("");
+  const [copied, setCopied] = useState("");
+  async function copy(path: string, address: string) {
+    try {
+      await navigator.clipboard.writeText(address);
+      setCopied(path);
+    } catch (reason) {
+      onError((reason as Error).message);
+    }
+  }
   const upload = (files: FileList | null) => {
     if (!files?.length) return;
     Promise.all(Array.from(files).map((file) => file.arrayBuffer().then((body) => api.uploadCdnFile(cdn.name, folder ? `${folder}/${file.name}` : file.name, body, file.type))))
@@ -95,9 +104,10 @@ function FileDesk({ cdn, base, onBack, onReload, onError }: { cdn: FileCdnView; 
         </div>
         <div className="form-grid">
           <label><span>Folder prefix</span><input value={folder} onChange={(event) => setFolder(event.target.value)} placeholder="guide" /></label>
-          <label><span>Add many files</span><input type="file" multiple onChange={(event) => upload(event.target.files)} /></label>
+          <label><span>Add many files</span><input type="file" multiple onChange={(event) => { upload(event.currentTarget.files); event.currentTarget.value = ""; }} /></label>
           <label><span>Or a zip</span><input type="file" accept=".zip" onChange={(event) => {
-            const file = event.target.files?.[0];
+            const file = event.currentTarget.files?.[0];
+          event.currentTarget.value = "";
             if (!file) return;
             file.arrayBuffer().then((body) => api.uploadCdnFileZip(cdn.name, body)).then(onReload).catch((reason: Error) => onError(reason.message));
           }} /></label>
@@ -115,7 +125,7 @@ function FileDesk({ cdn, base, onBack, onReload, onError }: { cdn: FileCdnView; 
                 <p className="mono">{asset.sha256.slice(0, 16)} · {url}</p>
               </div>
               <div className="actions">
-                <button className="btn ghost" type="button" onClick={() => navigator.clipboard.writeText(url).catch((reason: Error) => onError(reason.message))}>Copy</button>
+                <button className="btn ghost" type="button" onClick={() => void copy(asset.path, url)}>{copied === asset.path ? "Copied" : "Copy"}</button>
                 <button className="btn ghost" type="button" onClick={() => api.signCdnFile(cdn.name, asset.path, 3600).then((body) => navigator.clipboard.writeText(body.url)).catch((reason: Error) => onError(reason.message))}>Sign 1h</button>
                 <button className="btn danger" type="button" onClick={() => { if (window.confirm(`Delete ${asset.path}?`)) api.deleteCdnFile(cdn.name, asset.path).then(onReload).catch((reason: Error) => onError(reason.message)); }}>Delete</button>
               </div>

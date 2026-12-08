@@ -477,7 +477,7 @@ function LogDrawer({ project, service, onClose }: { project: string; service: st
           <h2>{project} / {service}</h2>
           <button className="btn ghost" type="button" onClick={onClose}>Close logs</button>
         </div>
-        {error && <p className="error">{error}</p>}
+        {error && <p className="error" role="alert">{error}</p>}
         <div className="log">
           {lines.map((line) => (
             <div key={line.id} className={line.stream === "err" ? "st5" : ""}>

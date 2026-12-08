@@ -101,3 +101,11 @@ observe:
 ```
 
 The process tree displays supervised instances and their children. A worker's uptime, CPU, memory, and readiness come from its process information. The route request rate uses the last minute. Assigning requests to a specific worker requires evidence such as distinct upstream endpoints or application metrics. Setting `PINGHUB_DEPLOYMENT_DB_METRICS=true` enables PostgreSQL and pgvector engine counters for managed deployments. For other engines, configure an approved Prometheus-compatible exporter. The console reads selected connection gauges and cumulative operation or request counters while the workload is visible. Worker request rates require the exporter to report the same process IDs that Pinghub observes. The optional inspector records timestamps, statuses, protocol, duration, and transfer sizes, with a 256-request buffer and five-minute display window.
+
+## Create and inspect a pipeline
+
+Set `PINGHUB_CICD_ENABLED=true` to enable Pipelines on this host. In **New pipeline**, choose a name, a folder on the Pinghub host or a Git repository, and optionally an existing service to start after approval. The folder picker lists directories with the daemon account's read permissions. You can enter a path directly, including one beyond the listing limit.
+
+The **Workflow** view shows the source, triggers, and dependencies from the saved pipeline. Select a job to see its steps or edit a command. Replace the starter's test and build commands before running it on your code. **YAML** lets you edit the full definition. Keep an existing webhook secret masked as `***` when you save to retain its value.
+
+Open **Latest run** to inspect job states, approvals, logs, and artifacts. Older runs are available from the run history selector.

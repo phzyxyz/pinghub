@@ -2,12 +2,12 @@ import { useId } from "react";
 
 export type Sample = { t: number; s2: number; s3: number; s4: number; s5: number; inn: number; out: number };
 
-export function Gauge({ label, value, unit, pct, tone }: { label: string; value: string; unit?: string; pct: number; tone: string }) {
+export function Gauge({ label, value, unit, pct, tone }: { label: string; value: string; unit?: string; pct?: number; tone: string }) {
   const width = Math.max(0, Math.min(1, pct || 0)) * 100 + "%";
   return <article className="card compact-instrument">
     <h2>{label}</h2>
     <div><strong>{value}</strong>{unit && <small>{unit}</small>}</div>
-    <div className="compact-meter" aria-hidden="true"><i style={{ width, background: tone }} /></div>
+    {pct != null && <div className="compact-meter" aria-hidden="true"><i style={{ width, background: tone }} /></div>}
   </article>;
 }
 

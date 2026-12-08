@@ -51,12 +51,14 @@ function SiteCard({ site, onChange, onError }: { site: SiteView; onChange: () =>
       <div className="form-grid">
         <label><span>Path inside the site</span><input value={path} onChange={(event) => setPath(event.target.value)} /></label>
         <label><span>File</span><input type="file" onChange={(event) => {
-          const file = event.target.files?.[0];
+          const file = event.currentTarget.files?.[0];
+          event.currentTarget.value = "";
           if (!file) return;
           file.arrayBuffer().then((body) => api.uploadSiteFile(site.name, path || file.name, body, file.type)).then(onChange).catch((reason: Error) => onError(reason.message));
         }} /></label>
         <label><span>Or a zip of the site</span><input type="file" accept=".zip" onChange={(event) => {
-          const file = event.target.files?.[0];
+          const file = event.currentTarget.files?.[0];
+          event.currentTarget.value = "";
           if (!file) return;
           file.arrayBuffer().then((body) => api.uploadSiteZip(site.name, body)).then(onChange).catch((reason: Error) => onError(reason.message));
         }} /></label>

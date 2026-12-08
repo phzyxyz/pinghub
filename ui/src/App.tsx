@@ -1,4 +1,4 @@
-import { Children, lazy, Suspense, useEffect, useState, type ReactNode } from "react";
+import { Children, lazy, Suspense, useEffect, useId, useRef, useState, type ReactNode } from "react";
 import {
   api,
   type AccessEvent,
@@ -79,6 +79,12 @@ export function App() {
   const [user, setUser] = useState("");
   const [pipelines, setPipelines] = useState(false);
   const [route, setRoute] = useState(readRoute);
+  const [navGroup, setNavGroup] = useState("");
+  const main = useRef<HTMLElement>(null);
+  const management = useRef<HTMLElement>(null);
+  const primary = useRef<HTMLElement>(null);
+  const groupTrigger = useRef<HTMLButtonElement>(null);
+  const navPrefix = useId();
   const [view, setView] = useState<ConfigView | null>(null);
   const [error, setError] = useState("");
 
@@ -91,7 +97,7 @@ export function App() {
   }, []);
 
   useEffect(() => {
-    const onHash = () => setRoute(readRoute());
+    const onHash = () => { setRoute(readRoute()); setNavGroup(""); };
     window.addEventListener("hashchange", onHash);
     return () => window.removeEventListener("hashchange", onHash);
   }, []);
@@ -100,6 +106,32 @@ export function App() {
     if (!authed) return;
     api.config().then(setView).catch((reason: Error) => setError(reason.message));
   }, [authed]);
+
+  useEffect(() => {
+    if (!navGroup) return;
+    const closeOutside = (event: PointerEvent) => {
+      if (event.target instanceof Node && !management.current?.contains(event.target)) setNavGroup("");
+    };
+    document.addEventListener("pointerdown", closeOutside);
+    return () => document.removeEventListener("pointerdown", closeOutside);
+  }, [navGroup]);
+
+  useEffect(() => {
+    const strip = primary.current;
+    if (!strip) return;
+    const align = () => {
+      const link = strip.querySelector<HTMLElement>('[aria-current="page"]');
+      if (!link || strip.scrollWidth <= strip.clientWidth) return;
+      const bounds = strip.getBoundingClientRect();
+      const item = link.getBoundingClientRect();
+      if (item.right > bounds.right) strip.scrollLeft += item.right - bounds.right;
+      else if (item.left < bounds.left) strip.scrollLeft += item.left - bounds.left;
+    };
+    const resize = new ResizeObserver(align);
+    resize.observe(strip);
+    align();
+    return () => resize.disconnect();
+  }, [authed, route, pipelines]);
 
   if (authed === null) return <main className="login"><p className="sub">Opening the console…</p></main>;
   if (!authed) return <Login onIn={(name, enabled) => { setUser(name); setPipelines(enabled); setAuthed(true); }} />;
@@ -115,24 +147,42 @@ export function App() {
 
   return (
     <div className="shell">
-      <a className="skip-link" href="#main">Skip to content</a>
+      <a className="skip-link" href="#main" onClick={(event) => { event.preventDefault(); main.current?.focus(); }}>Skip to content</a>
       <header className="console-bar">
         <a href="#/overview" className="brand" aria-label="Pinghub System"><BrandGlyph /><strong>Pinghub</strong></a>
-        <nav className="console-nav" aria-label="Console">{RUN.filter(([id]) => PRIMARY.has(id)).map(navigationLink)}
+        <nav className="console-nav" ref={primary} aria-label="Console">{RUN.filter(([id]) => PRIMARY.has(id)).map(navigationLink)}
           {pipelines && SHIP.map(navigationLink)}
         </nav>
         <div className="console-controls"><ThemeSwitch />
           <button className="btn ghost" type="button" title={user} onClick={() => api.logout().then(() => setAuthed(false))}>Sign out</button>
         </div>
       </header>
-      <nav className="console-tools" aria-label="Management">
-        {groups.map(({ name, items }) => <details key={name} open={items.some(([id]) => id === active)}>
-          <summary>{name}</summary><div>{items.map(navigationLink)}</div>
-        </details>)}
+      <nav className="console-tools" aria-label="Management" ref={management}
+        onBlur={(event) => { if (!event.currentTarget.contains(event.relatedTarget)) setNavGroup(""); }}
+        onKeyDown={(event) => {
+          if (event.key !== "Escape" || !navGroup) return;
+          event.preventDefault();
+          groupTrigger.current?.focus();
+          setNavGroup("");
+        }}>
+        {groups.map(({ name, items }) => {
+          const open = navGroup === name;
+          const id = navPrefix + name;
+          const current = items.some(([routeId]) => routeId === active);
+          return <div key={name} className="menu-group">
+            <button type="button" ref={open ? groupTrigger : undefined} className="menu-trigger" data-current={current}
+              aria-expanded={open} aria-controls={id} onClick={() => setNavGroup(open ? "" : name)}>
+              {name}<span aria-hidden="true" />
+            </button>
+            <div className="menu-links" id={id} hidden={!open} onClick={() => setNavGroup("")}>
+              {items.map(navigationLink)}
+            </div>
+          </div>;
+        })}
       </nav>
-      <main className="main" id="main">
+      <main className="main" id="main" ref={main} tabIndex={-1}>
         <Suspense fallback={<p className="sub" role="status">Opening view…</p>}>
-        {error && <p className="error">{error}</p>}
+        {error && <p className="error" role="alert">{error}</p>}
         {view?.warnings?.length ? <div className="warn">{view.warnings.join(" ")}</div> : null}
         {active === "overview" && <SystemPage />}
         {active === "workloads" && <WorkloadsPage />}
@@ -268,7 +318,7 @@ function Entrypoints({ view, setView }: { view: ConfigView | null; setView: (vie
   };
   return (
     <Editor title="Entrypoints" lede="A listener. Changing the address applies with the config: new connections move, and a request that is already open finishes. A byte tunnel copies the raw connection to a local database. PROXY protocol is accepted only from the networks you list." names={names} selected={selected} onSelect={setSelected} onCreate={() => { setSelected(""); setName("web"); setDraft({ address: "127.0.0.1:8080", tcp: null, proxyProtocol: null, http: { maxBodyBytes: 32 * 1024 * 1024, tls: null, redirections: null } }); }}>
-      {error && <p className="error">{error}</p>}
+      {error && <p className="error" role="alert">{error}</p>}
       <div className="form-grid">
         <label><span>Name</span><input value={name} onChange={(event) => setName(event.target.value)} /></label>
         <label><span>Address</span><input value={draft.address} onChange={(event) => setDraft({ ...draft, address: event.target.value })} /></label>
@@ -315,7 +365,7 @@ function Routers({ view, setView }: { view: ConfigView | null; setView: (view: C
     <div className="cluster">
     <ExplainBox entries={Object.keys(config.entryPoints)} />
     <Editor title="Routers" lede="The first matching rule wins. Host length and an exact path raise the score. Try a request below when a call 404s and you cannot see why." names={names} selected={selected} detail={config.http.routers[selected]?.rule} onSelect={setSelected} onCreate={() => { setSelected(""); setName("app"); setDraft(blank()); }}>
-      {error && <p className="error">{error}</p>}
+      {error && <p className="error" role="alert">{error}</p>}
       {draft && (
         <>
           <div className="form-grid">
@@ -327,16 +377,12 @@ function Routers({ view, setView }: { view: ConfigView | null; setView: (view: C
             </label>
           </div>
           <label><span>Rule</span><input className="mono" value={draft.rule} onChange={(event) => setDraft({ ...draft, rule: event.target.value })} /></label>
-          <label><span>Entrypoints</span>
-            <select multiple value={draft.entryPoints} onChange={(event) => setDraft({ ...draft, entryPoints: [...event.target.selectedOptions].map((option) => option.value) })}>
-              {Object.keys(config.entryPoints).map((entry) => <option key={entry}>{entry}</option>)}
-            </select>
-          </label>
-          <label><span>Middlewares</span>
-            <select multiple value={draft.middlewares} onChange={(event) => setDraft({ ...draft, middlewares: [...event.target.selectedOptions].map((option) => option.value) })}>
-              {Object.keys(config.http.middlewares).map((item) => <option key={item}>{item}</option>)}
-            </select>
-          </label>
+          <div className="form-grid">
+            <SelectionList label="Entrypoints" options={Object.keys(config.entryPoints)} selected={draft.entryPoints}
+              onChange={(entryPoints) => setDraft({ ...draft, entryPoints })} />
+            <SelectionList label="Middlewares" options={Object.keys(config.http.middlewares)} selected={draft.middlewares} ordered
+              onChange={(middlewares) => setDraft({ ...draft, middlewares })} />
+          </div>
           <label><span>Certificate resolver</span>
             <select value={draft.tls?.certResolver ?? ""} onChange={(event) => setDraft({ ...draft, tls: event.target.value ? { certResolver: event.target.value } : null })}>
               <option value="">none</option>
@@ -401,7 +447,7 @@ function ExplainBox({ entries }: { entries: string[] }) {
         </label>
         <button className="btn" type="submit">Explain</button>
       </form>
-      {error && <p className="error">{error}</p>}
+      {error && <p className="error" role="alert">{error}</p>}
       {result && (
         <div>
           <p className="hint">{result.winner ? `Winner: ${result.winner}` : "No router matches. The proxy answers 404."}</p>
@@ -440,7 +486,7 @@ function Services({ view, setView }: { view: ConfigView | null; setView: (view: 
   const lb = draft?.loadBalancer;
   return (
     <Editor title="Services" lede="Round robin, least connections, server weights, cookie, random, address hash, or first. Split across services sends a share of requests to each named service. A pin header forces one of them. Five connection failures open a 15 second circuit." names={names} selected={selected} onSelect={setSelected} onCreate={() => { setSelected(""); setName("app"); setDraft(blank()); }}>
-      {error && <p className="error">{error}</p>}
+      {error && <p className="error" role="alert">{error}</p>}
       {draft && lb && (
         <div className="cluster">
           <div>
@@ -532,7 +578,11 @@ function Services({ view, setView }: { view: ConfigView | null; setView: (view: 
               const weighted = draft.weighted && !draft.weighted.pin?.header ? { ...draft.weighted, pin: null } : draft.weighted;
               api.putService(name, { ...draft, weighted }).then((next) => { setView(next); setSelected(name); }).catch((reason: Error) => setError(reason.message));
             }}>Save</button>
-            {selected && <button className="btn danger" onClick={() => api.deleteService(selected).then((next) => { setView(next); setSelected(Object.keys(next.config.http.services)[0] ?? ""); }).catch((reason: Error) => setError(reason.message))}>Delete</button>}
+            {selected && <button className="btn danger" onClick={() => {
+              if (window.confirm("Delete service " + selected + "?")) api.deleteService(selected).then((next) => {
+                setView(next); setSelected(Object.keys(next.config.http.services)[0] ?? "");
+              }).catch((reason: Error) => setError(reason.message));
+            }}>Delete</button>}
           </div>
         </div>
       )}
@@ -582,7 +632,7 @@ function Middlewares({ view, setView }: { view: ConfigView | null; setView: (vie
   const kind = draft ? Object.keys(draft)[0] : "compress";
   return (
     <Editor title="Middlewares" lede="Ordered steps. A chain expands in place. Passwords and API keys come back redacted. Put a rate limit before a response cache if cache hits should count." names={names} selected={selected} detail={selected ? Object.keys(config.http.middlewares[selected] ?? {})[0] : undefined} onSelect={setSelected} onCreate={() => { setSelected(""); setName("secure"); setDraft(blankMiddleware("headers")); }}>
-      {error && <p className="error">{error}</p>}
+      {error && <p className="error" role="alert">{error}</p>}
       {draft && (
         <>
           <div className="form-grid">
@@ -596,7 +646,11 @@ function Middlewares({ view, setView }: { view: ConfigView | null; setView: (vie
           <MiddlewareFields draft={draft} setDraft={setDraft} names={Object.keys(config.http.middlewares)} current={selected} />
           <div className="row">
             <button className="btn" onClick={() => api.putMiddleware(name, draft).then((next) => { setView(next); setSelected(name); }).catch((reason: Error) => setError(reason.message))}>Save</button>
-            {selected && <button className="btn danger" onClick={() => api.deleteMiddleware(selected).then((next) => { setView(next); setSelected(Object.keys(next.config.http.middlewares)[0] ?? ""); }).catch((reason: Error) => setError(reason.message))}>Delete</button>}
+            {selected && <button className="btn danger" onClick={() => {
+              if (window.confirm("Delete middleware " + selected + "?")) api.deleteMiddleware(selected).then((next) => {
+                setView(next); setSelected(Object.keys(next.config.http.middlewares)[0] ?? "");
+              }).catch((reason: Error) => setError(reason.message));
+            }}>Delete</button>}
           </div>
         </>
       )}
@@ -624,7 +678,8 @@ function MiddlewareFields({ draft, setDraft, names, current }: { draft: Middlewa
   if (kind === "rateLimit") return <div className="form-grid"><label><span>Average / s</span><input type="number" value={Number(body.average ?? 0)} onChange={(event) => set({ ...body, average: Number(event.target.value) })} /></label><label><span>Burst</span><input type="number" value={Number(body.burst ?? 0)} onChange={(event) => set({ ...body, burst: Number(event.target.value) })} /></label><p className="hint">Every response carries RateLimit-Limit, RateLimit-Remaining, and RateLimit-Reset. A limited request is 429 with Retry-After.</p></div>;
   if (kind === "inFlightReq") return <label><span>Amount</span><input type="number" value={Number(body.amount ?? 1)} onChange={(event) => set({ amount: Number(event.target.value) })} /></label>;
   if (kind === "retry") return <label><span>Attempts</span><input type="number" value={Number(body.attempts ?? 1)} onChange={(event) => set({ attempts: Number(event.target.value) })} /></label>;
-  if (kind === "chain") return <label><span>Middlewares</span><select multiple value={(body.middlewares as string[]) ?? []} onChange={(event) => set({ middlewares: [...event.target.selectedOptions].map((option) => option.value) })}>{names.map((item) => <option key={item}>{item}</option>)}</select></label>;
+  if (kind === "chain") return <SelectionList label="Middlewares" options={names} selected={(body.middlewares as string[]) ?? []}
+    onChange={(middlewares) => set({ middlewares })} ordered />;
   if (kind === "headers") {
     const response = (body.customResponseHeaders as Record<string, string>) ?? {};
     return (
@@ -646,6 +701,35 @@ function MiddlewareFields({ draft, setDraft, names, current }: { draft: Middlewa
   return <p className="sub">No extra fields.</p>;
 }
 
+function SelectionList({ label, options, selected, onChange, ordered }: {
+  label: string;
+  options: string[];
+  selected: string[];
+  onChange: (names: string[]) => void;
+  ordered?: boolean;
+}) {
+  function move(index: number, by: number) {
+    const next = selected.slice();
+    [next[index], next[index + by]] = [next[index + by], next[index]];
+    onChange(next);
+  }
+  const items = ordered ? [...selected, ...options.filter((item) => !selected.includes(item))] : options;
+  return <fieldset className="selection-list">
+    <legend>{label}</legend>
+    {items.length ? <ul>{items.map((item) => {
+      const index = selected.indexOf(item);
+      return <li key={item}>
+        <label className="check"><input type="checkbox" checked={index !== -1} onChange={(event) => onChange(event.target.checked
+          ? [...selected, item] : selected.filter((value) => value !== item))} />{item}</label>
+        {ordered && index !== -1 && <div className="selection-order">
+          <button type="button" aria-label={"Move " + item + " earlier"} disabled={index === 0} onClick={() => move(index, -1)}>↑</button>
+          <button type="button" aria-label={"Move " + item + " later"} disabled={index === selected.length - 1} onClick={() => move(index, 1)}>↓</button>
+        </div>}
+      </li>;
+    })}</ul> : <p className="hint">None configured.</p>}
+  </fieldset>;
+}
+
 function Certificates() {
   const [rows, setRows] = useState<Certificate[]>([]);
   const [error, setError] = useState("");
@@ -665,7 +749,7 @@ function Certificates() {
         <div><h1>Certificates</h1><p className="lede">Public names get a free Let’s Encrypt certificate. Names that stay off the public internet are signed by the local CA. A certificate you already have is used as-is and is not renewed.</p></div>
         <a className="btn ghost" href="/api/ca">Download CA</a>
       </header>
-      {error && <p className="error">{error}</p>}
+      {error && <p className="error" role="alert">{error}</p>}
       <div className="cluster">
         <article className="sheet">
           <h2>Install your certificate</h2>
@@ -712,25 +796,42 @@ function Certificates() {
 }
 
 function Logs() {
-  const [lines, setLines] = useState<AccessEvent[]>([]);
+  const [lines, setLines] = useState<{ key: number; line: AccessEvent }[]>([]);
+  const nextKey = useRef(0);
   const [paused, setPaused] = useState(false);
+  const [query, setQuery] = useState("");
+  const [status, setStatus] = useState("");
   useLiveEvents(paused ? "" : "/api/logs", "message", (raw) => {
-    const row = JSON.parse(raw) as AccessEvent;
-    setLines((current) => [row, ...current].slice(0, 200));
+    const line = JSON.parse(raw) as AccessEvent;
+    const key = nextKey.current++;
+    setLines((current) => [{ key, line }, ...current].slice(0, 200));
   });
+  const filter = query.trim().toLowerCase();
+  const matches = lines.filter(({ line }) => (
+    (!status || Math.floor(line.status / 100).toString() === status)
+    && (!filter || [line.method, line.host, line.path, line.router, line.upstream, line.requestId]
+      .join(" ").toLowerCase().includes(filter))
+  ));
   return (
     <>
       <header className="top">
         <div><h1>Logs</h1><p className="lede">Access events from this process. The tail holds 200 lines.</p></div>
         <button className="btn ghost" onClick={() => setPaused((value) => !value)}>{paused ? "Resume" : "Pause"}</button>
       </header>
-      <div className="log">
-        {lines.map((line, index) => (
-          <div key={`${line.requestId}-${line.atUnixMs}-${index}`} className={line.status >= 500 ? "st5" : line.status >= 400 ? "st4" : line.status >= 300 ? "st3" : "st2"}>
+      <div className="log-filters">
+        <label><span>Search requests</span><input type="search" value={query} onChange={(event) => setQuery(event.target.value)} /></label>
+        <label><span>Status</span><select value={status} onChange={(event) => setStatus(event.target.value)}>
+          <option value="">All statuses</option><option value="2">2xx</option><option value="3">3xx</option><option value="4">4xx</option><option value="5">5xx</option>
+        </select></label>
+        <button className="btn ghost" type="button" disabled={!lines.length} onClick={() => setLines([])}>Clear view</button>
+      </div>
+      <div className="log" aria-label="Access log" tabIndex={0}>
+        {matches.map(({ key, line }) => (
+          <div key={key} className={line.status >= 500 ? "st5" : line.status >= 400 ? "st4" : line.status >= 300 ? "st3" : "st2"}>
             {new Date(line.atUnixMs).toLocaleTimeString()} {line.requestId} {line.status} {line.durationMs}ms {line.method} {line.host}{line.path} {line.router} {line.upstream} {line.clientIp} <button className="btn ghost" type="button" onClick={() => { sessionStorage.setItem("pinghub-explain", JSON.stringify({ method: line.method, host: line.host, path: line.path, entryPoint: "" })); window.location.hash = "#/routers"; }}>Why</button>
           </div>
         ))}
-        {!lines.length && <div>Waiting for traffic.</div>}
+        {!matches.length && <div>{lines.length ? "No requests match the filter." : "Waiting for traffic."}</div>}
       </div>
     </>
   );

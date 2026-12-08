@@ -54,7 +54,7 @@ export function WorkloadsPage() {
     {error && <p className="error" role="alert">{error}</p>}
     {current ? detail ? <WorkloadDetail detail={detail} /> : <p className="sub" role="status">Reading workload metrics…</p> :
       <article className="card">
-        <label><span>Workload type</span><select value={filter} onChange={(event) => setFilter(event.target.value as Profile | "")}>
+        <label className="workload-filter"><span>Workload type</span><select value={filter} onChange={(event) => setFilter(event.target.value as Profile | "")}>
           <option value="">All types</option>
           {ALL.map((profile) => <option key={profile} value={profile}>{LABELS[profile]}</option>)}
         </select></label>

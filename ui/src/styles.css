@@ -126,8 +126,11 @@ input:focus-visible, select:focus-visible, textarea:focus-visible {
   background: var(--copper);
   color: var(--on);
   border: 0;
-  border-radius: 999px;
-  padding: 10px 16px;
+  border-radius: 5px;
+  min-height: 36px;
+  padding: 7px 12px;
+  line-height: 1.35;
+  font-size: .86rem;
   font-weight: 600;
 }
 .btn:hover { filter: brightness(1.05); }
@@ -379,10 +382,6 @@ details > summary { cursor: pointer; color: var(--muted); padding: 8px 0; }
 }
 .meter small { display: block; margin-top: 6px; color: var(--faint); font-family: var(--mono); font-size: 11px; }
 .yaml { min-height: 280px; width: 100%; }
-.pipeline-flow { display: flex; gap: 14px; overflow-x: auto; padding: 8px 0 4px; }
-.flow-col { display: flex; flex-direction: column; gap: 8px; min-width: 160px; }
-.job { text-align: left; display: flex; flex-direction: column; gap: 6px; padding: 10px 12px; border-radius: 12px; border: 1px solid var(--line); background: var(--panel-2); color: var(--ink); }
-.job.on { border-color: color-mix(in srgb, var(--copper) 55%, var(--line)); }
 .chip { display: inline-flex; align-items: center; border: 1px solid var(--line); border-radius: 999px; padding: 1px 8px; font-family: var(--mono); font-size: 12px; color: var(--ink); background: transparent; }
 .chip.success, .chip.skipped { color: var(--ok); border-color: color-mix(in srgb, var(--ok) 45%, transparent); }
 .chip.failed, .chip.blocked, .chip.canceled, .chip.interrupted { color: var(--bad); border-color: color-mix(in srgb, var(--bad) 45%, transparent); }
@@ -449,12 +448,46 @@ details.fold summary { cursor: pointer; color: var(--muted); }
 .console-controls { gap: 11px; }
 .console-controls .themes { margin: 0; }
 .console-controls .btn { padding-inline: 9px; }
-.console-tools { display: flex; flex-wrap: wrap; align-items: flex-start; gap: 6px 20px; padding: 6px clamp(16px, 3vw, 44px); border-bottom: 1px solid var(--line); }
-.console-tools details { min-width: 0; max-width: 100%; }
-.console-tools summary { cursor: pointer; color: var(--ink); min-height: 32px; padding-block: 5px; }
-.console-tools details > div { display: flex; flex-wrap: wrap; padding-block: 5px; gap: 2px; }
-.console-tools a { padding: 6px clamp(5px, 1vw, 12px); }
-.console-tools a:first-child { padding-left: 0; }
+.console-tools {
+  position: relative;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 12px;
+  padding: 4px clamp(12px, 3vw, 44px);
+  border-bottom: 1px solid var(--line);
+}
+.menu-trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-height: 36px;
+  padding: 5px 7px;
+  color: var(--muted);
+  font-size: .87rem;
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: 4px;
+}
+.menu-trigger span { width: 6px; height: 6px; border-right: 1px solid currentColor; border-bottom: 1px solid currentColor; transform: rotate(45deg) translateY(-2px); }
+.menu-trigger[aria-expanded="true"], .menu-trigger:hover { background: var(--panel); border-color: var(--line); color: var(--ink); }
+.menu-trigger[data-current="true"] { color: var(--copper-2); box-shadow: inset 0 -2px var(--copper-2); }
+.menu-links {
+  position: absolute;
+  z-index: 6;
+  inset-inline-start: clamp(12px, 3vw, 44px);
+  top: 100%;
+  width: min(420px, calc(100% - 24px));
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 104px), 1fr));
+  padding: 6px;
+  border: 1px solid var(--line);
+  background: var(--panel);
+  box-shadow: 0 8px 24px #0004;
+}
+.menu-links[hidden] { display: none; }
+.console-tools a { display: flex; align-items: center; min-height: 38px; padding: 6px 8px; font-size: .87rem; border-radius: 3px; }
+.console-tools a:hover, .console-tools a[aria-current] { background: var(--panel-2); }
 .main { max-width: 1440px; margin: auto; padding: clamp(16px, 3vw, 42px); padding-bottom: 72px; }
 .main > .card + .card, .recipe-catalog { margin-top: 18px; }
 .main .top { align-items: flex-start; flex-wrap: wrap; }
@@ -560,3 +593,31 @@ details.fold summary { cursor: pointer; color: var(--muted); }
 .system-gauge p { margin: 4px 0 0; text-align: center; font-size: .82rem; }
 .transfer-values { display: flex; flex-wrap: wrap; gap: 6px 16px; color: var(--muted); margin-top: 8px; }
 .transfer-values b { color: var(--ink); font: .86rem var(--mono); }
+
+.sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+
+
+.selection-list { min-width: 0; border: 1px solid var(--line); margin: 8px 0; padding: 6px 9px; }
+.selection-list legend { padding: 0 4px; color: var(--muted); font-size: .82rem; }
+.selection-list ul { list-style: none; margin: 0; padding: 0; max-height: 220px; overflow: auto; }
+.selection-list li { display: flex; justify-content: space-between; gap: 8px; min-height: 36px; }
+.selection-list li + li { border-top: 1px solid var(--line); }
+.selection-list .check { flex: 1; margin: 0; padding-block: 6px; overflow-wrap: anywhere; }
+.selection-order { display: flex; gap: 4px; align-items: center; }
+.selection-order button { min-width: 30px; min-height: 29px; border: 1px solid var(--line); border-radius: 3px; background: var(--panel-2); }
+.selection-order button:disabled { opacity: .4; cursor: not-allowed; }
+.log-filters { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 8px; margin-bottom: 9px; }
+.log-filters label { margin: 0; min-width: 0; }
+.log-filters label:first-child { flex: 1 1 170px; }
+main:focus { outline: none; }
+
+.secret-controls { align-items: center; gap: 7px; flex-wrap: wrap; }
+.storage-secret { overflow-wrap: anywhere; padding: 7px 9px; background: var(--panel-2); }
+.storage-objects { list-style: none; padding: 0; margin: 0; }
+.storage-objects li { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; align-items: center; gap: 8px; padding: 7px 0; border-top: 1px solid var(--line); }
+.storage-objects code { overflow-wrap: anywhere; }
+.storage-objects li > span { color: var(--muted); font-size: .8rem; }
+
+.workload-filter { display: flex; flex-wrap: wrap; align-items: center; gap: 7px 12px; }
+.workload-filter span { margin: 0; }
+.workload-filter select { width: auto; min-width: min(100%, 170px); }

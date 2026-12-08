@@ -30,7 +30,7 @@ export function StacksPage() {
           <p className="lede">Describe a workload, read the plan, then apply it. Native runs here. Docker and Kubernetes are used when those tools are installed.</p>
         </div>
       </header>
-      {error && <p className="error">{error}</p>}
+      {error && <p className="error" role="alert">{error}</p>}
       <div className="cluster">
         <article className="sheet">
           <p className="hint">Native is ready. Docker {runtimes?.docker ? "is installed" : "is not installed"}. Kubernetes {runtimes?.kubernetes ? "is installed" : "is not installed"}.</p>
