@@ -31,6 +31,7 @@ export function StatusChart({
       samples={samples}
       cursor={cursor}
       onCursor={onCursor}
+      label="Status mix chart"
       peakOf={(sample) => sample.s2 + sample.s3 + sample.s4 + sample.s5}
       format={formatCount}
       series={bands.map((band, index) => ({
@@ -57,7 +58,9 @@ export function TransferChart({
       samples={samples}
       cursor={cursor}
       onCursor={onCursor}
+      label="Transfer chart"
       peakOf={(sample) => Math.max(sample.inn, sample.out)}
+      minimumPeak={2}
       format={formatBytes}
       smooth
       series={[
@@ -111,7 +114,9 @@ function Plot({
   samples,
   cursor,
   onCursor,
+  label,
   peakOf,
+  minimumPeak = 1,
   format,
   series,
   smooth = false,
@@ -119,92 +124,101 @@ function Plot({
   samples: Sample[];
   cursor: number | null;
   onCursor?: (index: number | null) => void;
+  label: string;
   peakOf: (sample: Sample) => number;
+  minimumPeak?: number;
   format: (value: number) => string;
   series: { key: string; color: string; top: (sample: Sample) => number; bottom: (sample: Sample) => number }[];
   smooth?: boolean;
 }) {
   const rawId = safeId(useId());
   const width = 680;
-  const height = 248;
-  const pad = { l: 52, r: 14, t: 16, b: 28 };
-  const innerW = width - pad.l - pad.r;
-  const innerH = height - pad.t - pad.b;
-  const peak = Math.max(1, ...samples.map(peakOf));
-  const xAt = (index: number) => pad.l + (samples.length <= 1 ? innerW / 2 : (index / (samples.length - 1)) * innerW);
-  const yAt = (value: number) => pad.t + innerH - (value / peak) * innerH;
-  const base = yAt(0);
-  const ticks = [1, 0.5, 0].map((mark) => ({ y: yAt(peak * mark), label: format(peak * mark) }));
+  const height = 200;
+  const peak = Math.max(minimumPeak, ...samples.map(peakOf));
+  const xAt = (index: number) => width * (samples.length <= 1 ? 0.5 : index / (samples.length - 1));
+  const yAt = (value: number) => height * (1 - value / peak);
+  const ticks = [peak, peak / 2, 0].map((value) => ({ y: yAt(value), label: format(value) }));
   const first = samples[0];
   const last = samples.at(-1);
-  const focus = cursor != null ? cursor : samples.length - 1;
+  const focus = Math.min(cursor ?? samples.length - 1, samples.length - 1);
+  const selected = samples[focus];
 
   return (
-    <svg
-      className="chart"
-      viewBox={`0 0 ${width} ${height}`}
-      role={onCursor ? "group" : "img"}
-      aria-label={onCursor ? "Traffic chart. Use arrow keys to inspect samples." : "Traffic chart"}
-      tabIndex={onCursor ? 0 : undefined}
-      onKeyDown={(event) => {
-        if (!onCursor || !samples.length) return;
-        let index = focus;
-        if (event.key === "ArrowLeft") index--;
-        else if (event.key === "ArrowRight") index++;
-        else if (event.key === "Home") index = 0;
-        else if (event.key === "End") index = samples.length - 1;
-        else if (event.key === "Escape") { onCursor(null); return; }
-        else return;
-        event.preventDefault();
-        onCursor(Math.max(0, Math.min(samples.length - 1, index)));
-      }}
-      onMouseLeave={() => onCursor?.(null)}
-      onMouseMove={(event) => {
-        if (!samples.length || !onCursor) return;
-        const rect = event.currentTarget.getBoundingClientRect();
-        const viewX = ((event.clientX - rect.left) / rect.width) * width;
-        const ratio = (viewX - pad.l) / innerW;
-        onCursor(Math.max(0, Math.min(samples.length - 1, Math.round(ratio * (samples.length - 1)))));
-      }}
-    >
-      <defs>
-        {series.map((item) => (
-          <linearGradient key={item.key} id={rawId + "-" + item.key} x1="0" y1="0" x2="0.17" y2="1">
-            <stop offset="0%" stopColor={item.color} stopOpacity="0.52" />
-            <stop offset="56%" stopColor={item.color} stopOpacity="0.19" />
-            <stop offset="100%" stopColor="var(--aurora-violet)" stopOpacity="0.04" />
-          </linearGradient>
-        ))}
-      </defs>
-      <rect x={pad.l} y={pad.t} width={innerW} height={innerH} rx="10" fill="color-mix(in srgb, var(--panel-2) 72%, transparent)" />
-      {ticks.map((tick, index) => (
-        <g key={index}>
-          <line x1={pad.l} x2={width - pad.r} y1={tick.y} y2={tick.y} stroke="var(--line)" strokeDasharray={index === 2 ? "0" : "2 5"} />
-          <text x={pad.l - 8} y={tick.y + 3} textAnchor="end">{tick.label}</text>
-        </g>
-      ))}
-      {series.map((item) => {
-        const upper = samples.map((sample, index) => ({ x: xAt(index), y: yAt(item.top(sample)) }));
-        const lower = samples.map((sample, index) => ({ x: xAt(index), y: yAt(item.bottom(sample)) }));
-        const fill = smooth ? ribbon(upper, lower, base) : polygon(upper, lower);
-        return <path key={`${item.key}-fill`} d={fill} fill={`url(#${rawId}-${item.key})`} />;
-      })}
-      {series.map((item) => {
-        const upper = samples.map((sample, index) => ({ x: xAt(index), y: yAt(item.top(sample)) }));
-        const edge = smooth ? curve(upper) : join(upper);
-        return <path key={`${item.key}-line`} d={edge} fill="none" stroke={item.color} strokeWidth="1.7" strokeLinejoin="round" strokeLinecap="round" />;
-      })}
-      {samples[focus] && (
-        <g>
-          <line x1={xAt(focus)} x2={xAt(focus)} y1={pad.t} y2={base} stroke="color-mix(in srgb, var(--copper) 70%, var(--ink))" strokeWidth="1" />
-          {series.map((item) => (
-            <circle key={item.key} cx={xAt(focus)} cy={yAt(item.top(samples[focus]))} r="3.2" fill="var(--panel)" stroke={item.color} strokeWidth="1.7" />
+    <div className="chart">
+      <div className="chart-scale" aria-hidden="true">
+        {ticks.map((tick) => <span key={tick.y}>{tick.label}</span>)}
+      </div>
+      <div
+        className="chart-plot"
+        role={onCursor ? "group" : "img"}
+        aria-label={onCursor ? `${label}. Use arrow keys to inspect samples.` : label}
+        tabIndex={onCursor ? 0 : undefined}
+        onKeyDown={(event) => {
+          if (!onCursor || !samples.length) return;
+          let index = focus;
+          if (event.key === "ArrowLeft") index--;
+          else if (event.key === "ArrowRight") index++;
+          else if (event.key === "Home") index = 0;
+          else if (event.key === "End") index = samples.length - 1;
+          else if (event.key === "Escape") { onCursor(null); return; }
+          else return;
+          event.preventDefault();
+          onCursor(Math.max(0, Math.min(samples.length - 1, index)));
+        }}
+        onMouseLeave={() => onCursor?.(null)}
+        onMouseMove={(event) => {
+          if (!samples.length || !onCursor) return;
+          const rect = event.currentTarget.getBoundingClientRect();
+          const ratio = (event.clientX - rect.left) / rect.width;
+          onCursor(Math.max(0, Math.min(samples.length - 1, Math.round(ratio * (samples.length - 1)))));
+        }}
+      >
+        <svg viewBox={`0 0 ${width} ${height}`} preserveAspectRatio="none" aria-hidden="true">
+          <defs>
+            {series.map((item) => (
+              <linearGradient key={item.key} id={rawId + "-" + item.key} x1="0" y1="0" x2="0.17" y2="1">
+                <stop offset="0%" stopColor={item.color} stopOpacity="0.52" />
+                <stop offset="56%" stopColor={item.color} stopOpacity="0.19" />
+                <stop offset="100%" stopColor="var(--aurora-violet)" stopOpacity="0.04" />
+              </linearGradient>
+            ))}
+          </defs>
+          {ticks.map((tick) => (
+            <line key={tick.y} x1={0} x2={width} y1={tick.y} y2={tick.y} stroke="var(--line)"
+              strokeDasharray={tick.y === height ? undefined : "2 5"} vectorEffect="non-scaling-stroke" />
           ))}
-        </g>
+          {series.map((item) => {
+            const upper = samples.map((sample, index) => ({ x: xAt(index), y: yAt(item.top(sample)) }));
+            const lower = samples.map((sample, index) => ({ x: xAt(index), y: yAt(item.bottom(sample)) }));
+            const fill = smooth ? ribbon(upper, lower, height) : polygon(upper, lower);
+            return <path key={`${item.key}-fill`} d={fill} fill={`url(#${rawId}-${item.key})`} />;
+          })}
+          {series.map((item) => {
+            const upper = samples.map((sample, index) => ({ x: xAt(index), y: yAt(item.top(sample)) }));
+            const edge = smooth ? curve(upper) : join(upper);
+            return <path key={`${item.key}-line`} d={edge} fill="none" stroke={item.color} strokeWidth="1.7"
+              strokeLinejoin="round" strokeLinecap="round" vectorEffect="non-scaling-stroke" />;
+          })}
+          {selected && (
+            <line x1={xAt(focus)} x2={xAt(focus)} y1={0} y2={height} stroke="color-mix(in srgb, var(--copper) 70%, var(--ink))"
+              vectorEffect="non-scaling-stroke" />
+          )}
+        </svg>
+        {selected && series.map((item) => (
+          <span key={item.key} className="chart-point" aria-hidden="true" style={{
+            left: `${xAt(focus) / width * 100}%`,
+            top: `${yAt(item.top(selected)) / height * 100}%`,
+            borderColor: item.color,
+          }} />
+        ))}
+      </div>
+      {first && (
+        <div className="chart-time">
+          <span>{new Date(first.t * 1000).toLocaleTimeString()}</span>
+          {last && last.t !== first.t && <span>{new Date(last.t * 1000).toLocaleTimeString()}</span>}
+        </div>
       )}
-      {first && <text x={pad.l} y={height - 8}>{new Date(first.t * 1000).toLocaleTimeString()}</text>}
-      {last && <text x={width - pad.r} y={height - 8} textAnchor="end">{new Date(last.t * 1000).toLocaleTimeString()}</text>}
-    </svg>
+    </div>
   );
 }
 

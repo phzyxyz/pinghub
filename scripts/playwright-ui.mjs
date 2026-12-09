@@ -225,7 +225,7 @@ async function deep(browserType, name) {
   });
 
   await check(name + " keeps open desktop views usable while the window is resized", async () => {
-    const sizes = [[1920, 1080], [1366, 768], [1024, 600], [980, 610], [850, 530], [768, 520], [1366, 768]];
+    const sizes = [[1920, 1080], [1366, 768], [1024, 1024], [1024, 600], [980, 610], [900, 900], [850, 530], [768, 520], [1366, 768]];
     const resize = async (width, height) => {
       await page.setViewportSize({ width, height });
       await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
@@ -243,12 +243,17 @@ async function deep(browserType, name) {
           return {
             meters: columns(".instruments"),
             charts: columns(".cockpit"),
+            labelsReadable: [...document.querySelectorAll(".chart-scale")].length === 2 &&
+              [...document.querySelectorAll(".chart-scale span, .chart-time span")].every((label) => {
+                const transform = label instanceof SVGElement ? label.getScreenCTM()?.a ?? 0 : 1;
+                return parseFloat(getComputedStyle(label).fontSize) * transform >= 12;
+              }),
             navRows: new Set(links.map((link) => link.offsetTop)).size,
             overflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
           };
         });
         const box = await day.boundingBox();
-        if (layout.meters < 3 || layout.charts !== 2 || layout.navRows !== 1 || layout.overflow > 2 || !box || box.height > 42) {
+        if (layout.meters < 3 || layout.charts !== 2 || !layout.labelsReadable || layout.navRows !== 1 || layout.overflow > 2 || !box || box.height > 42) {
           throw new Error(`Unusable Insights layout at ${width}×${height}: ${JSON.stringify(layout)}`);
         }
         if (await day.getAttribute("aria-pressed") !== "true" || !await page.getByRole("button", { name: "Hide session rows" }).isVisible()) {

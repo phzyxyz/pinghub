@@ -359,8 +359,29 @@ details > summary { cursor: pointer; color: var(--muted); padding: 8px 0; }
   color: var(--ink);
   border-color: color-mix(in srgb, var(--copper) 40%, transparent);
 }
-.chart { width: 100%; height: clamp(172px, 36svh, 268px); display: block; }
-.chart text { fill: var(--faint); font-size: 11px; font-family: var(--mono); }
+.chart { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 4px 8px; }
+.chart-scale, .chart-time { color: var(--muted); font: .8rem/1.2 var(--mono); }
+.chart-scale { display: flex; flex-direction: column; justify-content: space-between; align-items: end; }
+.chart-plot {
+  position: relative;
+  height: clamp(148px, 30svh, 224px);
+  margin: .48rem 4px;
+  border-radius: 5px;
+  background: color-mix(in srgb, var(--panel-2) 72%, transparent);
+}
+.chart-plot svg { display: block; width: 100%; height: 100%; overflow: visible; }
+.chart-plot:focus-visible { outline: 2px solid var(--copper-2); outline-offset: 3px; }
+.chart-point {
+  position: absolute;
+  width: 8px;
+  height: 8px;
+  background: var(--panel);
+  border: 1.7px solid;
+  border-radius: 50%;
+  transform: translate(-50%, -50%);
+  pointer-events: none;
+}
+.chart-time { grid-column: 2; display: flex; justify-content: space-between; flex-wrap: wrap; gap: 3px 10px; padding-inline: 4px; }
 .dial { display: grid; justify-items: center; gap: 4px; padding: 14px 8px 16px; }
 .dial-face { position: relative; width: 100%; max-width: 168px; filter: drop-shadow(0 0 10px color-mix(in srgb, var(--copper) 25%, transparent)); }
 .dial-face svg { width: 100%; height: auto; display: block; }
