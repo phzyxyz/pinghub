@@ -8,7 +8,7 @@ mod junit;
 mod model;
 
 pub use hub::{ContextView, Hub, PipelineSummary, RunSummary, Status, StoredJob, StoredRun};
-pub use model::Source;
+pub use model::{Pipeline, Source};
 
 #[cfg(test)]
 mod tests {

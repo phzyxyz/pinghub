@@ -130,8 +130,7 @@ await check("a pipeline run prints its marker and stores an artifact", async () 
     throw new Error(JSON.stringify(log).slice(0, 240));
   }
   await page.waitForFunction((name) => {
-    const heading = [...document.querySelectorAll("h2")].find((item) => item.textContent?.trim() === name);
-    return false || [...document.querySelectorAll("h2")].some((item) => /^r\d+/.test(item.textContent || "") && item.parentElement?.querySelector(".chip")?.textContent?.trim() === "success");
+    return false || [...document.querySelectorAll("h2")].some((item) => /^r\d+/.test(item.textContent || "") && item.parentElement?.querySelector(".chip")?.dataset.status === "success");
   }, pipeline, { timeout: 20000 });
   const runs = await (await page.request.get(`${BASE}/api/runs?pipeline=${pipeline}`)).json();
   const done = runs.find((run) => run.status === "success");
@@ -174,7 +173,10 @@ await check("a signed webhook queues a run and a bad signature does not", async 
   if (accepted.status() !== 200) throw new Error(await accepted.text());
   await anon.close();
   await page.goto(`${BASE}/#/pipelines`);
-  await page.locator("article.card", { hasText: hookName }).getByText("queued").or(page.locator("article.card", { hasText: hookName }).getByText("running")).or(page.locator("article.card", { hasText: hookName }).getByText("success")).waitFor({ timeout: 10000 });
+  const card = page.locator("article.card", { hasText: hookName });
+  await card.locator(".chip:is(.queued, .running, .success)").waitFor({ timeout: 10000 });
+  await card.getByRole("button", { name: "Latest run" }).click();
+  await page.locator(".pipeline-run").getByText("release", { exact: true }).waitFor();
   const runs = await (await page.request.get(`${BASE}/api/runs?pipeline=${hookName}`)).json();
   if (runs[0]?.branch !== "release") throw new Error(JSON.stringify(runs[0]));
 });
@@ -199,13 +201,15 @@ await check("an uploaded site is served on the hosting port", async () => {
 const project = `${MARK}proj`;
 await check("a project can be created and removed from the console", async () => {
   await page.goto(`${BASE}/#/projects`);
-  const form = page.locator("form.row");
+  const form = page.locator("form", { has: page.getByRole("textbox", { name: "Project name", exact: true }) });
   await form.getByPlaceholder("name").fill(project);
-  await form.getByPlaceholder("what this group is").fill("end to end");
+  await form.getByRole("textbox", { name: "Project description" }).fill("end to end");
   await form.getByRole("button", { name: "Create" }).click();
   await page.getByRole("heading", { name: project }).waitFor();
   page.once("dialog", (dialog) => dialog.accept());
-  await page.locator("article", { has: page.getByRole("heading", { name: project }) }).getByRole("button", { name: "Delete" }).click();
+  const row = page.locator("article", { has: page.getByRole("heading", { name: project }) });
+  await row.locator("summary[aria-label='More project actions']").click();
+  await row.getByRole("button", { name: "Delete", exact: true }).click();
   await page.getByRole("heading", { name: project }).waitFor({ state: "detached" });
 });
 

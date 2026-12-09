@@ -1,5 +1,7 @@
+import { IconButton } from "../icons";
 import { useEffect, useMemo, useState } from "react";
 import { api, type ImageCdnView } from "../api";
+import { formatBytes } from "../charts";
 
 export function ImagesPage() {
   const [cdns, setCdns] = useState<ImageCdnView[]>([]);
@@ -15,6 +17,7 @@ export function ImagesPage() {
     setBase(body.base);
     const wanted = sessionStorage.getItem("pinghub-cdn-project");
     if (wanted) {
+      sessionStorage.removeItem("pinghub-cdn-project");
       const match = body.cdns.find((cdn) => cdn.project === wanted);
       if (match) setOpen(match.name);
     }
@@ -27,10 +30,10 @@ export function ImagesPage() {
       <header className="top">
         <div>
           <h1>Image CDN</h1>
-          <p className="lede">Each image CDN belongs to a project. It holds a library of originals, named presets, a disk cache, and signed or public URLs.</p>
+          <p className="lede">Original images, presets, and cache.</p>
         </div>
       </header>
-      {error && <p className="error">{error}</p>}
+      {error && <p className="error" role="alert">{error}</p>}
       {!current && (
         <div className="cluster">
           <article className="sheet">
@@ -71,6 +74,15 @@ export function ImagesPage() {
 
 function CdnDesk({ cdn, base, onBack, onReload, onError }: { cdn: ImageCdnView; base: string; onBack: () => void; onReload: () => void; onError: (message: string) => void }) {
   const [folder, setFolder] = useState("");
+  const [copied, setCopied] = useState("");
+  async function copy(path: string, address: string) {
+    try {
+      await navigator.clipboard.writeText(address);
+      setCopied(path);
+    } catch (reason) {
+      onError((reason as Error).message);
+    }
+  }
   const [preset, setPreset] = useState("thumb");
   const folders = useMemo(() => Array.from(new Set(cdn.assets.map((asset) => asset.path.includes("/") ? asset.path.slice(0, asset.path.lastIndexOf("/")) : ""))), [cdn.assets]);
   const shown = cdn.assets.filter((asset) => !folder || asset.path.startsWith(`${folder}/`) || asset.path.startsWith(folder));
@@ -87,12 +99,12 @@ function CdnDesk({ cdn, base, onBack, onReload, onError }: { cdn: ImageCdnView; 
         <div className="svc-head">
           <div>
             <h2>{cdn.name}</h2>
-            <p className="hint">project {cdn.project} · {cdn.assets.length} originals · cache {hitRate} · {cdn.cacheFiles} cached renders · {cdn.bytesOut} bytes out</p>
+            <p className="hint">project {cdn.project} · {cdn.assets.length} originals · cache {hitRate} · {cdn.cacheFiles} cached renders · {formatBytes(cdn.bytesOut)} out</p>
           </div>
           <div className="actions">
-            <button className="btn ghost" type="button" onClick={onBack}>All CDNs</button>
+            <IconButton icon="back" label="All CDNs" onClick={onBack} />
             <button className="btn ghost" type="button" onClick={() => api.purgeCdnImages(cdn.name).then(onReload).catch((reason: Error) => onError(reason.message))}>Purge cache</button>
-            <button className="btn danger" type="button" onClick={() => { if (window.confirm(`Delete image CDN ${cdn.name}?`)) api.deleteImageCdn(cdn.name).then(() => { onBack(); onReload(); }); }}>Delete</button>
+            <button className="btn danger" type="button" onClick={() => { if (window.confirm(`Delete image CDN ${cdn.name}?`)) api.deleteImageCdn(cdn.name).then(() => { onBack(); onReload(); }).catch((reason: Error) => onError(reason.message)); }}>Delete</button>
           </div>
         </div>
         <div className="form-grid">
@@ -103,9 +115,10 @@ function CdnDesk({ cdn, base, onBack, onReload, onError }: { cdn: ImageCdnView; 
               <option value="">original</option>
             </select>
           </label>
-          <label><span>Add many images</span><input type="file" accept="image/*" multiple onChange={(event) => upload(event.target.files)} /></label>
+          <label><span>Add many images</span><input type="file" accept="image/*" multiple onChange={(event) => { upload(event.currentTarget.files); event.currentTarget.value = ""; }} /></label>
           <label><span>Or a zip of images</span><input type="file" accept=".zip" onChange={(event) => {
-            const file = event.target.files?.[0];
+            const file = event.currentTarget.files?.[0];
+          event.currentTarget.value = "";
             if (!file) return;
             file.arrayBuffer().then((body) => api.uploadCdnImageZip(cdn.name, body)).then(onReload).catch((reason: Error) => onError(reason.message));
           }} /></label>
@@ -125,14 +138,14 @@ function CdnDesk({ cdn, base, onBack, onReload, onError }: { cdn: ImageCdnView; 
             <div className="svc-head">
               <div>
                 <strong>{asset.path}</strong>
-                <p className="hint">{asset.width}×{asset.height} · {asset.bytes} bytes · {asset.contentType}</p>
+                <p className="hint">{asset.width}×{asset.height} · {formatBytes(asset.bytes)} · {asset.contentType}</p>
                 <p className="mono">{url}</p>
               </div>
               <div className="actions">
-                <button className="btn ghost" type="button" onClick={() => navigator.clipboard.writeText(url)}>Copy</button>
+                <IconButton icon={copied === asset.path ? "check" : "copy"} label={copied === asset.path ? "Copied" : "Copy"} onClick={() => void copy(asset.path, url)} />
                 <button className="btn ghost" type="button" onClick={() => api.signCdnImage(cdn.name, asset.path, 3600).then((body) => navigator.clipboard.writeText(body.url)).catch((reason: Error) => onError(reason.message))}>Sign 1h</button>
-                <button className="btn ghost" type="button" onClick={() => api.purgeCdnImages(cdn.name, asset.path).then(onReload)}>Purge</button>
-                <button className="btn danger" type="button" onClick={() => api.deleteCdnImage(cdn.name, asset.path).then(onReload).catch((reason: Error) => onError(reason.message))}>Delete</button>
+                <button className="btn ghost" type="button" onClick={() => api.purgeCdnImages(cdn.name, asset.path).then(onReload).catch((reason: Error) => onError(reason.message))}>Purge</button>
+                <button className="btn danger" type="button" onClick={() => { if (window.confirm(`Delete ${asset.path}?`)) api.deleteCdnImage(cdn.name, asset.path).then(onReload).catch((reason: Error) => onError(reason.message)); }}>Delete</button>
               </div>
             </div>
             <img alt="" className="frame" src={url} />

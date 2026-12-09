@@ -99,7 +99,7 @@ export function SystemPage() {
         <header className="instrument-label"><HardwareIcon kind="health" /><h2>Health</h2></header>
         <div className="health-overview" data-fault={faultCount > 0}>
           <div className="meter-number">{data ? faultCount : "—"}</div>
-          <p>{data ? faultCount ? "Issues to review" : "Issues detected" : "Awaiting telemetry"}</p>
+          <p>{data ? faultCount ? "Issues to review" : "No issues detected" : "Awaiting telemetry"}</p>
         </div>
         <dl className="health-summary">
           <div><dt>Upstreams</dt><dd><span className="signal-light" data-fault={upstreamFaults > 0} />{data ? upstreamFaults ? upstreamFaults + " degraded" : data.upstreams.length ? "Healthy" : "None" : "—"}</dd></div>
@@ -215,14 +215,16 @@ function TrafficScope({ mode, points }: { mode: ScopeMode; points: Point[] }) {
             <path d={line} className="scope-trace" stroke={`url(#${gradient}-line)`} strokeWidth="7" opacity=".11" />
             <path d={line} className="scope-trace" stroke={`url(#${gradient}-line)`} strokeWidth="2.2" />
           </>}
-          {selected != null && selected >= 0 && <>
+          {selected != null && selected >= 0 && (
             <line x1={x(selected)} x2={x(selected)} y1={top} y2={bottom} className="scope-cursor" />
-            <circle cx={x(selected)} cy={y(series[selected])} r="4" className="scope-marker" />
-          </>}
+          )}
         </svg>
+        {selected != null && selected >= 0 && (
+          <span className="scope-dot" aria-hidden="true" style={{ left: `${(x(selected) / width) * 100}%`, top: `${(y(series[selected]) / height) * 100}%` }} />
+        )}
       </div>
+      <figcaption className="scope-time"><span>−90 s</span><span>−60 s</span><span>−30 s</span><span>Now</span></figcaption>
     </div>
-    <figcaption className="scope-time"><span>−90 s</span><span>−60 s</span><span>−30 s</span><span>Now</span></figcaption>
   </figure>;
 }
 

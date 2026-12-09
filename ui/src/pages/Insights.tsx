@@ -39,23 +39,23 @@ export function InsightsPage() {
       <header className="top">
         <div>
           <h1>Insights</h1>
-          <p className="lede">Flight instruments for this process. Rates, status mix, ingress, egress, load, open connections, and the failure tape. Move across a chart to read one second or one minute.</p>
+          <p className="lede">Request rates, status codes, and connections for this proxy.</p>
         </div>
-        <div className="themes">
-          <button className={span === "live" ? "on" : ""} type="button" onClick={() => { setSpan("live"); setCursor(null); }}>Live 3 min</button>
-          <button className={span === "day" ? "on" : ""} type="button" onClick={() => { setSpan("day"); setCursor(null); }}>24 h</button>
+        <div className="themes" role="group" aria-label="Time span">
+          <button className={span === "live" ? "on" : ""} aria-pressed={span === "live"} type="button" onClick={() => { setSpan("live"); setCursor(null); }}>Live 3 min</button>
+          <button className={span === "day" ? "on" : ""} aria-pressed={span === "day"} type="button" onClick={() => { setSpan("day"); setCursor(null); }}>24 h</button>
         </div>
       </header>
-      {error && <p className="error">{error}</p>}
+      {error && <p className="error" role="alert">{error}</p>}
       <section className="instruments">
-        <Gauge label="Req / s" value={data ? data.rps.toFixed(1) : "—"} pct={Math.min(1, (data?.rps ?? 0) / 50)} tone="var(--copper)" />
-        <Gauge label="p95" value={data ? `${data.p95Ms}` : "—"} unit="ms" pct={Math.min(1, (data?.p95Ms ?? 0) / 1000)} tone="var(--info)" />
-        <Gauge label="Errors" value={data ? `${(data.errorRatio * 100).toFixed(1)}%` : "—"} pct={data?.errorRatio ?? 0} tone="var(--bad)" />
+        <Gauge label="Req / s" value={data ? data.rps.toFixed(1) : "—"} tone="var(--copper)" />
+        <Gauge label="p95" value={data ? `${data.p95Ms}` : "—"} unit="ms" tone="var(--info)" />
+        <Gauge label="Errors" value={data ? (data.errorRatio * 100).toFixed(1) : "—"} unit={data ? "%" : undefined} pct={data?.errorRatio ?? 0} tone="var(--bad)" />
         <Gauge label="Ingress" value={data ? formatBytes(data.bytesIn) : "—"} pct={share(data?.bytesIn ?? 0, (data?.bytesIn ?? 0) + (data?.bytesOut ?? 0))} tone="var(--copper)" />
         <Gauge label="Egress" value={data ? formatBytes(data.bytesOut) : "—"} pct={share(data?.bytesOut ?? 0, (data?.bytesIn ?? 0) + (data?.bytesOut ?? 0))} tone="var(--copper-2)" />
-        <Gauge label="Load" value={data ? `${data.system.cpuPercent.toFixed(0)}%` : "—"} unit={data ? formatBytes(data.system.memoryUsed) : ""} pct={Math.max(data ? data.system.cpuPercent / 100 : 0, memPct)} tone="var(--ok)" />
+        <Gauge label="Host CPU" value={data ? data.system.cpuPercent.toFixed(0) : "—"} unit={data ? "%" : undefined} pct={data ? data.system.cpuPercent / 100 : undefined} tone="var(--ok)" />
       </section>
-      <div>
+      <div className="cluster">
         <section className="cockpit">
           <article className="card">
             <h2>Status mix</h2>

@@ -1,5 +1,6 @@
+import { Icon, IconButton } from "../icons";
 import { useLive, useLiveEvents } from "../live";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   api,
   type ExecMode,
@@ -50,33 +51,31 @@ export function ProjectsPage() {
       <header className="top">
         <div>
           <h1>Projects</h1>
-          <p className="lede">A project is the owner. Under it sit processes, and its own image CDN and file CDN. A framework template adds the production processes and leaves them stopped.</p>
+          <p className="lede">Services and hosting by project.</p>
         </div>
       </header>
-      {error && <p className="error">{error}</p>}
+      {error && <p className="error" role="alert">{error}</p>}
       <div className="cluster">
         <article className="sheet">
           <h2>New project</h2>
           <form
-            className="row"
+            className="project-create"
             onSubmit={(event) => {
               event.preventDefault();
               const next = name.trim();
               run(api.saveProject(next, description.trim()).then(() => { setName(""); setDescription(""); }));
             }}
           >
-            <input className="grow" placeholder="name" value={name} onChange={(event) => setName(event.target.value)} />
-            <input className="grow" placeholder="what this group is" value={description} onChange={(event) => setDescription(event.target.value)} />
+            <input className="grow" aria-label="Project name" required placeholder="name" value={name} onChange={(event) => setName(event.target.value)} />
+            <input className="grow" aria-label="Project description" placeholder="Description" value={description} onChange={(event) => setDescription(event.target.value)} />
             <button className="btn" type="submit">Create</button>
           </form>
-          <p className="hint">Fork and cluster both start one operating-system process per instance. Put those ports behind a Pinghub router. On Windows, npm, npx, yarn, and pnpm run through cmd.</p>
         </article>
-        <TemplateCard projects={projects} onError={setError} />
         <div className="projects cluster">
           {!projects.length && (
             <article className="card">
-              <h2>Empty</h2>
-              <p className="lede">Add a project, then a frontend, backend, database, worker, or cron job. A cron job runs and exits. The other kinds stay up and restart when they crash.</p>
+              <h2>No projects</h2>
+              <p className="hint">Create a project to add services.</p>
             </article>
           )}
           {projects.map((project) => (
@@ -89,6 +88,7 @@ export function ProjectsPage() {
             />
           ))}
         </div>
+        <TemplateCard projects={projects} onError={setError} />
         {editor && (
           <ServiceForm
             project={editor.project}
@@ -128,31 +128,40 @@ function ProjectCard({
           <div>
             <h2>{project.name}</h2>
             <div className="row">
-              <input className="grow" value={note} onChange={(event) => setNote(event.target.value)} placeholder="description" />
-              <button className="btn ghost" type="button" onClick={() => run(api.saveProject(project.name, note))}>Save note</button>
+              <input className="grow" aria-label={`Description for ${project.name}`} value={note} onChange={(event) => setNote(event.target.value)} placeholder="description" />
+              <IconButton icon="save" label="Save note" disabled={note === project.description} onClick={() => run(api.saveProject(project.name, note))} />
             </div>
           </div>
           <div className="actions">
             <button className="btn" type="button" onClick={() => run(api.projectAction(project.name, "start"))}>Start all</button>
             <button className="btn ghost" type="button" onClick={() => run(api.projectAction(project.name, "stop"))}>Stop all</button>
-            <button className="btn ghost" type="button" onClick={() => run(api.projectAction(project.name, "restart"))}>Restart all</button>
-            <button
-              className="btn danger"
-              type="button"
-              onClick={() => {
-                if (window.confirm(`Delete project ${project.name}? Its processes stop.`)) run(api.deleteProject(project.name));
-              }}
-            >Delete</button>
+            <details className="action-disclosure more-actions">
+              <summary className="tool-button" aria-label="More project actions" title="More project actions"><Icon name="more" /></summary>
+              <div className="action-disclosure-list">
+                <button className="btn ghost" type="button" onClick={() => run(api.projectAction(project.name, "restart"))}>
+                  <Icon name="refresh" /> Restart all
+                </button>
+                <button className="btn danger" type="button" onClick={() => {
+                  if (window.confirm("Delete project " + project.name + "? Its processes stop.")) run(api.deleteProject(project.name));
+                }}>Delete</button>
+              </div>
+            </details>
           </div>
         </div>
-        <div className="actions">
-          {PRESETS.map((preset) => (
-            <button key={preset.kind} className="btn ghost" type="button" title={preset.note} onClick={() => onEdit("", blank(preset.kind), true)}>
-              Add {preset.label.toLowerCase()}
-            </button>
-          ))}
-          <button className="btn ghost" type="button" onClick={() => openCdn("images", project.name)}>Image CDN</button>
-          <button className="btn ghost" type="button" onClick={() => openCdn("files", project.name)}>File CDN</button>
+        <div className="actions project-shortcuts">
+          <details className="action-disclosure">
+            <summary className="btn ghost"><Icon name="add" /> Add service</summary>
+            <div className="action-disclosure-list">
+              {PRESETS.map((preset) => (
+                <button key={preset.kind} className="btn ghost" type="button" title={preset.note} onClick={(event) => {
+                  event.currentTarget.closest("details")?.removeAttribute("open");
+                  onEdit("", blank(preset.kind), true);
+                }}>{preset.label}</button>
+              ))}
+            </div>
+          </details>
+          <button className="btn ghost" type="button" onClick={() => openCdn("images", project.name)}><Icon name="image" />Image CDN</button>
+          <button className="btn ghost" type="button" onClick={() => openCdn("files", project.name)}><Icon name="folder" />File CDN</button>
         </div>
       </div>
       {grouped.map((group) => group.services.length ? (
@@ -210,11 +219,11 @@ function TemplateCard({ projects, onError }: { projects: ProjectView[]; onError:
   };
 
   return (
-    <article className="sheet">
+    <details className="sheet template-disclosure">
+      <summary><Icon name="box" /> Framework template <Icon name="down" /></summary>
       <div className="cluster">
         <div>
-          <h2>Framework template</h2>
-          <p className="hint">The directory is installed if dependencies are missing, the process is started once, and it is kept only if it stays up. A busy port is moved. Saved processes stay stopped until you press Start, and Start moves the port again if it was taken.</p>
+          <p className="hint">Pinghub installs missing dependencies, starts the app once to verify it, then saves the services stopped.</p>
           <div className="form-grid">
             <label><span>Language</span>
               <select value={language} onChange={(event) => setLanguage(event.target.value)}>
@@ -250,7 +259,7 @@ function TemplateCard({ projects, onError }: { projects: ProjectView[]; onError:
         </div>
       </div>
       {notice && <p className="hint">{notice}</p>}
-    </article>
+    </details>
   );
 }
 
@@ -296,22 +305,24 @@ function ServiceRow({
             </div>
           ))}
         </div>
-        <div className="actions">
-          <button className="btn" type="button" onClick={() => run("start")}>Start</button>
-          <button className="btn ghost" type="button" onClick={() => run("stop")}>Stop</button>
-          <button className="btn ghost" type="button" onClick={() => run("restart")}>Restart</button>
-          <button className="btn ghost" type="button" onClick={() => run("reload")}>Reload</button>
-          <button className="btn ghost" type="button" onClick={onLogs}>Logs</button>
-          <button className="btn ghost" type="button" onClick={onEdit}>Edit</button>
-          <button
-            className="btn danger"
-            type="button"
-            onClick={() => {
-              if (window.confirm(`Delete ${service.name}?`)) {
-                api.removeService(project, service.name).catch((reason: Error) => onError(reason.message));
-              }
-            }}
-          >Delete</button>
+        <div className="actions service-tools">
+          {service.desired === "online" && service.status !== "errored"
+            ? <button className="btn ghost" type="button" onClick={() => run("stop")}><Icon name="stop" /> Stop</button>
+            : <button className="btn" type="button" onClick={() => run("start")}><Icon name="play" /> Start</button>}
+          <IconButton icon="log" label="Logs" onClick={onLogs} />
+          <IconButton icon="edit" label="Edit" onClick={onEdit} />
+          <details className="action-disclosure more-actions">
+            <summary className="tool-button" aria-label="More service actions" title="More service actions"><Icon name="more" /></summary>
+            <div className="action-disclosure-list">
+              <button className="btn ghost" type="button" onClick={() => run("restart")}><Icon name="refresh" /> Restart</button>
+              <button className="btn ghost" type="button" onClick={() => run("reload")}>Reload</button>
+              <button className="btn danger" type="button" onClick={() => {
+                if (window.confirm("Delete " + service.name + "?")) {
+                  api.removeService(project, service.name).catch((reason: Error) => onError(reason.message));
+                }
+              }}>Delete</button>
+            </div>
+          </details>
         </div>
       </div>
     </div>
@@ -333,6 +344,11 @@ function ServiceForm({
   onClose: () => void;
   onError: (message: string) => void;
 }) {
+  const title = useRef<HTMLHeadingElement>(null);
+  useEffect(() => {
+    title.current?.focus({ preventScroll: true });
+    title.current?.scrollIntoView({ block: "nearest" });
+  }, [project, service]);
   const [draftName, setDraftName] = useState(service);
   const [draft, setDraft] = useState(spec);
   const [args, setArgs] = useState(spec.args.join("\n"));
@@ -384,7 +400,7 @@ function ServiceForm({
 
   return (
     <article className="sheet">
-      <h2>{creating ? "New service" : `Edit ${service}`}</h2>
+      <h2 ref={title} tabIndex={-1}>{creating ? "New service" : `Edit ${service}`}</h2>
       {draft.kind === "database" && <p className="hint">This command starts the database on this machine. Pinghub does not install one. Expose its loopback port with a TLS byte tunnel entrypoint.</p>}
       {draft.kind === "cron" && <p className="hint">The command runs and exits. A tick is skipped while the previous run is still going. Start runs it once now.</p>}
       <div className="cluster">
@@ -454,6 +470,11 @@ function ServiceForm({
 }
 
 function LogDrawer({ project, service, onClose }: { project: string; service: string; onClose: () => void }) {
+  const title = useRef<HTMLHeadingElement>(null);
+  useEffect(() => {
+    title.current?.focus({ preventScroll: true });
+    title.current?.scrollIntoView({ block: "nearest" });
+  }, [project, service]);
   const [lines, setLines] = useState<LogLine[]>([]);
   const [error, setError] = useState("");
   function merge(incoming: LogLine[]) {
@@ -474,10 +495,10 @@ function LogDrawer({ project, service, onClose }: { project: string; service: st
     <article className="sheet">
       <div className="cluster">
         <div className="svc-head">
-          <h2>{project} / {service}</h2>
-          <button className="btn ghost" type="button" onClick={onClose}>Close logs</button>
+          <h2 ref={title} tabIndex={-1}>{project} / {service}</h2>
+          <IconButton icon="close" label="Close logs" onClick={onClose} />
         </div>
-        {error && <p className="error">{error}</p>}
+        {error && <p className="error" role="alert">{error}</p>}
         <div className="log">
           {lines.map((line) => (
             <div key={line.id} className={line.stream === "err" ? "st5" : ""}>

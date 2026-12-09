@@ -258,15 +258,17 @@ export const api = {
   signCdnFile: (name: string, path: string, seconds: number) =>
     send<{ url: string }>(`/api/file-cdns/${encodeURIComponent(name)}/sign`, { method: "POST", body: JSON.stringify({ path, seconds }) }),
   pipelines: (signal?: AbortSignal) => send<PipelineSummary[]>("/api/pipelines", { signal }),
-  pipelineYaml: (name: string) => send<{ yaml: string }>(`/api/pipelines/${encodeURIComponent(name)}`),
+  pipelineYaml: (name: string, signal?: AbortSignal) => send<{ yaml: string; definition?: PipelineDefinition }>(`/api/pipelines/${encodeURIComponent(name)}`, { signal }),
   savePipelineYaml: (name: string, yaml: string) =>
     send<PipelineSummary[]>(`/api/pipelines/${encodeURIComponent(name)}`, { method: "PUT", body: JSON.stringify({ yaml }) }),
   createPipeline: (body: { name: string; description?: string; source: { kind: string; path?: string; url?: string; branch?: string }; project?: string; service?: string }) =>
     send<PipelineSummary[]>("/api/pipelines", { method: "POST", body: JSON.stringify(body) }),
+  directories: (path: string, signal?: AbortSignal) =>
+    send<DirectoryView>("/api/directories" + (path ? "?path=" + encodeURIComponent(path) : ""), { signal }),
   deletePipeline: (name: string) => send<PipelineSummary[]>(`/api/pipelines/${encodeURIComponent(name)}`, { method: "DELETE" }),
-  runPipeline: (name: string, branch = "") =>
-    send<{ id: string }>(`/api/pipelines/${encodeURIComponent(name)}/run`, { method: "POST", body: JSON.stringify({ branch }) }),
-  pipelineRuns: (name: string) => send<RunSummary[]>(`/api/runs?pipeline=${encodeURIComponent(name)}`),
+  runPipeline: (name: string, branch = "", workflow = "") =>
+    send<{ id: string }>(`/api/pipelines/${encodeURIComponent(name)}/run`, { method: "POST", body: JSON.stringify({ branch, workflow }) }),
+  pipelineRuns: (name: string, signal?: AbortSignal) => send<RunSummary[]>(`/api/runs?pipeline=${encodeURIComponent(name)}`, { signal }),
   pipelineRun: (id: string, signal?: AbortSignal) => send<PipelineRun>(`/api/runs/${encodeURIComponent(id)}`, { signal }),
   cancelRun: (id: string) => send<PipelineRun>(`/api/runs/${encodeURIComponent(id)}/cancel`, { method: "POST" }),
   rerun: (id: string, fromFailed: boolean) =>
@@ -280,6 +282,38 @@ export const api = {
     send<ContextView[]>(`/api/contexts/${encodeURIComponent(name)}`, { method: "PUT", body: JSON.stringify({ env }) }),
   deleteContext: (name: string) => send<ContextView[]>(`/api/contexts/${encodeURIComponent(name)}`, { method: "DELETE" }),
 };
+
+export type PipelineSource =
+  | { kind: "path"; path: string }
+  | { kind: "git"; url: string; branch: string };
+
+export type PipelineStep =
+  | "checkout" | "attachWorkspace"
+  | { run: { command: string; name?: string; cwd?: string } }
+  | { restoreCache: { key: string; paths: string[] } }
+  | { saveCache: { key: string; paths: string[] } }
+  | { storeArtifacts: { path: string } }
+  | { storeTestResults: { path: string } }
+  | { persistToWorkspace: { paths: string[] } }
+  | { promote: { project: string; service: string } };
+
+export interface PipelineDefinitionJob {
+  name: string;
+  requires?: string[];
+  kind?: "run" | "approval";
+  timeoutSecs?: number;
+  steps?: PipelineStep[];
+}
+
+export interface PipelineDefinition {
+  description?: string;
+  source: PipelineSource;
+  triggers: ("manual" | { schedule: { cron: string } } | { webhook: { secret: string } })[];
+  project?: string;
+  context?: string;
+  concurrency?: number;
+  workflows: { name: string; jobs: PipelineDefinitionJob[] }[];
+}
 
 export interface PipelineSummary {
   name: string;
@@ -391,6 +425,14 @@ export interface ProjectView {
   name: string;
   description: string;
   services: ServiceView[];
+}
+
+export interface DirectoryView {
+  path: string;
+  parent: string | null;
+  breadcrumbs: { name: string; path: string }[];
+  entries: { name: string; path: string }[];
+  truncated: boolean;
 }
 
 export interface LogLine {
