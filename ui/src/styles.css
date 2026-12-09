@@ -247,6 +247,13 @@ tr:last-child td { border-bottom: 0; }
 
 .split { display: grid; grid-template-columns: clamp(164px, 22%, 260px) minmax(0, 1fr); gap: 14px; align-items: start; }
 .split .item { overflow-wrap: anywhere; }
+/* A long name or rule takes two lines at most; the full text stays in the tooltip. */
+.split .item-name, .list button.item small {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+}
 .list { display: flex; flex-direction: column; gap: 4px; }
 .list button.item {
   width: 100%;
@@ -260,7 +267,7 @@ tr:last-child td { border-bottom: 0; }
   border-color: color-mix(in srgb, var(--copper) 30%, transparent);
   background: color-mix(in srgb, var(--copper) 12%, transparent);
 }
-.list button.item small { display: block; color: var(--faint); font-family: var(--mono); font-size: 11px; margin-top: 3px; }
+.list button.item small { color: var(--faint); font-family: var(--mono); font-size: 11px; margin-top: 3px; }
 .form-grid {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(min(100%, max(11rem, (100% - 14px) / 2)), 1fr));
@@ -272,6 +279,7 @@ select[multiple] { min-height: 7.5rem; padding: 8px; }
 .check { display: flex; gap: 8px; align-items: center; margin: 10px 0; }
 .check input { width: auto; }
 .server { display: grid; grid-template-columns: 1fr 90px auto; gap: 8px; margin-bottom: 8px; }
+.server > .btn { align-self: center; margin-block: 0; }
 .topology-flow { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px; }
 .topology-flow .card { min-height: 180px; }
 .pill {

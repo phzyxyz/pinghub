@@ -943,8 +943,8 @@ function Editor({ title, lede, names, selected, detail, onSelect, onCreate, chil
         <div className="list card">
           {names.map((name) => (
             <button key={name} className={name === selected ? "item on" : "item"} onClick={() => onSelect(name)}>
-              {name}
-              {detail && name === selected ? <small>{detail}</small> : null}
+              <span className="item-name" title={name}>{name}</span>
+              {detail && name === selected ? <small title={detail}>{detail}</small> : null}
             </button>
           ))}
           {!names.length && <p className="sub">Nothing here yet.</p>}

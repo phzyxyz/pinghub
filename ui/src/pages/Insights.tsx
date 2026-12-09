@@ -50,10 +50,10 @@ export function InsightsPage() {
       <section className="instruments">
         <Gauge label="Req / s" value={data ? data.rps.toFixed(1) : "—"} tone="var(--copper)" />
         <Gauge label="p95" value={data ? `${data.p95Ms}` : "—"} unit="ms" tone="var(--info)" />
-        <Gauge label="Errors" value={data ? `${(data.errorRatio * 100).toFixed(1)}%` : "—"} pct={data?.errorRatio ?? 0} tone="var(--bad)" />
+        <Gauge label="Errors" value={data ? (data.errorRatio * 100).toFixed(1) : "—"} unit={data ? "%" : undefined} pct={data?.errorRatio ?? 0} tone="var(--bad)" />
         <Gauge label="Ingress" value={data ? formatBytes(data.bytesIn) : "—"} pct={share(data?.bytesIn ?? 0, (data?.bytesIn ?? 0) + (data?.bytesOut ?? 0))} tone="var(--copper)" />
         <Gauge label="Egress" value={data ? formatBytes(data.bytesOut) : "—"} pct={share(data?.bytesOut ?? 0, (data?.bytesIn ?? 0) + (data?.bytesOut ?? 0))} tone="var(--copper-2)" />
-        <Gauge label="Host CPU" value={data ? `${data.system.cpuPercent.toFixed(0)}%` : "—"} pct={data ? data.system.cpuPercent / 100 : undefined} tone="var(--ok)" />
+        <Gauge label="Host CPU" value={data ? data.system.cpuPercent.toFixed(0) : "—"} unit={data ? "%" : undefined} pct={data ? data.system.cpuPercent / 100 : undefined} tone="var(--ok)" />
       </section>
       <div className="cluster">
         <section className="cockpit">

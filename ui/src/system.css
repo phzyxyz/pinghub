@@ -192,7 +192,7 @@ body { background: linear-gradient(151deg, var(--panel-2), var(--bg) 45rem); }
   background: var(--aurora-lime); border: 2px solid var(--screen);
   transform: translate(-50%, -50%); pointer-events: none;
 }
-.scope-scale, .scope-time { font: .66rem var(--mono); color: var(--screen-muted); }
+.scope-scale, .scope-time { font: .7rem var(--mono); color: var(--screen-muted); }
 .scope-scale { display: flex; flex-direction: column; justify-content: space-between; align-items: end; padding-block: 4px; }
 .scope-time { grid-column: 2; display: flex; justify-content: space-between; gap: 5px; margin: 0; }
 .transfer-strip {

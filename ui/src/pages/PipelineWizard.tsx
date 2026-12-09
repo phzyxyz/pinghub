@@ -371,10 +371,14 @@ function DirectoryPicker({ selected, onSelect, onError }: {
 
   const currentIsSelected = !!view && view.path === selected;
   const browse = () => { if (typed.trim()) void open(typed, true); };
+  const foldersToggle = <button type="button" className="btn ghost" aria-expanded={showFolders} aria-controls={listing} onClick={toggleFolders}>
+    <Icon name="folder" />{showFolders ? "Hide folders" : "Browse folders"}
+  </button>;
   return <div className="picker">
     <div className="picker-caption">
       <label htmlFor={input} className="picker-label">Folder path</label>
       <Help label="Help choosing a folder">Use path checks and selects the address you type. Browse folders opens the host filesystem. Use this folder selects the open folder.</Help>
+      {selected && <p className="picker-here" role="status"><Icon name="check" /> <span>Selected <code>{selected}</code></span></p>}
     </div>
     <div className="picker-path">
       <div className="path-field">
@@ -391,12 +395,8 @@ function DirectoryPicker({ selected, onSelect, onError }: {
       <button type="button" className="btn ghost" disabled={!typed.trim()} onClick={browse}>Use path</button>
     </div>
     {error && <p className="picker-error" id={errorId} role="alert"><Icon name="alert" />{error}</p>}
-    <div className="picker-toolbar">
-      <button type="button" className="btn ghost" aria-expanded={showFolders} aria-controls={listing} onClick={toggleFolders}>
-        <Icon name="folder" />{showFolders ? "Hide folders" : "Browse folders"}
-      </button>
-      {selected && <p className="picker-here" role="status"><Icon name="check" /> <span>Selected <code>{selected}</code></span></p>}
-    </div>
+    {/* The toggle sits beside the path until the browser is open, then moves into its bar. */}
+    {!showFolders && <div className="picker-toolbar">{foldersToggle}</div>}
     <div className="picker-browser" id={listing} hidden={!showFolders} aria-busy={loading}>
       <div className="picker-bar">
         <IconButton icon="arrowUp" label="Go up one folder" disabled={!view?.parent || loading}
@@ -409,6 +409,13 @@ function DirectoryPicker({ selected, onSelect, onError }: {
               </Fragment>
             : <span key={crumb.path} className="here" aria-current="location">{crumb.name}</span>)}
         </nav>
+        <div className="picker-actions">
+          {foldersToggle}
+          <button type="button" className="btn ghost" disabled={!view || loading || !!error || currentIsSelected}
+            onClick={() => view && onSelect(view.path)}>
+            {currentIsSelected ? "Folder selected" : "Use this folder"}
+          </button>
+        </div>
       </div>
       {!view ? <p className="picker-status" role="status">{loading ? "Reading folder…" : "Folder unavailable."}</p>
         : view.entries.length ? <ul className="dir-list" aria-label="Subfolders">
@@ -417,12 +424,6 @@ function DirectoryPicker({ selected, onSelect, onError }: {
           </li>)}
         </ul> : <p className="picker-status">No subfolders.</p>}
       {view?.truncated && <p className="picker-status">More folders available by path.</p>}
-      <div className="picker-use">
-        <button type="button" className="btn ghost" disabled={!view || loading || !!error || currentIsSelected}
-          onClick={() => view && onSelect(view.path)}>
-          {currentIsSelected ? "Folder selected" : "Use this folder"}
-        </button>
-      </div>
     </div>
   </div>;
 }

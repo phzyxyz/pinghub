@@ -1,6 +1,6 @@
 import { useLive } from "../live";
 import { useEffect, useRef, useState } from "react";
-import { api, type ContextView, type PipelineRun, type PipelineSummary, type RunSummary } from "../api";
+import { api, type ContextView, type PipelineDefinition, type PipelineRun, type PipelineSummary, type RunSummary } from "../api";
 import { Icon, IconButton } from "../icons";
 import { PipelineEditor } from "./PipelineEditor";
 import { runLabel, WorkflowGraph } from "./WorkflowGraph";
@@ -92,6 +92,9 @@ export function PipelinesPage() {
     setPending(name);
     setError("");
     try {
+      // A run that starts a service changes what is running, so name it before the run begins.
+      const target = startedService((await api.pipelineYaml(name)).definition, workflow);
+      if (target && !window.confirm(`Run ${name}? It starts ${target} when the workflow succeeds.`)) return;
       const next = await api.runPipeline(name, "", workflow);
       open(name);
       setRunId(next.id);
@@ -243,6 +246,13 @@ export function PipelinesPage() {
       </div>
     </div>
   );
+}
+
+// The service a run of this workflow starts, if any. An empty name runs the first workflow.
+function startedService(definition: PipelineDefinition | undefined, workflow: string) {
+  const jobs = (definition?.workflows.find((item) => item.name === workflow) ?? definition?.workflows[0])?.jobs ?? [];
+  return jobs.flatMap((job) => job.steps ?? [])
+    .flatMap((step) => typeof step === "object" && "promote" in step ? [`${step.promote.project}/${step.promote.service}`] : []).join(", ");
 }
 
 function runListLabel(status: string) {

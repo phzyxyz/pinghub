@@ -22,6 +22,7 @@ export function PipelineEditor({ name, onSaved, onClose, onRun }: {
   const [notice, setNotice] = useState("");
   const [retry, setRetry] = useState(0);
   const [scroll, setScroll] = useState(0);
+  const [sourceMissing, setSourceMissing] = useState(false);
   const heading = useRef<HTMLHeadingElement>(null);
   const yamlId = useId();
 
@@ -41,6 +42,18 @@ export function PipelineEditor({ name, onSaved, onClose, onRun }: {
     }).finally(() => { if (!controller.signal.aborted) setLoading(false); });
     return () => controller.abort();
   }, [name, retry]);
+
+  // A folder that was moved or deleted only fails once a run starts, so say so here.
+  useEffect(() => {
+    setSourceMissing(false);
+    const source = definition?.source;
+    if (source?.kind !== "path") return;
+    const controller = new AbortController();
+    api.directories(source.path, controller.signal).catch((reason: Error) => {
+      if (!controller.signal.aborted && !/busy/i.test(reason.message)) setSourceMissing(true);
+    });
+    return () => controller.abort();
+  }, [definition?.source]);
 
   const workflow = definition?.workflows.find((item) => item.name === workflowName) ?? definition?.workflows[0];
   const job = workflow?.jobs.find((item) => item.name === jobName) ?? workflow?.jobs[0];
@@ -130,6 +143,7 @@ export function PipelineEditor({ name, onSaved, onClose, onRun }: {
             <div><dt><Icon name={definition.source.kind === "git" ? "branch" : "folder"} />Source</dt>
               <dd><code>{definition.source.kind === "git" ? definition.source.url : definition.source.path}</code></dd>
               {definition.source.kind === "git" && <dd className="fact-note">Branch <code>{definition.source.branch}</code></dd>}
+              {sourceMissing && <dd className="fact-problem"><Icon name="alert" />This folder is missing or cannot be read on this host, so runs will fail at checkout.</dd>}
             </div>
             <div><dt><Icon name="play" />Triggers</dt>
               {definition.triggers.map((trigger, index) => <dd key={index}>
