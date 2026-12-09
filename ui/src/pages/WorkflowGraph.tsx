@@ -1,4 +1,4 @@
-import { useId, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from "react";
+import { useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import { Icon } from "../icons";
 import type { PipelineStep } from "../api";
 
@@ -43,6 +43,8 @@ interface Edge {
   from: string;
   to: string;
   d: string;
+  // Places the arrowhead at the end of the line, pointing along it.
+  head: string;
 }
 
 export function WorkflowGraph({ jobs, selected, onSelect, label = "Workflow dependencies" }: {
@@ -51,7 +53,6 @@ export function WorkflowGraph({ jobs, selected, onSelect, label = "Workflow depe
   onSelect?: (name: string) => void;
   label?: string;
 }) {
-  const id = useId();
   const board = useRef<HTMLDivElement>(null);
   const lanes = useMemo(() => laneJobs(jobs), [jobs]);
   const [edges, setEdges] = useState<Edge[]>([]);
@@ -79,7 +80,10 @@ export function WorkflowGraph({ jobs, selected, onSelect, label = "Workflow depe
           const endY = ((vertical ? target.top : target.top + target.height / 2) - root.top) / scale - (vertical ? 3 : 0);
           const middle = vertical ? (y + endY) / 2 : (x + endX) / 2;
           const curve = vertical ? `${x} ${middle}, ${endX} ${middle}` : `${middle} ${y}, ${middle} ${endY}`;
-          return [{ from, to: name, d: `M ${x} ${y} C ${curve}, ${endX} ${endY}` }];
+          // The arrowhead points from the last control point to the end of the line.
+          const [controlX, controlY] = vertical ? [endX, middle] : [middle, endY];
+          const angle = Math.atan2(endY - controlY, endX - controlX) * 180 / Math.PI;
+          return [{ from, to: name, d: `M ${x} ${y} C ${curve}, ${endX} ${endY}`, head: `translate(${endX} ${endY}) rotate(${angle}) scale(.857)` }];
         });
       });
       setEdges(next);
@@ -102,16 +106,13 @@ export function WorkflowGraph({ jobs, selected, onSelect, label = "Workflow depe
   return <div className="workflow-scroller" role="group" aria-label={label} tabIndex={0}>
     <div className="workflow-board" ref={board} style={{ "--lanes": lanes.length } as CSSProperties}>
       <svg className="workflow-edges" aria-hidden="true">
-        <defs>
-          <marker id={id} viewBox="0 0 7 8" refX="6" refY="4" markerWidth="6" markerHeight="7" orient="auto">
-            <path d="M1 1 6 4 1 7" fill="none" stroke="context-stroke" strokeWidth="1.2" strokeLinejoin="round" />
-          </marker>
-        </defs>
         {edges.map((edge, index) => {
           const state = status.get(edge.to) || "planned";
           const connected = selected && (edge.from === selected || edge.to === selected);
           return <g key={index} data-state={state} data-connected={!!connected}>
-            <path d={edge.d} className="workflow-edge" markerEnd={`url(#${id})`} />
+            <path d={edge.d} className="workflow-edge" />
+            {/* Drawn rather than a marker, so the head takes the edge colour in every browser. */}
+            <path d="M-5 -3 L0 0 L-5 3" className="workflow-edge workflow-head" transform={edge.head} />
             {state === "running" && <path d={edge.d} className="workflow-signal" pathLength="100" />}
           </g>;
         })}

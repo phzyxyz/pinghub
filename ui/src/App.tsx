@@ -429,10 +429,12 @@ function ExplainBox({ entries }: { entries: string[] }) {
   }, []);
   return (
     <article className="card">
-      <h2>Why this request</h2>
-      <p className="hint">Shows which clause matched. A typo in a host rule is the usual reason a call never reaches the app.</p>
+      <div className="explain-head">
+        <h2>Why this request</h2>
+        <p className="hint">Shows which clause matched. A typo in a host rule is the usual reason a call never reaches the app.</p>
+      </div>
       <div className="cluster">
-      <form className="form-grid" onSubmit={(event) => {
+      <form className="form-grid explain-form" onSubmit={(event) => {
         event.preventDefault();
         setError("");
         api.explain({ method, host, path, entryPoint: entry }).then(setResult).catch((reason: Error) => setError(reason.message));

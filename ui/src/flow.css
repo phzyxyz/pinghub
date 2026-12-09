@@ -365,6 +365,7 @@
 .workflow-edges g[data-state="success"] { --edge-color: var(--flow-green); }
 .workflow-edges g[data-state="failed"], .workflow-edges g[data-state="blocked"] { --edge-color: var(--flow-red); }
 .workflow-edge, .workflow-signal { fill: none; stroke: var(--edge-color); stroke-width: 1.6; }
+.workflow-head { stroke-width: 1.2; stroke-linejoin: round; }
 .workflow-signal { stroke-width: 3; stroke-linecap: round; stroke-dasharray: 14 86; animation: signal-flow 2s linear infinite; }
 .workflow-lane { display: grid; gap: 8px; list-style: none; margin: 0; padding: 0; z-index: 1; min-width: 0; }
 .workflow-lane li { min-width: 0; }

@@ -160,8 +160,8 @@ function ProjectCard({
               ))}
             </div>
           </details>
-          <IconButton icon="image" label="Image CDN" onClick={() => openCdn("images", project.name)} />
-          <IconButton icon="folder" label="File CDN" onClick={() => openCdn("files", project.name)} />
+          <button className="btn ghost" type="button" onClick={() => openCdn("images", project.name)}><Icon name="image" />Image CDN</button>
+          <button className="btn ghost" type="button" onClick={() => openCdn("files", project.name)}><Icon name="folder" />File CDN</button>
         </div>
       </div>
       {grouped.map((group) => group.services.length ? (
