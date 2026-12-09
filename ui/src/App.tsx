@@ -1,3 +1,4 @@
+import { ListenerProtection, ProtectionSettings } from "./pages/ProtectionControls";
 import { Children, lazy, Suspense, useEffect, useId, useRef, useState, type ReactNode } from "react";
 import {
   api,
@@ -340,6 +341,7 @@ function Entrypoints({ view, setView }: { view: ConfigView | null; setView: (vie
           <label><span>Scheme</span><input value={draft.http.redirections.entryPoint.scheme} onChange={(event) => setDraft({ ...draft, http: { ...draft.http, redirections: { entryPoint: { ...draft.http.redirections!.entryPoint!, scheme: event.target.value } } } })} /></label>
         </div>
       )}
+      <ListenerProtection entry={draft} onChange={setDraft} />
       <div className="row">
         <button className="btn" onClick={save}>Save</button>
         {selected && <button className="btn danger" onClick={() => { if (window.confirm(`Delete entrypoint ${selected}?`)) api.deleteEntrypoint(selected).then((next) => { setView(next); setSelected(Object.keys(next.config.entryPoints)[0] ?? ""); }).catch((reason: Error) => setError(reason.message)); }}>Delete</button>}
@@ -593,7 +595,7 @@ function Services({ view, setView }: { view: ConfigView | null; setView: (view: 
   );
 }
 
-const KINDS = ["stripPrefix", "addPrefix", "replacePath", "redirectScheme", "redirectRegex", "headers", "compress", "basicAuth", "apiKey", "forwardAuth", "ipAllowList", "rateLimit", "inFlightReq", "responseCache", "errors", "mirror", "maintenance", "retry", "chain"];
+const KINDS = ["stripPrefix", "addPrefix", "replacePath", "redirectScheme", "redirectRegex", "headers", "compress", "basicAuth", "apiKey", "forwardAuth", "ipAllowList", "ipDenyList", "rateLimit", "inFlightReq", "maxBody", "responseCache", "errors", "mirror", "maintenance", "retry", "chain"];
 
 function blankMiddleware(kind: string): Middleware {
   switch (kind) {
@@ -612,6 +614,8 @@ function blankMiddleware(kind: string): Middleware {
     case "mirror": return { mirror: { address: "http://127.0.0.1:4000/shadow", percent: 10, includeBody: false } };
     case "ipAllowList": return { ipAllowList: { sourceRange: ["127.0.0.1/32"] } };
     case "rateLimit": return { rateLimit: { average: 10, burst: 20 } };
+    case "ipDenyList": return { ipDenyList: { sourceRange: [] } };
+    case "maxBody": return { maxBody: { bytes: 32 * 1024 * 1024 } };
     case "inFlightReq": return { inFlightReq: { amount: 20 } };
     case "retry": return { retry: { attempts: 2 } };
     case "chain": return { chain: { middlewares: [] } };
@@ -677,8 +681,9 @@ function MiddlewareFields({ draft, setDraft, names, current }: { draft: Middlewa
   if (kind === "responseCache") return <div className="form-grid"><label><span>TTL seconds</span><input type="number" value={Number(body.ttlSeconds ?? 30)} onChange={(event) => set({ ...body, ttlSeconds: Number(event.target.value) })} /></label><label><span>Max object bytes</span><input type="number" value={Number(body.maxObjectBytes ?? 262144)} onChange={(event) => set({ ...body, maxObjectBytes: Number(event.target.value) })} /></label><label><span>Max entries</span><input type="number" value={Number(body.maxEntries ?? 128)} onChange={(event) => set({ ...body, maxEntries: Number(event.target.value) })} /></label><p className="hint">GET and HEAD only. A Cookie or Authorization header is not cached. private, no-store, no-cache, and Set-Cookie stay uncached. Only status 200 is stored. The response says X-Cache HIT or MISS.</p><button className="btn ghost" type="button" disabled={!current} onClick={() => api.purgeMiddleware(current).catch(() => undefined)}>Purge this cache</button></div>;
   if (kind === "errors") return <div className="form-grid"><label><span>Statuses</span><textarea value={((body.status as string[]) ?? []).join("\n")} onChange={(event) => set({ ...body, status: event.target.value.split("\n").map((item) => item.trim()).filter(Boolean) })} /></label><label><span>Page</span><textarea value={String(body.body ?? "")} onChange={(event) => set({ ...body, body: event.target.value })} /></label><p className="hint">The status in the logs stays the origin status. The page is not stored by caches. {"{status}"} is replaced. Put this step before the ones that answer.</p></div>;
   if (kind === "mirror") return <div className="form-grid"><label><span>Address</span><input value={String(body.address ?? "")} onChange={(event) => set({ ...body, address: event.target.value })} /></label><label><span>Percent</span><input type="number" value={Number(body.percent ?? 100)} onChange={(event) => set({ ...body, percent: Number(event.target.value) })} /></label><label className="check"><input type="checkbox" checked={!!body.includeBody} onChange={(event) => set({ ...body, includeBody: event.target.checked })} /> Include a body when the request has none</label><p className="hint">The client still sees the primary response. The copy opens its own connection. A request that already has a body is not copied.</p></div>;
-  if (kind === "ipAllowList") return <label><span>Source ranges</span><textarea value={((body.sourceRange as string[]) ?? []).join("\n")} onChange={(event) => set({ sourceRange: event.target.value.split("\n").map((item) => item.trim()).filter(Boolean) })} /></label>;
-  if (kind === "rateLimit") return <div className="form-grid"><label><span>Average / s</span><input type="number" value={Number(body.average ?? 0)} onChange={(event) => set({ ...body, average: Number(event.target.value) })} /></label><label><span>Burst</span><input type="number" value={Number(body.burst ?? 0)} onChange={(event) => set({ ...body, burst: Number(event.target.value) })} /></label><p className="hint">Every response carries RateLimit-Limit, RateLimit-Remaining, and RateLimit-Reset. A limited request is 429 with Retry-After.</p></div>;
+  if (kind === "ipAllowList" || kind === "ipDenyList") return <label><span>Source ranges</span><textarea value={((body.sourceRange as string[]) ?? []).join("\n")} onChange={(event) => set({ sourceRange: event.target.value.split("\n").map((item) => item.trim()).filter(Boolean) })} /></label>;
+  if (kind === "rateLimit") return <div className="form-grid"><label><span>Average / s</span><input type="number" value={Number(body.average ?? 0)} onChange={(event) => set({ ...body, average: Number(event.target.value) })} /></label><label><span>Burst</span><input type="number" value={Number(body.burst ?? 0)} onChange={(event) => set({ ...body, burst: Number(event.target.value) })} /></label><label><span>Rejection status</span><input type="number" min="400" max="599" value={Number(body.status ?? 429)} onChange={(event) => set({ ...body, status: Number(event.target.value) })} /></label><p className="hint">Limited requests carry Retry-After.</p></div>;
+  if (kind === "maxBody") return <label><span>Maximum request bytes</span><input type="number" min="1" value={Number(body.bytes ?? 0)} onChange={(event) => set({ bytes: Number(event.target.value) })} /></label>;
   if (kind === "inFlightReq") return <label><span>Amount</span><input type="number" value={Number(body.amount ?? 1)} onChange={(event) => set({ amount: Number(event.target.value) })} /></label>;
   if (kind === "retry") return <label><span>Attempts</span><input type="number" value={Number(body.attempts ?? 1)} onChange={(event) => set({ attempts: Number(event.target.value) })} /></label>;
   if (kind === "chain") return <SelectionList label="Middlewares" options={names} selected={(body.middlewares as string[]) ?? []}
@@ -875,6 +880,7 @@ function ConfigPage({ view, setView }: { view: ConfigView | null; setView: (view
           <label className="check"><input type="checkbox" checked={!!view?.config.observe?.accessLog} onChange={(event) => api.setAccessLog(event.target.checked).then(setView).catch((reason: Error) => setError(reason.message))} /> JSON access log</label>
         </div>
       </article>
+      {view && <ProtectionSettings view={view} onApply={setView} />}
       {mode === "yaml" ? (
         <textarea className="yaml" value={yaml} onChange={(event) => setYaml(event.target.value)} spellCheck={false} />
       ) : (

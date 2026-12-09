@@ -9,12 +9,13 @@ use std::time::Duration;
 
 use arc_swap::ArcSwap;
 use pinghub_config::CompiledSnapshot;
-use pinghub_observe::{Lane, Metrics};
+use pinghub_observe::{Lane, Metrics, ProtectionEvent};
 use pingora_rustls::{install_default_crypto_provider, ResolvesServerCert, ServerConfig, TlsAcceptor};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::{oneshot, watch};
 
+use crate::admit::{claim_count, room, ConnectionProtocol, Connections, ListenerAdmission};
 use crate::CertResolver;
 
 const TUNNEL_CONNECTIONS: u32 = 4096;
@@ -77,11 +78,12 @@ pub async fn serve_tunnels_shared(
 ) {
     let mut running: HashMap<String, RunningTunnel> = HashMap::new();
     let open = Arc::new(AtomicU32::new(0));
+    let connections = Connections::new(snapshot.clone(), 0, Some(metrics.clone()));
     loop {
         if *shutdown.borrow() {
             break;
         }
-        sync_tunnels(&mut running, &snapshot, &resolver, &metrics, &open, &share);
+        sync_tunnels(&mut running, &snapshot, &resolver, &metrics, &open, &share, &connections);
         tokio::select! {
             changed = shutdown.changed() => {
                 if changed.is_err() || *shutdown.borrow() {
@@ -112,6 +114,7 @@ fn sync_tunnels(
     metrics: &Arc<Metrics>,
     open: &Arc<AtomicU32>,
     share: &Arc<crate::ListenerShare>,
+    connections: &Connections,
 ) {
     let current = snapshot.load();
     running.retain(|name, tunnel| {
@@ -149,16 +152,9 @@ fn sync_tunnels(
             open.clone(),
             TUNNEL_CONNECTIONS,
             TUNNEL_HANDSHAKE,
+            Some(connections.listener(entry.listen)),
         ));
         running.insert(entry.name.to_string(), RunningTunnel { listen: entry.listen, target, client_ca, stop, task });
-    }
-}
-
-struct TunnelSlot(Arc<AtomicU32>);
-
-impl Drop for TunnelSlot {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -179,18 +175,6 @@ impl Drop for TunnelLive {
     }
 }
 
-fn reserve_tunnel(open: &Arc<AtomicU32>, limit: u32) -> Option<TunnelSlot> {
-    loop {
-        let current = open.load(Ordering::Acquire);
-        if current >= limit {
-            return None;
-        }
-        if open.compare_exchange(current, current + 1, Ordering::AcqRel, Ordering::Acquire).is_ok() {
-            return Some(TunnelSlot(open.clone()));
-        }
-    }
-}
-
 async fn serve_bound(
     tunnel: Tunnel,
     shutdown: watch::Receiver<bool>,
@@ -199,7 +183,7 @@ async fn serve_bound(
     limit: u32,
     handshake: Duration,
 ) {
-    serve_shared(Arc::new(crate::ListenerShare::new()), tunnel, shutdown, ready, open, limit, handshake).await;
+    serve_shared(Arc::new(crate::ListenerShare::new()), tunnel, shutdown, ready, open, limit, handshake, None).await;
 }
 
 async fn serve_shared(
@@ -210,6 +194,7 @@ async fn serve_shared(
     open: Arc<AtomicU32>,
     limit: u32,
     handshake: Duration,
+    admission: Option<Arc<ListenerAdmission>>,
 ) {
     let (listener, release) = match crate::inherit::bind_or_inherit(&share, tunnel.listen).await {
         Ok(listener) => listener,
@@ -243,9 +228,23 @@ async fn serve_shared(
     };
     let acceptor = TlsAcceptor::from(Arc::new(config));
     tracing::info!(listen = %tunnel.listen, target = %tunnel.target, name = %tunnel.name, "tcp tunnel");
+    let protocol = ConnectionProtocol::Tunnel;
+    let mut previous = None;
     loop {
         if crate::inherit::released(&release) { break; }
-        let room = open.load(Ordering::Acquire) < limit;
+        let policy = admission.as_ref().map(|item| item.policy(protocol, limit));
+        let blocked = if !room(&open, policy.map_or(Some(limit), |item| item.process_total)) {
+            Some(protocol.event())
+        } else if admission.as_ref().zip(policy).is_some_and(|(item, policy)| !item.room(policy)) {
+            Some(ProtectionEvent::ListenerCapacity)
+        } else {
+            None
+        };
+        if let Some(event) = blocked.filter(|event| Some(*event) != previous) {
+            tunnel.metrics.record_protection(event);
+        }
+        previous = blocked;
+        let room = blocked.is_none();
         tokio::select! {
             _ = tokio::time::sleep(Duration::from_millis(100)) => {}
             changed = shutdown.changed() => {
@@ -257,10 +256,23 @@ async fn serve_shared(
             accepted = listener.accept(), if room => {
                 let Ok((socket, peer)) = accepted else { continue };
                 crate::front::prepare_socket(&socket);
-                let Some(slot) = reserve_tunnel(&open, limit) else {
-                    drop(socket);
-                    tokio::time::sleep(Duration::from_millis(5)).await;
-                    continue;
+                let (slot, holds) = if let Some(item) = &admission {
+                    let Some((slot, listener_slot, policy)) = item.claim_tcp(&open, protocol, limit, &mut shutdown, &release).await else {
+                        break;
+                    };
+                    match item.claim_client(peer.ip(), policy) {
+                        Ok(hold) => (slot, Some((listener_slot, hold))),
+                        Err(event) => {
+                            item.record(event);
+                            continue;
+                        }
+                    }
+                } else {
+                    let Some(slot) = claim_count(&open, Some(limit)) else {
+                        tunnel.metrics.record_protection(protocol.event());
+                        continue;
+                    };
+                    (slot, None)
                 };
                 let acceptor = acceptor.clone();
                 let target = tunnel.target;
@@ -268,6 +280,7 @@ async fn serve_shared(
                 let metrics = tunnel.metrics.clone();
                 tokio::spawn(async move {
                     let _slot = slot;
+                    let _holds = holds;
                     let id = metrics.open_connection(Lane::Tcp, name, peer.ip(), 0, 0);
                     let inbound = Arc::new(AtomicU64::new(0));
                     let outbound = Arc::new(AtomicU64::new(0));

@@ -1,11 +1,32 @@
+export type TrafficLimit = number | "off";
+
+export interface TrafficProtection {
+  tcpConnections?: TrafficLimit;
+  quicConnections?: TrafficLimit;
+  quicRequests?: TrafficLimit;
+  tunnelConnections?: TrafficLimit;
+  connectionsPerIp?: TrafficLimit;
+  inFlightRequests?: TrafficLimit;
+  inFlightRequestsPerIp?: TrafficLimit;
+  loginLockout?: { enabled: boolean; failedAttempts: number; lockSeconds: number };
+}
+
+export interface ProtectionCount {
+  scope?: string;
+  reason: string;
+  count: number;
+}
+
 export interface EntryPoint {
   address: string;
+  connectionLimits?: { total?: TrafficLimit; perIp?: TrafficLimit };
   http: {
     redirections?: {
       entryPoint?: { to: string; scheme: string; permanent: boolean } | null;
     } | null;
     tls?: { clientCaPem?: string } | null;
     maxBodyBytes: number;
+    disableBodyLimit?: boolean;
   };
   tcp?: { target: string } | null;
   proxyProtocol?: { trusted: string[] } | null;
@@ -59,6 +80,7 @@ export interface PingConfig {
   };
   admin: { address: string };
   trustedProxies: string[];
+  trafficProtection?: TrafficProtection;
   observe?: { accessLog: boolean; maxInFlight?: number; maxInFlightPerClient?: number; traces?: string };
 }
 
@@ -161,6 +183,7 @@ export const api = {
   purgeMiddleware: (name: string, host = "", path = "") =>
     send<{ removed: number }>(`/api/middlewares/${encodeURIComponent(name)}/purge`, { method: "POST", body: JSON.stringify({ host, path }) }),
   setAccessLog: (enabled: boolean) => send<ConfigView>("/api/config/access-log", { method: "POST", body: JSON.stringify({ enabled }) }),
+  setTrafficProtection: (policy: TrafficProtection) => send<ConfigView>("/api/config/traffic-protection", { method: "POST", body: JSON.stringify(policy) }),
   setTraces: (endpoint: string) => send<ConfigView>("/api/config/traces", { method: "POST", body: JSON.stringify({ endpoint }) }),
   deleteMiddleware: (name: string) => send<ConfigView>(`/api/middlewares/${encodeURIComponent(name)}`, { method: "DELETE" }),
   putEntrypoint: (name: string, body: EntryPoint) => send<ConfigView>(`/api/entrypoints/${encodeURIComponent(name)}`, { method: "PUT", body: JSON.stringify(body) }),
@@ -456,6 +479,7 @@ export interface Insights {
   series: { t: number; s2xx: number; s3xx: number; s4xx: number; s5xx: number; bytesIn: number; bytesOut: number }[];
   history: { t: number; requests: number; errors: number; bytesIn: number; bytesOut: number }[];
   failures: { t: number; router: string; status: number }[];
+  protections?: ProtectionCount[];
   open?: { http: number; sse: number; websocket: number; grpc: number; tcp: number };
   connections?: { id: number; lane: string; router: string; peer: string; ageMs: number; bytesIn: number; bytesOut: number }[];
 }

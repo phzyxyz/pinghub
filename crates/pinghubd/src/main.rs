@@ -14,7 +14,7 @@ use pinghub_admin::{serve as serve_admin, Admin, BoundListener};
 use pinghub_config::{compile, load_yaml, HistoryStore};
 use pinghub_middleware::ChainEnv;
 use pinghub_observe::{serve_traces, LogHub, Metrics, TraceHub, TraceInbox};
-use pinghub_proxy::{limit_keepalive, prepare_upstream_tls, serve_http_when_applied, serve_tunnels_shared, CertResolver, HealthLoop, Hub, IssuerLoop, KEEPALIVE_REQUESTS, ListenerShare, PeerTable};
+use pinghub_proxy::{limit_keepalive, prepare_upstream_tls, serve_http_with_metrics, serve_tunnels_shared, CertResolver, HealthLoop, Hub, IssuerLoop, KEEPALIVE_REQUESTS, ListenerShare, PeerTable};
 use pinghub_host::{serve as serve_host, Host};
 use pinghub_cicd::Hub as CicdHub;
 use pinghub_supervisor::Supervisor;
@@ -201,6 +201,7 @@ fn boot() -> anyhow::Result<()> {
         workers,
         listeners,
         applied: admin.applied.subscribe(),
+        metrics: metrics.clone(),
     });
     http_handle.add_dependency(&issuer_handle);
     server.add_service(background_service(
@@ -377,6 +378,7 @@ struct HttpService {
     workers: usize,
     listeners: Arc<ListenerShare>,
     applied: tokio::sync::watch::Receiver<u64>,
+    metrics: Arc<Metrics>,
 }
 
 #[async_trait]
@@ -387,7 +389,7 @@ impl Service for HttpService {
         shutdown: ShutdownWatch,
         _listeners_per_fd: usize,
     ) {
-        serve_http_when_applied(
+        serve_http_with_metrics(
             self.snapshot.clone(),
             self.proxy.clone(),
             self.resolver.clone(),
@@ -395,6 +397,7 @@ impl Service for HttpService {
             self.listeners.clone(),
             self.applied.clone(),
             shutdown,
+            self.metrics.clone(),
         )
         .await;
     }

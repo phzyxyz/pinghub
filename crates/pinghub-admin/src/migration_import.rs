@@ -67,6 +67,7 @@ fn route(
         config.entry_points.insert(
             name.clone(),
             EntryPoint {
+                connection_limits: Default::default(),
                 address: address.to_string(),
                 http: EntryPointHttp {
                     tls: tls.then(EntrypointTls::default),

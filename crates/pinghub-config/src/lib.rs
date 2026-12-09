@@ -21,6 +21,13 @@ pub fn diff_configs(current: &Config, next: &Config) -> ConfigDiff {
     let current = redacted_config(current);
     let next = redacted_config(next);
     let mut report = ConfigDiff::default();
+    push_diff("entrypoint", &current.entry_points, &next.entry_points, &mut report);
+    if current.traffic_protection != next.traffic_protection
+        || current.observe.max_in_flight != next.observe.max_in_flight
+        || current.observe.max_in_flight_per_client != next.observe.max_in_flight_per_client
+    {
+        report.changed.push("traffic protection".into());
+    }
     push_diff("router", &current.http.routers, &next.http.routers, &mut report);
     push_diff("service", &current.http.services, &next.http.services, &mut report);
     push_diff("middleware", &current.http.middlewares, &next.http.middlewares, &mut report);
@@ -137,6 +144,35 @@ pub fn format_duration(duration: Duration) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn traffic_protection_round_trips_inherited_custom_and_disabled_values() {
+        let config = crate::load_yaml(r#"
+entryPoints:
+  web:
+    address: 127.0.0.1:8080
+    connectionLimits:
+      total: 200
+      perIp: off
+    http:
+      disableBodyLimit: true
+trafficProtection:
+  tcpConnections: 1000
+  inFlightRequests: off
+  loginLockout:
+    enabled: false
+"#).unwrap();
+        assert_eq!(crate::TrafficLimit::resolve(config.traffic_protection.in_flight_requests, 4096), None);
+        assert_eq!(crate::TrafficLimit::resolve(config.traffic_protection.connections_per_ip, 64), Some(64));
+        assert!(!config.traffic_protection.login_lockout.unwrap().enabled);
+        let compiled = crate::compile(&config, 1);
+        let web = &compiled.entry_points["web"];
+        assert_eq!(web.max_body_bytes, None);
+        assert_eq!(crate::TrafficLimit::resolve(web.connection_limits.total, 1000), Some(200));
+        assert_eq!(crate::TrafficLimit::resolve(web.connection_limits.per_ip, 64), None);
+        assert_eq!(crate::load_yaml(&serde_yaml::to_string(&config).unwrap()).unwrap(), config);
+        assert!(crate::load_yaml("trafficProtection: { tcpConnections: 0 }").is_err());
+    }
 
     #[test]
     fn diff_names_an_added_router_and_a_changed_timeout_without_the_password() {

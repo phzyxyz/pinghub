@@ -79,7 +79,7 @@ pub struct Admin {
     workloads: tokio::sync::Mutex<workload::Sampling>,
     insights: tokio::sync::Mutex<HashMap<(bool, bool), (Instant, Arc<serde_json::Value>)>>,
     sessions: Mutex<HashMap<String, Instant>>,
-    lockouts: Mutex<HashMap<IpAddr, Lock>>,
+    lockouts: Mutex<LoginAttempts>,
 }
 
 impl Admin {
@@ -126,14 +126,69 @@ impl Admin {
             workloads: tokio::sync::Mutex::new(workload::Sampling::default()),
             insights: tokio::sync::Mutex::new(HashMap::new()),
             sessions: Mutex::new(HashMap::new()),
-            lockouts: Mutex::new(HashMap::new()),
+            lockouts: Mutex::new(LoginAttempts::default()),
         }
     }
 }
 
-struct Lock {
-    fails: u32,
-    until: Option<Instant>,
+const MAX_LOGIN_CLIENTS: usize = 4096;
+
+#[derive(Default)]
+struct LoginAttempts {
+    policy: pinghub_config::LoginLockout,
+    clients: HashMap<IpAddr, LoginAttempt>,
+    last_pruned: Option<Instant>,
+}
+
+struct LoginAttempt {
+    failures: u32,
+    last_failure: Instant,
+}
+
+impl LoginAttempts {
+    fn check(
+        &mut self,
+        policy: pinghub_config::LoginLockout,
+        ip: IpAddr,
+        valid: bool,
+        now: Instant,
+    ) -> Result<bool, u64> {
+        if self.policy != policy {
+            self.clients.clear();
+            self.policy = policy;
+            self.last_pruned = None;
+        }
+        if !policy.enabled {
+            return Ok(valid);
+        }
+        let window = Duration::from_secs(policy.lock_seconds.get());
+        let expired = |attempt: &LoginAttempt| now.duration_since(attempt.last_failure) >= window;
+        if self.clients.get(&ip).is_some_and(expired) {
+            self.clients.remove(&ip);
+        }
+        if let Some(attempt) = self.clients.get(&ip) {
+            if attempt.failures >= policy.failed_attempts.get() {
+                return Err(policy.lock_seconds.get() - now.duration_since(attempt.last_failure).as_secs());
+            }
+        }
+        if valid {
+            self.clients.remove(&ip);
+            return Ok(true);
+        }
+        if self.clients.len() >= MAX_LOGIN_CLIENTS && !self.clients.contains_key(&ip) {
+            if self.last_pruned.is_none_or(|last| now.duration_since(last) >= Duration::from_secs(1)) {
+                self.clients.retain(|_, attempt| !expired(attempt));
+                self.last_pruned = Some(now);
+            }
+            if self.clients.len() >= MAX_LOGIN_CLIENTS {
+                return Err(1);
+            }
+        }
+        let attempt = self.clients.entry(ip).or_insert(LoginAttempt { failures: 0, last_failure: now });
+        attempt.failures += 1;
+        attempt.last_failure = now;
+        Ok(false)
+    }
 }
 
 #[derive(RustEmbed)]
@@ -192,6 +247,7 @@ fn router(state: Arc<Admin>) -> Router {
         .route("/api/middlewares/{name}/purge", post(purge_middleware))
         .route("/api/config/access-log", post(set_access_log))
         .route("/api/config/traces", post(set_traces))
+        .route("/api/config/traffic-protection", post(set_traffic_protection))
         .route("/api/upgrade", post(upgrade_process))
         .route("/api/entrypoints/{name}", put(put_entrypoint).delete(delete_entrypoint))
         .route("/api/certificates", get(certificates).post(install_certificate))
@@ -238,27 +294,18 @@ async fn login(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     Json(body): Json<LoginBody>,
 ) -> Response {
-    let ip = peer.ip();
-    {
-        let lockouts = state.lockouts.lock().expect("lockouts");
-        if let Some(lock) = lockouts.get(&ip) {
-            if lock.until.is_some_and(|until| until > Instant::now()) {
-                return (StatusCode::TOO_MANY_REQUESTS, Json(msg("this address is locked for 5 minutes"))).into_response();
-            }
+    let policy = state.snapshot.load().config.traffic_protection.login_lockout.unwrap_or_default();
+    let valid = ct_eq(&body.user, &state.user) && ct_eq(&body.password, &state.password);
+    let result = state.lockouts.lock().expect("lockouts").check(policy, peer.ip(), valid, Instant::now());
+    match result {
+        Ok(true) => {}
+        Ok(false) => return (StatusCode::UNAUTHORIZED, Json(msg("unknown user or password"))).into_response(),
+        Err(wait) => {
+            state.metrics.record_protection(pinghub_observe::ProtectionEvent::LoginLockout);
+            return (StatusCode::TOO_MANY_REQUESTS, [(header::RETRY_AFTER, wait.to_string())],
+                Json(msg(format!("sign-in temporarily limited; try again in {wait} seconds")))).into_response();
         }
     }
-    let ok = ct_eq(&body.user, &state.user) && ct_eq(&body.password, &state.password);
-    if !ok {
-        let mut lockouts = state.lockouts.lock().expect("lockouts");
-        let lock = lockouts.entry(ip).or_insert(Lock { fails: 0, until: None });
-        lock.fails += 1;
-        if lock.fails >= 5 {
-            lock.until = Some(Instant::now() + Duration::from_secs(5 * 60));
-            lock.fails = 0;
-        }
-        return (StatusCode::UNAUTHORIZED, Json(msg("unknown user or password"))).into_response();
-    }
-    state.lockouts.lock().expect("lockouts").remove(&ip);
     let token = fresh_token();
     state.sessions.lock().expect("sessions").insert(token.clone(), Instant::now() + Duration::from_secs(12 * 60 * 60));
     let cookie = format!("pinghub_session={token}; HttpOnly; SameSite=Lax; Path=/");
@@ -419,6 +466,7 @@ async fn diff_nginx(State(state): State<Arc<Admin>>, Json(body): Json<NginxBody>
         Err(error) => return (StatusCode::UNPROCESSABLE_ENTITY, Json(msg(error))).into_response(),
     };
     let current = state.snapshot.load().config.clone();
+    preserve_traffic_protection(&mut next, &current);
     restore_secrets(&mut next, &current);
     Json(pinghub_config::diff_configs(&current, &next)).into_response()
 }
@@ -438,14 +486,29 @@ async fn validate_nginx(Json(body): Json<NginxBody>) -> Response {
     }
 }
 
+fn preserve_traffic_protection(next: &mut Config, current: &Config) {
+    next.traffic_protection = current.traffic_protection.clone();
+    next.observe.max_in_flight = current.observe.max_in_flight;
+    next.observe.max_in_flight_per_client = current.observe.max_in_flight_per_client;
+    for entry in next.entry_points.values_mut() {
+        if let Some(previous) = current.entry_points.values().find(|item| item.address == entry.address) {
+            entry.connection_limits = previous.connection_limits;
+            entry.http.disable_body_limit = previous.http.disable_body_limit;
+            entry.http.max_body_bytes = previous.http.max_body_bytes;
+        }
+    }
+}
+
 async fn apply_nginx(State(state): State<Arc<Admin>>, Json(body): Json<NginxBody>) -> Response {
-    let old = state.snapshot.load().config.clone();
     let mut config = match pinghub_config::from_nginx(&body.nginx) {
         Ok(config) => config,
         Err(error) => return (StatusCode::UNPROCESSABLE_ENTITY, Json(msg(error))).into_response(),
     };
-    restore_secrets(&mut config, &old);
-    commit(&state, config).await
+    let _guard = state.write.lock().await;
+    let current = state.snapshot.load_full();
+    preserve_traffic_protection(&mut config, &current.config);
+    restore_secrets(&mut config, &current.config);
+    commit_locked(&state, config).await
 }
 
 async fn apply_body(State(state): State<Arc<Admin>>, Json(body): Json<YamlBody>) -> Response {
@@ -535,6 +598,13 @@ async fn upgrade_process(State(state): State<Arc<Admin>>) -> Response {
         Ok(Err(error)) => (StatusCode::INTERNAL_SERVER_ERROR, Json(msg(error))).into_response(),
         Err(error) => (StatusCode::INTERNAL_SERVER_ERROR, Json(msg(error.to_string()))).into_response(),
     }
+}
+
+async fn set_traffic_protection(
+    State(state): State<Arc<Admin>>,
+    Json(protection): Json<pinghub_config::TrafficProtection>,
+) -> Response {
+    mutate(&state, |config| config.traffic_protection = protection).await
 }
 
 async fn set_traces(State(state): State<Arc<Admin>>, Json(body): Json<TracesBody>) -> Response {
@@ -1065,6 +1135,30 @@ struct ConfigView {
 mod tests {
     use super::*;
     use pinghub_config::BasicAuth;
+
+    #[test]
+    fn login_lockout_recovers_and_can_be_disabled_without_a_restart() {
+        use std::num::{NonZeroU32, NonZeroU64};
+
+        let ip = "127.0.0.1".parse().unwrap();
+        let policy = pinghub_config::LoginLockout {
+            enabled: true,
+            failed_attempts: NonZeroU32::new(2).unwrap(),
+            lock_seconds: NonZeroU64::new(10).unwrap(),
+        };
+        let now = Instant::now();
+        let mut attempts = LoginAttempts::default();
+        assert_eq!(attempts.check(policy, ip, false, now), Ok(false));
+        assert_eq!(attempts.check(policy, ip, false, now), Ok(false));
+        assert_eq!(attempts.check(policy, ip, true, now + Duration::from_secs(2)), Err(8));
+        assert_eq!(attempts.check(policy, ip, true, now + Duration::from_secs(10)), Ok(true));
+        assert_eq!(attempts.check(policy, ip, false, now + Duration::from_secs(11)), Ok(false));
+        assert_eq!(attempts.check(policy, ip, false, now + Duration::from_secs(11)), Ok(false));
+        assert_eq!(
+            attempts.check(pinghub_config::LoginLockout { enabled: false, ..policy }, ip, true, now + Duration::from_secs(12)),
+            Ok(true)
+        );
+    }
 
     #[test]
     fn redacted_basic_auth_keeps_the_stored_password() {

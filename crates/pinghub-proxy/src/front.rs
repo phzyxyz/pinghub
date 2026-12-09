@@ -3,9 +3,9 @@
 
 use std::collections::hash_map::DefaultHasher;
 use std::collections::HashMap;
-use std::hash::{BuildHasher, Hash, Hasher};
+use std::hash::{Hash, Hasher};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -13,6 +13,7 @@ use ipnet::IpNet;
 
 use arc_swap::ArcSwap;
 use pinghub_config::CompiledSnapshot;
+use pinghub_observe::{Metrics, ProtectionEvent};
 use pingora::apps::ServerApp;
 use pingora::listeners::tls::TlsSettings;
 use pingora::protocols::l4::stream::Stream as Transport;
@@ -22,13 +23,12 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::watch;
 
+use crate::admit::{room, ConnectionProtocol, Connections, ListenerAdmission};
 use crate::inherit::{bind_or_inherit, released, ListenerShare};
 use crate::{resolver_handle, CertResolver, Hub};
 
 const TCP_CONNECTIONS: u32 = 16384;
 const CLIENT_CONNECTIONS: u32 = 64;
-const CLIENT_TABLE: usize = 4096;
-const CLIENT_SHARDS: usize = 16;
 
 pub async fn serve_http(
     snapshot: Arc<ArcSwap<CompiledSnapshot>>,
@@ -50,7 +50,20 @@ pub async fn serve_http_when_applied(
     applied: watch::Receiver<u64>,
     shutdown: watch::Receiver<bool>,
 ) {
-    serve_http_capped(snapshot, proxy, resolver, publish, share, applied, shutdown, TCP_CONNECTIONS, CLIENT_CONNECTIONS).await;
+    serve_http_capped(snapshot, proxy, resolver, publish, share, applied, shutdown, TCP_CONNECTIONS, CLIENT_CONNECTIONS, None).await;
+}
+
+pub async fn serve_http_with_metrics(
+    snapshot: Arc<ArcSwap<CompiledSnapshot>>,
+    proxy: Arc<HttpProxy<Hub>>,
+    resolver: Arc<CertResolver>,
+    publish: Arc<dyn Fn(Vec<(String, bool)>) + Send + Sync>,
+    share: Arc<ListenerShare>,
+    applied: watch::Receiver<u64>,
+    shutdown: watch::Receiver<bool>,
+    metrics: Arc<Metrics>,
+) {
+    serve_http_capped(snapshot, proxy, resolver, publish, share, applied, shutdown, TCP_CONNECTIONS, CLIENT_CONNECTIONS, Some(metrics)).await;
 }
 
 pub async fn serve_http_shared(
@@ -62,7 +75,7 @@ pub async fn serve_http_shared(
     shutdown: watch::Receiver<bool>,
 ) {
     let (apply_tx, apply_rx) = watch::channel(0u64);
-    serve_http_capped(snapshot, proxy, resolver, publish, share, apply_rx, shutdown, TCP_CONNECTIONS, CLIENT_CONNECTIONS).await;
+    serve_http_capped(snapshot, proxy, resolver, publish, share, apply_rx, shutdown, TCP_CONNECTIONS, CLIENT_CONNECTIONS, None).await;
     drop(apply_tx);
 }
 
@@ -76,9 +89,10 @@ async fn serve_http_capped(
     mut shutdown: watch::Receiver<bool>,
     limit: u32,
     client_limit: u32,
+    metrics: Option<Arc<Metrics>>,
 ) {
     let open = Arc::new(AtomicU32::new(0));
-    let clients = Arc::new(ClientBook::new(client_limit));
+    let connections = Connections::new(snapshot.clone(), client_limit, metrics);
     let mut tls = TlsSettings::intermediate("", "").expect("tls settings");
     tls.set_cert_resolver(resolver_handle(resolver.clone()));
     tls.enable_h2();
@@ -95,8 +109,8 @@ async fn serve_http_capped(
         if *shutdown.borrow() {
             break;
         }
-        sync_listeners(&mut running, &snapshot, &proxy, &acceptor, &resolver, &shutdown, &book, &share, &open, limit, &clients);
-        crate::http3::sync(&mut quic, &snapshot, &proxy, &resolver, &shutdown, clients.clone(), share.clone());
+        sync_listeners(&mut running, &snapshot, &proxy, &acceptor, &resolver, &shutdown, &book, &share, &open, limit, &connections);
+        crate::http3::sync(&mut quic, &snapshot, &proxy, &resolver, &shutdown, &connections, share.clone());
         tokio::select! {
             changed = shutdown.changed() => {
                 if changed.is_err() || *shutdown.borrow() {
@@ -183,7 +197,7 @@ fn sync_listeners(
     share: &Arc<ListenerShare>,
     open: &Arc<AtomicU32>,
     limit: u32,
-    clients: &Arc<ClientBook>,
+    connections: &Connections,
 ) {
     let current = snapshot.load();
     let mut live = Vec::new();
@@ -223,7 +237,7 @@ fn sync_listeners(
             share.clone(),
             open.clone(),
             limit,
-            clients.clone(),
+            connections.listener(entry.listen),
         ));
         running.insert(key, Running { stop, task });
     }
@@ -258,147 +272,9 @@ async fn wait_release(flag: Arc<std::sync::atomic::AtomicBool>) {
     }
 }
 
-struct ConnSlot(Arc<AtomicU32>);
-
-impl Drop for ConnSlot {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::AcqRel);
-    }
-}
-
-pub(crate) struct ClientBook {
-    shards: [Mutex<HashMap<IpAddr, u32, ClientBuild>>; CLIENT_SHARDS],
-    distinct: AtomicUsize,
-    limit: u32,
-    table: usize,
-}
-
-fn client_shard(ip: IpAddr) -> usize {
-    let mut hasher = ClientBuild.build_hasher();
-    match ip {
-        IpAddr::V4(ip) => hasher.write(&ip.octets()),
-        IpAddr::V6(ip) => hasher.write(&ip.octets()),
-    }
-    (hasher.finish() as usize) % CLIENT_SHARDS
-}
-
-#[derive(Clone, Copy, Default)]
-struct ClientBuild;
-
-impl BuildHasher for ClientBuild {
-    type Hasher = ClientHasher;
-
-    fn build_hasher(&self) -> ClientHasher {
-        ClientHasher(0xcbf29ce484222325)
-    }
-}
-
-struct ClientHasher(u64);
-
-impl Hasher for ClientHasher {
-    fn finish(&self) -> u64 {
-        self.0
-    }
-
-    fn write(&mut self, bytes: &[u8]) {
-        for byte in bytes {
-            self.0 ^= u64::from(*byte);
-            self.0 = self.0.wrapping_mul(0x100000001b3);
-        }
-    }
-}
-
-impl ClientBook {
-    fn new(limit: u32) -> Self {
-        Self::with_table(limit, CLIENT_TABLE)
-    }
-
-    fn with_table(limit: u32, table: usize) -> Self {
-        Self {
-            shards: std::array::from_fn(|_| Mutex::new(HashMap::with_hasher(ClientBuild))),
-            distinct: AtomicUsize::new(0),
-            limit: limit.max(1),
-            table: table.max(1),
-        }
-    }
-
-    pub(crate) fn claim(self: &Arc<Self>, ip: IpAddr) -> Option<ClientHold> {
-        {
-            let mut counts = self.shard(ip);
-            if let Some(count) = counts.get_mut(&ip) {
-                if *count >= self.limit {
-                    return None;
-                }
-                *count += 1;
-                return Some(ClientHold { book: Arc::clone(self), ip });
-            }
-        }
-        if !self.reserve_distinct() {
-            return None;
-        }
-        let mut counts = self.shard(ip);
-        if let Some(count) = counts.get_mut(&ip) {
-            self.distinct.fetch_sub(1, Ordering::AcqRel);
-            if *count >= self.limit {
-                return None;
-            }
-            *count += 1;
-            return Some(ClientHold { book: Arc::clone(self), ip });
-        }
-        counts.insert(ip, 1);
-        Some(ClientHold { book: Arc::clone(self), ip })
-    }
-
-    fn shard(&self, ip: IpAddr) -> std::sync::MutexGuard<'_, HashMap<IpAddr, u32, ClientBuild>> {
-        self.shards[client_shard(ip)].lock().unwrap_or_else(|poison| poison.into_inner())
-    }
-
-    fn reserve_distinct(&self) -> bool {
-        let mut current = self.distinct.load(Ordering::Relaxed);
-        loop {
-            if current >= self.table {
-                return false;
-            }
-            match self.distinct.compare_exchange_weak(current, current + 1, Ordering::AcqRel, Ordering::Relaxed) {
-                Ok(_) => return true,
-                Err(seen) => current = seen,
-            }
-        }
-    }
-}
-
-pub(crate) struct ClientHold {
-    book: Arc<ClientBook>,
-    ip: IpAddr,
-}
-
-impl Drop for ClientHold {
-    fn drop(&mut self) {
-        let mut counts = self.book.shards[client_shard(self.ip)].lock().unwrap_or_else(|poison| poison.into_inner());
-        let Some(count) = counts.get_mut(&self.ip) else { return };
-        *count = count.saturating_sub(1);
-        if *count == 0 {
-            counts.remove(&self.ip);
-            self.book.distinct.fetch_sub(1, Ordering::AcqRel);
-        }
-    }
-}
-
 fn handshake_offload() -> (usize, usize) {
     let cores = std::thread::available_parallelism().map(|count| count.get()).unwrap_or(1);
     (1, cores.clamp(1, 4))
-}
-
-fn reserve_conn(open: &Arc<AtomicU32>, limit: u32) -> Option<ConnSlot> {
-    loop {
-        let current = open.load(Ordering::Acquire);
-        if current >= limit {
-            return None;
-        }
-        if open.compare_exchange(current, current + 1, Ordering::AcqRel, Ordering::Acquire).is_ok() {
-            return Some(ConnSlot(open.clone()));
-        }
-    }
 }
 
 pub(crate) fn configured_connect(snapshot: &CompiledSnapshot, authority: &str) -> Option<String> {
@@ -499,7 +375,7 @@ async fn serve_one(
     share: Arc<ListenerShare>,
     open: Arc<AtomicU32>,
     limit: u32,
-    clients: Arc<ClientBook>,
+    admission: Arc<ListenerAdmission>,
 ) {
     let (listener, release) = match bind_or_inherit(&share, listen).await {
         Ok(bound) => bound,
@@ -531,11 +407,25 @@ async fn serve_one(
     book.set(key.clone(), (address, tls));
     let _listed = Listed { key, book };
     tracing::info!(%listen, tls, "http listener");
+    let protocol = ConnectionProtocol::HttpTcp;
+    let mut previous = None;
     loop {
         if released(&release) {
             break;
         }
-        let room = open.load(Ordering::Acquire) < limit;
+        let policy = admission.policy(protocol, limit);
+        let blocked = if !room(&open, policy.process_total) {
+            Some(protocol.event())
+        } else if !admission.room(policy) {
+            Some(ProtectionEvent::ListenerCapacity)
+        } else {
+            None
+        };
+        if let Some(event) = blocked.filter(|event| Some(*event) != previous) {
+            admission.record(event);
+        }
+        previous = blocked;
+        let room = blocked.is_none();
         tokio::select! {
             changed = stop.changed() => {
                 if changed.is_err() || *stop.borrow() {
@@ -550,19 +440,21 @@ async fn serve_one(
                     continue;
                 };
                 prepare_socket(&socket);
-                let Some(slot) = reserve_conn(&open, limit) else {
-                    drop(socket);
-                    tokio::time::sleep(Duration::from_millis(5)).await;
-                    continue;
+                let Some((slot, listener_slot, policy)) = admission.claim_tcp(&open, protocol, limit, &mut stop, &release).await else {
+                    break;
                 };
                 let client = if trusted.is_empty() {
-                    let Some(hold) = clients.claim(peer.ip()) else {
-                        drop(socket);
-                        drop(slot);
-                        tokio::time::sleep(Duration::from_millis(5)).await;
-                        continue;
-                    };
-                    Some(hold)
+                    match admission.claim_client(peer.ip(), policy) {
+                        Ok(hold) => Some(hold),
+                        Err(event) => {
+                            admission.record(event);
+                            drop(socket);
+                            drop(slot);
+                            drop(listener_slot);
+                            tokio::time::sleep(Duration::from_millis(5)).await;
+                            continue;
+                        }
+                    }
                 } else {
                     None
                 };
@@ -572,9 +464,10 @@ async fn serve_one(
                 let proxy = proxy.clone();
                 let shutdown = shutdown.clone();
                 let trusted = trusted.clone();
-                let clients = clients.clone();
+                let admission = admission.clone();
                 tokio::spawn(async move {
                     let _slot = slot;
+                    let _listener_slot = listener_slot;
                     let peer = if trusted.is_empty() {
                         peer
                     } else if !trusted.iter().any(|net| net.contains(&peer.ip())) {
@@ -588,8 +481,13 @@ async fn serve_one(
                     let _client = if let Some(hold) = client {
                         hold
                     } else {
-                        let Some(hold) = clients.claim(peer.ip()) else { return };
-                        hold
+                        match admission.claim_client(peer.ip(), policy) {
+                            Ok(hold) => hold,
+                            Err(event) => {
+                                admission.record(event);
+                                return;
+                            }
+                        }
                     };
                     if !tls {
                         if let Some(authority) = peek_connect_authority(&socket).await {
@@ -1000,6 +898,7 @@ mod tests {
             shutdown,
             1,
             super::CLIENT_CONNECTIONS,
+            None,
         ));
         let mut first = None;
         for _ in 0..40 {
@@ -1599,7 +1498,8 @@ http:
             listen: format!("127.0.0.1:{port}").parse().unwrap(),
             tls,
             redirect_to: None,
-            max_body_bytes: 0,
+            max_body_bytes: Some(0),
+            connection_limits: Default::default(),
             tcp_target: None,
             proxy_protocol: trusted.iter().map(|item| item.parse().unwrap()).collect(),
             client_ca_pem: ca.into(),
@@ -1608,40 +1508,40 @@ http:
 
     #[test]
     fn one_address_cannot_hold_every_connection() {
-        let book = std::sync::Arc::new(super::ClientBook::with_table(1, 2));
+        let book = std::sync::Arc::new(crate::admit::ClientBook::with_table(2));
         let first = "10.0.0.1".parse().unwrap();
         let second = "10.0.0.2".parse().unwrap();
         let third = "10.0.0.3".parse().unwrap();
-        let held = book.claim(first);
-        assert!(held.is_some());
-        assert!(book.claim(first).is_none());
-        let other = book.claim(second);
-        assert!(other.is_some());
-        assert!(book.claim(third).is_none(), "a new address was accepted after the table filled");
+        let held = book.claim(first, Some(1));
+        assert!(held.is_ok());
+        assert!(book.claim(first, Some(1)).is_err());
+        let other = book.claim(second, Some(1));
+        assert!(other.is_ok());
+        assert!(book.claim(third, Some(1)).is_err(), "a new address was accepted after the table filled");
         drop(held);
-        let again = book.claim(first);
-        assert!(again.is_some());
-        assert!(book.claim(third).is_none());
+        let again = book.claim(first, Some(1));
+        assert!(again.is_ok());
+        assert!(book.claim(third, Some(1)).is_err());
     }
 
     #[test]
     fn client_addresses_share_one_table_across_shards() {
-        let book = std::sync::Arc::new(super::ClientBook::with_table(2, 16));
+        let book = std::sync::Arc::new(crate::admit::ClientBook::with_table(16));
         let mut held = Vec::new();
         for n in 0..16u8 {
             let ip: std::net::IpAddr = format!("10.1.0.{n}").parse().unwrap();
-            held.push(book.claim(ip).expect("slot"));
-            assert!(book.claim(ip).is_some(), "a second connection from the same address");
+            held.push(book.claim(ip, Some(2)).expect("slot"));
+            assert!(book.claim(ip, Some(2)).is_ok(), "a second connection from the same address");
         }
         let extra: std::net::IpAddr = "10.2.0.1".parse().unwrap();
-        assert!(book.claim(extra).is_none());
+        assert!(book.claim(extra, Some(2)).is_err());
         drop(held);
-        assert!(book.claim(extra).is_some());
+        assert!(book.claim(extra, Some(2)).is_ok());
     }
 
     #[test]
     fn many_new_clients_keep_every_connection() {
-        let book = std::sync::Arc::new(super::ClientBook::with_table(4, 8));
+        let book = std::sync::Arc::new(crate::admit::ClientBook::with_table(8));
         let mut threads = Vec::new();
         for n in 0..8u8 {
             let book = std::sync::Arc::clone(&book);
@@ -1649,7 +1549,7 @@ http:
                 let ip: std::net::IpAddr = format!("10.9.0.{n}").parse().unwrap();
                 let mut held = Vec::new();
                 for _ in 0..4 {
-                    held.push(book.claim(ip));
+                    held.push(book.claim(ip, Some(4)));
                 }
                 held
             }));
@@ -1658,7 +1558,7 @@ http:
         let mut kept = Vec::new();
         for thread in threads {
             for hold in thread.join().unwrap() {
-                if hold.is_some() {
+                if hold.is_ok() {
                     accepted += 1;
                 }
                 kept.push(hold);
@@ -1666,7 +1566,7 @@ http:
         }
         assert_eq!(accepted, 32);
         let extra: std::net::IpAddr = "10.9.1.1".parse().unwrap();
-        assert!(book.claim(extra).is_none());
+        assert!(book.claim(extra, Some(4)).is_err());
         drop(kept);
     }
 
@@ -1721,6 +1621,7 @@ http:
             shutdown,
             8,
             1,
+            None,
         ));
         let mut first = None;
         for _ in 0..40 {

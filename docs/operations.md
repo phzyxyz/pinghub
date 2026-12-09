@@ -76,6 +76,49 @@ Review Compose before running an exported plan. Provide the listed values throug
 
 Managed catalog deployments resolve tags to immutable digests before starting. Applications using engine-assigned loopback ports or the shared engine network start on a separate revision endpoint. Pinghub switches the route after readiness and then stops the previous revision. A fixed loopback port keeps the existing endpoint and requires an in-place update. PostgreSQL, pgvector, MySQL Community, and Qdrant use private ports and named volumes. Generated passwords for managed deployments live in their local `credentials.env` file under `data/deployments`. Access that file through the host's administrator account. Do not delete the named volume when rolling back. Test a backup and restore before migrating a major database version.
 
+## Traffic protection
+
+Use **Proxy → Config → Traffic protection** for process settings or **Entrypoints → Traffic protection** for listener overrides. Every numeric connection or request ceiling below accepts a positive count or `off`. Omitting a setting keeps its default. Existing `observe.maxInFlight` and `observe.maxInFlightPerClient` values remain the defaults for HTTP request admission.
+
+| Setting under `trafficProtection` | Default | Scope |
+| --- | ---: | --- |
+| `tcpConnections` | 16,384 | HTTP TCP connections across all HTTP listeners |
+| `connectionsPerIp` | 64 | Connections from one IP across HTTP TCP and HTTP/3. TLS tunnels apply it as a separate pool when explicitly configured. |
+| `quicConnections` | 4,096 | HTTP/3 connections per listener |
+| `quicRequests` | 4,096 | Concurrent HTTP/3 requests per listener |
+| `tunnelConnections` | 4,096 | All TLS byte tunnels |
+| `inFlightRequests` | 4,096 | Concurrent HTTP requests across protocols |
+| `inFlightRequestsPerIp` | 256 | Concurrent HTTP requests from one client IP |
+
+```yaml
+trafficProtection:
+  tcpConnections: 20000
+  connectionsPerIp: 128
+  inFlightRequestsPerIp: off
+  loginLockout:
+    enabled: true
+    failedAttempts: 5
+    lockSeconds: 300
+
+entryPoints:
+  events:
+    address: 0.0.0.0:8443
+    connectionLimits:
+      total: 1000
+      perIp: 160
+    http:
+      tls: {}
+      maxBodyBytes: 33554432
+```
+
+`connectionLimits.total` adds a ceiling for one listener. Its transport ceiling still applies. `connectionLimits.perIp` overrides the process per-IP policy for admissions to that listener, with a count local to the listener. Use `off` there to exempt that listener from the per-IP connection policy. Other listeners still apply their own policies to new connections. Connection accounting uses the socket peer or a client address accepted through a trusted PROXY header. HTTP request policies can use a forwarded client address from a configured trusted proxy. Review shared office networks, upstream load balancers, and streams when selecting thresholds.
+
+Apply validates and stages configuration before publishing it. Lowering a ceiling leaves current connections and requests in place. Requests can receive `429` for a rate limit or `503` for a concurrency limit. TCP listeners pause acceptance at total capacity and close a newly accepted connection when its per-IP ceiling is exceeded. HTTP/3 can refuse a connection at capacity. The connection and request accounting tables keep bounded client state even when a policy is off. A `client_table_full` event identifies when that capacity is reached.
+
+Attach `rateLimit`, `inFlightReq`, `ipAllowList`, `ipDenyList`, or `maxBody` middleware to the routes that need it. Detach a middleware to turn off that route policy. Set `entryPoints.<name>.http.disableBodyLimit: true` to remove the listener upload limit. An attached route upload limit still applies. Set `trafficProtection.loginLockout.enabled: false` to disable the failed-sign-in throttle. Password verification and HTTP protocol validation remain enforced.
+
+**Insights → Traffic protection** shows process totals since restart and the busiest listener and route scopes. Connection capacity events can also indicate a pause in acceptance while slots are occupied. Prometheus exposes the totals as `pinghub_protection_events_total{reason="…"}`. The controls protect resources at the proxy and upstream. Ask the network provider to filter floods that saturate the server's link.
+
 ## Workload metrics
 
 Add mappings to the active YAML when the process and route use different names or when a route serves gRPC or a stream.

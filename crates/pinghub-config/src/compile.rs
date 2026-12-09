@@ -32,7 +32,8 @@ pub struct CompiledEntry {
     pub listen: std::net::SocketAddr,
     pub tls: bool,
     pub redirect_to: Option<CompiledRedirect>,
-    pub max_body_bytes: u64,
+    pub max_body_bytes: Option<u64>,
+    pub connection_limits: crate::ListenerConnectionLimits,
     /// Present when the listener copies raw bytes instead of speaking HTTP.
     pub tcp_target: Option<std::net::SocketAddr>,
     /// Networks allowed to send a PROXY header. Empty means the header is not accepted.
@@ -175,7 +176,8 @@ pub fn compile(config: &Config, version: u64) -> CompiledSnapshot {
                     listen,
                     tls: entry.http.tls.is_some(),
                     redirect_to,
-                    max_body_bytes: entry.http.max_body_bytes,
+                    max_body_bytes: (!entry.http.disable_body_limit).then_some(entry.http.max_body_bytes),
+                    connection_limits: entry.connection_limits,
                     tcp_target,
                     proxy_protocol: entry
                         .proxy_protocol
@@ -555,6 +557,7 @@ mod tests {
         config.entry_points.insert(
             "web".into(),
             EntryPoint {
+                connection_limits: Default::default(),
                 address: "127.0.0.1:8080".into(),
                 http: Default::default(),
                 tcp: None,
@@ -578,15 +581,15 @@ mod tests {
         config.entry_points.clear();
         config.entry_points.insert(
             "any".into(),
-            EntryPoint { address: "0.0.0.0:8080".into(), http: Default::default(), tcp: None, proxy_protocol: None },
+            EntryPoint { connection_limits: Default::default(), address: "0.0.0.0:8080".into(), http: Default::default(), tcp: None, proxy_protocol: None },
         );
         config.entry_points.insert(
             "local".into(),
-            EntryPoint { address: "127.0.0.1:8080".into(), http: Default::default(), tcp: None, proxy_protocol: None },
+            EntryPoint { connection_limits: Default::default(), address: "127.0.0.1:8080".into(), http: Default::default(), tcp: None, proxy_protocol: None },
         );
         config.entry_points.insert(
             "other".into(),
-            EntryPoint { address: "0.0.0.0:9090".into(), http: Default::default(), tcp: None, proxy_protocol: None },
+            EntryPoint { connection_limits: Default::default(), address: "0.0.0.0:9090".into(), http: Default::default(), tcp: None, proxy_protocol: None },
         );
         let snapshot = compile(&config, 1);
         let web = snapshot.listeners.get(&8080).expect("8080");

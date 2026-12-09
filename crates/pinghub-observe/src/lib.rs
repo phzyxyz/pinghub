@@ -230,6 +230,73 @@ pub struct Metrics {
     inspector_enabled: AtomicBool,
     inspected: Mutex<VecDeque<RequestSummary>>,
     sessions: Mutex<HashMap<String, SessionTotals>>,
+    protections: [AtomicU64; ProtectionEvent::ALL.len()],
+    protection_scopes: Mutex<HashMap<(ProtectionEvent, Arc<str>), u64>>,
+}
+
+/// Fixed labels keep protection telemetry independent of routes and client addresses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ProtectionEvent {
+    TcpCapacity,
+    QuicCapacity,
+    QuicRequests,
+    TunnelCapacity,
+    ListenerCapacity,
+    ConnectionsPerIp,
+    ClientTableFull,
+    InFlightRequests,
+    InFlightRequestsPerIp,
+    RouteInFlightRequests,
+    RateLimit,
+    IpPolicy,
+    RequestBody,
+    LoginLockout,
+}
+
+impl ProtectionEvent {
+    const ALL: [Self; 14] = [
+        Self::TcpCapacity,
+        Self::QuicCapacity,
+        Self::QuicRequests,
+        Self::TunnelCapacity,
+        Self::ListenerCapacity,
+        Self::ConnectionsPerIp,
+        Self::ClientTableFull,
+        Self::InFlightRequests,
+        Self::InFlightRequestsPerIp,
+        Self::RouteInFlightRequests,
+        Self::RateLimit,
+        Self::IpPolicy,
+        Self::RequestBody,
+        Self::LoginLockout,
+    ];
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::TcpCapacity => "tcp_capacity",
+            Self::QuicCapacity => "quic_capacity",
+            Self::QuicRequests => "quic_requests",
+            Self::TunnelCapacity => "tunnel_capacity",
+            Self::ListenerCapacity => "listener_capacity",
+            Self::ConnectionsPerIp => "connections_per_ip",
+            Self::ClientTableFull => "client_table_full",
+            Self::InFlightRequests => "in_flight_requests",
+            Self::InFlightRequestsPerIp => "in_flight_requests_per_ip",
+            Self::RouteInFlightRequests => "route_in_flight_requests",
+            Self::RateLimit => "rate_limit",
+            Self::IpPolicy => "ip_policy",
+            Self::RequestBody => "request_body",
+            Self::LoginLockout => "login_lockout",
+        }
+    }
+}
+
+#[derive(Clone, Serialize)]
+pub struct ProtectionCount {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
+    pub reason: &'static str,
+    pub count: u64,
 }
 
 #[derive(Clone, Serialize)]
@@ -399,6 +466,7 @@ pub struct Insights {
     pub failures: Vec<Failure>,
     pub open: LaneCounts,
     pub connections: Vec<LiveConnection>,
+    pub protections: Vec<ProtectionCount>,
 }
 
 impl Metrics {
@@ -413,7 +481,51 @@ impl Metrics {
             inspector_enabled: AtomicBool::new(false),
             inspected: Mutex::new(VecDeque::new()),
             sessions: Mutex::new(HashMap::new()),
+            protections: std::array::from_fn(|_| AtomicU64::new(0)),
+            protection_scopes: Mutex::new(HashMap::new()),
         }
+    }
+
+    pub fn record_protection(&self, event: ProtectionEvent) {
+        self.protections[event as usize].fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn record_scoped_protection(&self, event: ProtectionEvent, scope: Arc<str>) {
+        self.record_protection(event);
+        if scope.is_empty() {
+            return;
+        }
+        let mut scopes = lock(&self.protection_scopes);
+        let can_insert = scopes.len() < 256;
+        if let Some(count) = scopes.get_mut(&(event, scope.clone())) {
+            *count += 1;
+        } else if can_insert {
+            scopes.insert((event, scope), 1);
+        }
+    }
+
+    fn protection_view(&self) -> Vec<ProtectionCount> {
+        let mut result: Vec<_> = self.protection_counts().collect();
+        let scopes = lock(&self.protection_scopes);
+        let mut largest: Vec<_> = scopes.iter().map(|((event, scope), count)| (*event, scope.clone(), *count)).collect();
+        drop(scopes);
+        largest.sort_unstable_by(|(left_event, left_scope, left_count), (right_event, right_scope, right_count)| {
+            right_count.cmp(left_count).then_with(|| left_scope.cmp(right_scope)).then_with(|| left_event.as_str().cmp(right_event.as_str()))
+        });
+        result.extend(largest.into_iter().take(24).map(|(event, scope, count)| ProtectionCount {
+            scope: Some(scope.to_string()),
+            reason: event.as_str(),
+            count,
+        }));
+        result
+    }
+
+    fn protection_counts(&self) -> impl Iterator<Item = ProtectionCount> + '_ {
+        ProtectionEvent::ALL.iter().map(|event| ProtectionCount {
+            scope: None,
+            reason: event.as_str(),
+            count: self.protections[*event as usize].load(Ordering::Relaxed),
+        })
     }
 
     pub fn set_inspector(&self, enabled: bool) {
@@ -692,6 +804,7 @@ impl Metrics {
             failures: folded.failures,
             open,
             connections,
+            protections: self.protection_view(),
         }
     }
 
@@ -829,6 +942,10 @@ impl Metrics {
             ("tcp", open.tcp),
         ] {
             out.push_str(&format!("pinghub_connections{{lane=\"{lane}\"}} {count}\n"));
+        }
+        out.push_str("# TYPE pinghub_protection_events_total counter\n");
+        for item in self.protection_counts() {
+            out.push_str(&format!("pinghub_protection_events_total{{reason=\"{}\"}} {}\n", item.reason, item.count));
         }
         out.push_str("# TYPE pinghub_upstream_healthy gauge\n");
         for upstream in &overview.upstreams {
@@ -1064,6 +1181,17 @@ fn escape(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn protection_events_keep_process_totals_and_scope_breakdowns() {
+        let metrics = Metrics::new();
+        metrics.record_scoped_protection(ProtectionEvent::RateLimit, Arc::from("api"));
+        metrics.record_protection(ProtectionEvent::RateLimit);
+        let items = metrics.insights().protections;
+        assert!(items.iter().any(|item| item.reason == "rate_limit" && item.scope.is_none() && item.count == 2));
+        assert!(items.iter().any(|item| item.reason == "rate_limit" && item.scope.as_deref() == Some("api") && item.count == 1));
+        assert!(metrics.prometheus().contains("pinghub_protection_events_total{reason=\"rate_limit\"} 2"));
+    }
 
     #[test]
     fn a_failure_reuses_the_router_name() {

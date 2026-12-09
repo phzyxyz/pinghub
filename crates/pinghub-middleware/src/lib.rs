@@ -37,6 +37,14 @@ pub struct Reply {
     pub cache_key: Option<String>,
     /// `Some(start, end)` sends `body[start..end]` without copying it. `None` sends the whole body.
     pub span: Option<(usize, usize)>,
+    pub denial: Option<PolicyDenial>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PolicyDenial {
+    Rate,
+    InFlight,
+    Ip,
 }
 
 impl Reply {
@@ -250,6 +258,12 @@ fn step(
             None
         }
         Step::Respond(mut reply) => {
+            reply.denial = match middleware {
+                Middleware::RateLimit { .. } => Some(PolicyDenial::Rate),
+                Middleware::InFlightReq { .. } => Some(PolicyDenial::InFlight),
+                Middleware::IpAllowList { .. } | Middleware::IpDenyList { .. } => Some(PolicyDenial::Ip),
+                _ => None,
+            };
             decorate_reply(&mut reply, effects);
             env.release(effects);
             Some(reply)
@@ -952,7 +966,7 @@ fn share_headers(headers: Vec<(String, String)>) -> Vec<(Arc<str>, Arc<str>)> {
 }
 
 fn reply(status: u16, headers: Vec<(String, String)>, body: Vec<u8>) -> Reply {
-    Reply { status, headers: share_headers(headers), body: Arc::new(body), cache_key: None, span: None }
+    Reply { status, headers: share_headers(headers), body: Arc::new(body), cache_key: None, span: None, denial: None }
 }
 
 pub fn cached_reply(hit: CachedResponse, method: &str, request_headers: &[(String, String)]) -> Reply {
@@ -965,7 +979,7 @@ pub fn cached_reply(hit: CachedResponse, method: &str, request_headers: &[(Strin
         }
         set_header(&mut headers, "x-cache", if hit.fresh { "HIT" } else { "STALE" });
         set_header(&mut headers, "age", &hit.age_secs.to_string());
-        return Reply { status: 304, headers, body: static_body(b""), cache_key: None, span: None };
+        return Reply { status: 304, headers, body: static_body(b""), cache_key: None, span: None, denial: None };
     }
     let mut headers = Vec::clone(&hit.headers);
     let length = hit.body.len().to_string();
@@ -974,7 +988,7 @@ pub fn cached_reply(hit: CachedResponse, method: &str, request_headers: &[(Strin
     set_header(&mut headers, "content-length", &length);
     set_header(&mut headers, "accept-ranges", "bytes");
     let body = if method == "HEAD" { static_body(b"") } else { hit.body };
-    apply_byte_range(Reply { status: hit.status, headers, body, cache_key: None, span: None }, method, request_headers)
+    apply_byte_range(Reply { status: hit.status, headers, body, cache_key: None, span: None, denial: None }, method, request_headers)
 }
 
 fn apply_byte_range(reply: Reply, method: &str, request: &[(String, String)]) -> Reply {
@@ -1001,7 +1015,7 @@ fn apply_byte_range(reply: Reply, method: &str, request: &[(String, String)]) ->
         if let Some(age) = stored_header(&reply.headers, "age") {
             set_header(&mut headers, "age", age);
         }
-        return Reply { status: 416, headers, body: static_body(b""), cache_key: None, span: None };
+        return Reply { status: 416, headers, body: static_body(b""), cache_key: None, span: None, denial: None };
     };
     if start == 0 && end + 1 == total {
         return reply;
@@ -1012,7 +1026,7 @@ fn apply_byte_range(reply: Reply, method: &str, request: &[(String, String)]) ->
     set_header(&mut headers, "content-range", &format!("bytes {start}-{end}/{total}"));
     let body = if method == "HEAD" { static_body(b"") } else { reply.body };
     let span = if method == "HEAD" { None } else { Some((start as usize, end as usize + 1)) };
-    Reply { status: 206, headers, body, cache_key: None, span }
+    Reply { status: 206, headers, body, cache_key: None, span, denial: None }
 }
 
 enum ByteSpec {
@@ -1196,7 +1210,7 @@ pub fn static_body(text: &'static [u8]) -> Arc<Vec<u8>> {
 }
 
 fn reply_static(status: u16, headers: Vec<(String, String)>, body: &'static [u8]) -> Reply {
-    Reply { status, headers: share_headers(headers), body: static_body(body), cache_key: None, span: None }
+    Reply { status, headers: share_headers(headers), body: static_body(body), cache_key: None, span: None, denial: None }
 }
 
 const INFLIGHT_CAP: usize = 4096;

@@ -55,7 +55,7 @@ fn dash_router() -> Arc<str> {
 pub use issuer::IssuerLoop;
 pub use peers::PeerTable;
 pub use tls::CertResolver;
-pub use front::{serve_http, serve_http_shared, serve_http_when_applied};
+pub use front::{serve_http, serve_http_shared, serve_http_when_applied, serve_http_with_metrics};
 pub use inherit::ListenerShare;
 #[cfg(unix)]
 pub use inherit::close_inherited;
@@ -181,7 +181,7 @@ pub struct Ctx {
     bytes_in: u64,
     bytes_out: u64,
     noted_mark: u64,
-    body_limit: u64,
+    body_limit: Option<u64>,
     response_limit: u64,
     response_seen: u64,
     request_id: ReqId,
@@ -350,7 +350,10 @@ impl ProxyHttp for Hub {
     type CTX = Ctx;
 
     fn new_ctx(&self) -> Self::CTX {
-        let limit = self.snapshot.load().config.observe.max_in_flight;
+        let snapshot = self.snapshot.load();
+        let limit = pinghub_config::TrafficLimit::resolve(
+            snapshot.config.traffic_protection.in_flight_requests, snapshot.config.observe.max_in_flight,
+        );
         Ctx {
             permit: self.admission.try_acquire(limit),
             started: Instant::now(),
@@ -404,7 +407,7 @@ impl ProxyHttp for Hub {
             bytes_in: 0,
             bytes_out: 0,
             noted_mark: u64::MAX,
-            body_limit: 32 * 1024 * 1024,
+            body_limit: Some(32 * 1024 * 1024),
             response_limit: 0,
             response_seen: 0,
             request_id: ReqId::default(),
@@ -428,6 +431,7 @@ impl ProxyHttp for Hub {
 
     async fn request_filter(&self, session: &mut Session, ctx: &mut Self::CTX) -> Result<bool> {
         if ctx.permit.is_none() {
+            self.metrics.record_protection(pinghub_observe::ProtectionEvent::InFlightRequests);
             return answer_static(session, 503, &[("retry-after", "1"), ("cache-control", "no-store")], b"server is busy", &ctx.request_id)
                 .await
                 .map(|_| true);
@@ -507,7 +511,7 @@ impl ProxyHttp for Hub {
         } else {
             "http"
         };
-        ctx.body_limit = entry.map(|item| item.max_body_bytes).unwrap_or(32 * 1024 * 1024);
+        ctx.body_limit = entry.map_or(Some(32 * 1024 * 1024), |item| item.max_body_bytes);
         ctx.sized_in = length.is_some();
         ctx.bytes_in = length.unwrap_or(0);
         ctx.websocket = websocket;
@@ -539,12 +543,15 @@ impl ProxyHttp for Hub {
         ctx.parent_span_id = trace.parent_span_id;
         ctx.trace_sampled = trace.sampled;
         ctx.client_ip = client_ip;
-        let per_client = snapshot.config.observe.max_in_flight_per_client;
-        let over_client = ctx
-            .permit
-            .as_mut()
-            .is_some_and(|permit| !permit.claim_client(client_ip, per_client));
-        if over_client {
+        let per_client = pinghub_config::TrafficLimit::resolve(
+            snapshot.config.traffic_protection.in_flight_requests_per_ip, snapshot.config.observe.max_in_flight_per_client,
+        );
+        if let Some(reason) = ctx.permit.as_mut().and_then(|permit| permit.claim_client(client_ip, per_client).err()) {
+            let event = match reason {
+                admit::ClientRejection::Limit => pinghub_observe::ProtectionEvent::InFlightRequestsPerIp,
+                admit::ClientRejection::Table => pinghub_observe::ProtectionEvent::ClientTableFull,
+            };
+            self.metrics.record_protection(event);
             ctx.permit = None;
             return answer_static(
                 session,
@@ -572,7 +579,8 @@ impl ProxyHttp for Hub {
             if smuggle {
                 return answer_static(session, 400, &[], b"rejected ambiguous framing", &ctx.request_id).await.map(|_| true);
             }
-            if length.is_some_and(|len| len > entry.max_body_bytes) {
+            if length.zip(entry.max_body_bytes).is_some_and(|(len, limit)| len > limit) {
+                self.metrics.record_scoped_protection(pinghub_observe::ProtectionEvent::RequestBody, ctx.entry.clone());
                 answer_static(session, 413, &[], b"request body is too large", &ctx.request_id).await?;
                 linger_request_body(session).await;
                 return Ok(true);
@@ -621,6 +629,7 @@ impl ProxyHttp for Hub {
         match capped_body_limit(ctx.body_limit, route_body_limit(router.middlewares.iter().map(|(_, item)| item)), ctx.sized_in, ctx.bytes_in) {
             Ok(limit) => ctx.body_limit = limit,
             Err(()) => {
+                self.metrics.record_scoped_protection(pinghub_observe::ProtectionEvent::RequestBody, ctx.router.clone());
                 answer_static(session, 413, &[], b"request body is too large", &ctx.request_id).await?;
                 linger_request_body(session).await;
                 return Ok(true);
@@ -651,6 +660,15 @@ impl ProxyHttp for Hub {
         loop {
             match apply_from(&router.middlewares, index, &mut request, &self.chain) {
                 ChainOutcome::Respond(reply) => {
+                    use pinghub_middleware::PolicyDenial;
+                    use pinghub_observe::ProtectionEvent;
+                    if let Some(denial) = reply.denial {
+                        self.metrics.record_scoped_protection(match denial {
+                            PolicyDenial::Rate => ProtectionEvent::RateLimit,
+                            PolicyDenial::InFlight => ProtectionEvent::RouteInFlightRequests,
+                            PolicyDenial::Ip => ProtectionEvent::IpPolicy,
+                        }, ctx.router.clone());
+                    }
                     ctx.request = request;
                     let reply = self.with_cached_encoding(session, reply);
                     return answer_reply(session, &reply, &ctx.request_id).await.map(|_| true);
@@ -675,6 +693,7 @@ impl ProxyHttp for Hub {
                                 body: pinghub_middleware::static_body(b"authentication required"),
                                 cache_key: None,
                                 span: None,
+                                denial: None,
                             };
                             decorate_reply(&mut reply, &effects);
                             self.chain.release(&mut effects);
@@ -1322,7 +1341,8 @@ impl ProxyHttp for Hub {
         if let Some(chunk) = body.as_ref() {
             if !ctx.sized_in {
                 ctx.bytes_in = ctx.bytes_in.saturating_add(chunk.len() as u64);
-                if ctx.body_limit > 0 && ctx.bytes_in > ctx.body_limit {
+                if ctx.body_limit.is_some_and(|limit| ctx.bytes_in > limit) {
+                    self.metrics.record_scoped_protection(pinghub_observe::ProtectionEvent::RequestBody, ctx.router.clone());
                     return Err(Error::explain(ErrorType::HTTPStatus(413), "request body is too large"));
                 }
             }
@@ -2589,9 +2609,9 @@ fn upstream_status_action(status: u16, retry: bool, statuses: &[u16]) -> StatusA
     }
 }
 
-fn capped_body_limit(entry: u64, route: Option<u64>, sized: bool, declared: u64) -> Result<u64, ()> {
-    let limit = route.map(|route| route.min(entry)).unwrap_or(entry);
-    if sized && declared > limit { Err(()) } else { Ok(limit) }
+fn capped_body_limit(entry: Option<u64>, route: Option<u64>, sized: bool, declared: u64) -> Result<Option<u64>, ()> {
+    let limit = entry.into_iter().chain(route).min();
+    if sized && limit.is_some_and(|limit| declared > limit) { Err(()) } else { Ok(limit) }
 }
 
 fn can_retry_status(ctx: &Ctx) -> bool {
@@ -3352,7 +3372,8 @@ mod header_tests {
             listen: format!("127.0.0.1:{port}").parse().unwrap(),
             tls: true,
             redirect_to: None,
-            max_body_bytes: 0,
+            max_body_bytes: Some(0),
+            connection_limits: Default::default(),
             tcp_target: None,
             proxy_protocol: Vec::new(),
             client_ca_pem: ca.into(),
@@ -3453,12 +3474,12 @@ mod header_tests {
 
     #[test]
     fn a_route_body_cap_cannot_raise_the_entry_cap() {
-        assert_eq!(super::capped_body_limit(100, Some(40), true, 10), Ok(40));
-        assert_eq!(super::capped_body_limit(100, Some(40), true, 50), Err(()));
-        assert_eq!(super::capped_body_limit(100, Some(400), true, 150), Err(()));
-        assert_eq!(super::capped_body_limit(100, Some(400), true, 80), Ok(100));
-        assert_eq!(super::capped_body_limit(100, None, true, 80), Ok(100));
-        assert_eq!(super::capped_body_limit(100, Some(40), false, 0), Ok(40));
+        assert_eq!(super::capped_body_limit(Some(100), Some(40), true, 10), Ok(Some(40)));
+        assert_eq!(super::capped_body_limit(Some(100), Some(40), true, 50), Err(()));
+        assert_eq!(super::capped_body_limit(Some(100), Some(400), true, 150), Err(()));
+        assert_eq!(super::capped_body_limit(Some(100), Some(400), true, 80), Ok(Some(100)));
+        assert_eq!(super::capped_body_limit(Some(100), None, true, 80), Ok(Some(100)));
+        assert_eq!(super::capped_body_limit(Some(100), Some(40), false, 0), Ok(Some(40)));
     }
 
     #[test]
@@ -3920,11 +3941,11 @@ mod header_tests {
         config.entry_points.clear();
         config.entry_points.insert(
             "any".into(),
-            EntryPoint { address: "0.0.0.0:8080".into(), http: Default::default(), tcp: None, proxy_protocol: None },
+            EntryPoint { connection_limits: Default::default(), address: "0.0.0.0:8080".into(), http: Default::default(), tcp: None, proxy_protocol: None },
         );
         config.entry_points.insert(
             "local".into(),
-            EntryPoint { address: "127.0.0.1:8080".into(), http: Default::default(), tcp: None, proxy_protocol: None },
+            EntryPoint { connection_limits: Default::default(), address: "127.0.0.1:8080".into(), http: Default::default(), tcp: None, proxy_protocol: None },
         );
         let snapshot = pinghub_config::compile(&config, 1);
         let exact = find_entry(&snapshot, "127.0.0.1:8080".parse().unwrap()).expect("exact");

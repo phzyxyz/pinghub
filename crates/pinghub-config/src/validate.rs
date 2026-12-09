@@ -857,11 +857,13 @@ http:
         config.entry_points.insert(
             "db".into(),
             crate::EntryPoint {
+                connection_limits: Default::default(),
                 address: "127.0.0.1:5432".into(),
                 http: crate::EntryPointHttp {
                     redirections: None,
                     tls: Some(crate::EntrypointTls::default()),
                     max_body_bytes: 32 * 1024 * 1024,
+                    disable_body_limit: false,
                 },
                 tcp: Some(crate::EntryPointTcp { target: "127.0.0.1:54329".into() }),
                 proxy_protocol: None,

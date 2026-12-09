@@ -404,11 +404,17 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let seen = tokio::spawn(async move {
-            let (mut sock, _) = listener.accept().await.unwrap();
-            let mut buf = vec![0u8; 512];
-            let n = sock.read(&mut buf).await.unwrap();
-            let text = String::from_utf8_lossy(&buf[..n]).into_owned();
-            let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n").await;
+            use tokio::io::{AsyncBufReadExt, BufReader};
+
+            let (sock, _) = listener.accept().await.unwrap();
+            let mut sock = BufReader::new(sock);
+            let mut text = String::new();
+            while sock.read_line(&mut text).await.unwrap() != 0 {
+                if text.ends_with("\r\n\r\n") {
+                    break;
+                }
+            }
+            let _ = sock.get_mut().write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n").await;
             text
         });
         let ok = probe("127.0.0.1", addr.port(), false, "/health", Duration::from_secs(2), None, true, &[]).await;

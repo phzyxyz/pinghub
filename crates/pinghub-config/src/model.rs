@@ -3,6 +3,7 @@ use std::sync::Arc;
 use ipnet::IpNet;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::num::{NonZeroU32, NonZeroU64};
 
 fn yes() -> bool {
     true
@@ -23,6 +24,8 @@ pub struct Config {
     pub trusted_proxies: Vec<String>,
     #[serde(default)]
     pub observe: ObserveConfig,
+    #[serde(default, skip_serializing_if = "TrafficProtection::is_empty")]
+    pub traffic_protection: TrafficProtection,
 }
 
 impl Default for Config {
@@ -31,6 +34,7 @@ impl Default for Config {
         entry_points.insert(
             "web".into(),
             EntryPoint {
+                connection_limits: Default::default(),
                 address: "127.0.0.1:8080".into(),
                 tcp: None,
                 proxy_protocol: None,
@@ -44,12 +48,14 @@ impl Default for Config {
                     }),
                     tls: None,
                     max_body_bytes: 32 * 1024 * 1024,
+                    disable_body_limit: false,
                 },
             },
         );
         entry_points.insert(
             "websecure".into(),
             EntryPoint {
+                connection_limits: Default::default(),
                 address: "127.0.0.1:8443".into(),
                 tcp: None,
                 proxy_protocol: None,
@@ -57,6 +63,7 @@ impl Default for Config {
                     redirections: None,
                     tls: Some(EntrypointTls::default()),
                     max_body_bytes: 32 * 1024 * 1024,
+                    disable_body_limit: false,
                 },
             },
         );
@@ -67,6 +74,7 @@ impl Default for Config {
             admin: AdminConfig::default(),
             trusted_proxies: Vec::new(),
             observe: ObserveConfig::default(),
+            traffic_protection: TrafficProtection::default(),
         }
     }
 }
@@ -152,10 +160,92 @@ impl Default for ObserveConfig {
     }
 }
 
+/// Resource ceilings accept a positive count or the explicit value `off`.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(untagged)]
+pub enum TrafficLimit {
+    Count(NonZeroU32),
+    Disabled(DisabledLimit),
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum DisabledLimit {
+    Off,
+}
+
+impl TrafficLimit {
+    pub fn resolve(policy: Option<Self>, default: u32) -> Option<u32> {
+        match policy {
+            Some(Self::Count(value)) => Some(value.get()),
+            Some(Self::Disabled(_)) => None,
+            None => Some(default),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+pub struct TrafficProtection {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tcp_connections: Option<TrafficLimit>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub quic_connections: Option<TrafficLimit>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub quic_requests: Option<TrafficLimit>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tunnel_connections: Option<TrafficLimit>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub connections_per_ip: Option<TrafficLimit>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub in_flight_requests: Option<TrafficLimit>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub in_flight_requests_per_ip: Option<TrafficLimit>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub login_lockout: Option<LoginLockout>,
+}
+
+impl TrafficProtection {
+    pub fn is_empty(&self) -> bool {
+        self == &Self::default()
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+pub struct LoginLockout {
+    pub enabled: bool,
+    pub failed_attempts: NonZeroU32,
+    pub lock_seconds: NonZeroU64,
+}
+
+impl Default for LoginLockout {
+    fn default() -> Self {
+        Self { enabled: true, failed_attempts: NonZeroU32::new(5).unwrap(), lock_seconds: NonZeroU64::new(300).unwrap() }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+pub struct ListenerConnectionLimits {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub total: Option<TrafficLimit>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub per_ip: Option<TrafficLimit>,
+}
+
+impl ListenerConnectionLimits {
+    pub fn is_empty(&self) -> bool {
+        self == &Self::default()
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct EntryPoint {
     pub address: String,
+    #[serde(default, skip_serializing_if = "ListenerConnectionLimits::is_empty")]
+    pub connection_limits: ListenerConnectionLimits,
     #[serde(default)]
     pub http: EntryPointHttp,
     /// When set, this listener is a TLS byte tunnel. HTTP is not spoken on it.
@@ -189,6 +279,8 @@ pub struct EntryPointHttp {
     /// Reject requests whose `Content-Length` exceeds this. Default 32 MiB.
     #[serde(default = "default_body")]
     pub max_body_bytes: u64,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub disable_body_limit: bool,
 }
 
 impl Default for EntryPointHttp {
@@ -197,6 +289,7 @@ impl Default for EntryPointHttp {
             redirections: None,
             tls: None,
             max_body_bytes: default_body(),
+            disable_body_limit: false,
         }
     }
 }

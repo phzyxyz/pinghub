@@ -1,6 +1,6 @@
 import { useLive } from "../live";
 import { useMemo, useState } from "react";
-import { api, type Insights } from "../api";
+import { api, type Insights, type ProtectionCount } from "../api";
 import { formatBytes, Gauge, Meter, StatusChart, TransferChart, type Sample } from "../charts";
 
 export function InsightsPage() {
@@ -103,6 +103,7 @@ export function InsightsPage() {
             />
           </article>
         </section>
+        {data?.protections && <ProtectionSummary items={data.protections} />}
         <article className="card">
           <h2>Open connections</h2>
           <button className="btn ghost" aria-expanded={connections} onClick={() => setConnections(!connections)}>{connections ? "Hide session rows" : "Show session rows"}</button>
@@ -137,6 +138,39 @@ export function InsightsPage() {
       </div>
     </>
   );
+}
+
+const PROTECTION_LABELS: Record<string, string> = {
+  tcp_capacity: "HTTP TCP capacity",
+  quic_capacity: "HTTP/3 connection capacity",
+  quic_requests: "HTTP/3 request capacity",
+  tunnel_capacity: "TLS tunnel capacity",
+  listener_capacity: "Listener capacity",
+  connections_per_ip: "Connections per IP",
+  client_table_full: "Client tracking capacity",
+  in_flight_requests: "Concurrent HTTP requests",
+  in_flight_requests_per_ip: "Concurrent HTTP requests per IP",
+  route_in_flight_requests: "Route concurrency",
+  rate_limit: "Route rate limit",
+  ip_policy: "IP allow or deny rule",
+  request_body: "Request body size",
+  login_lockout: "Dashboard sign-in limit",
+};
+
+function ProtectionSummary({ items }: { items: ProtectionCount[] }) {
+  const events = items.filter((item) => item.count > 0);
+  return <article className="card protection-summary">
+    <h2>Traffic protection</h2>
+    {!events.length ? <p className="hint">No limits reached since restart.</p> : <>
+      <p className="hint">Counts since restart. Connection capacity events can include waiting for a slot.</p>
+      <table>
+        <thead><tr><th>Policy</th><th>Scope</th><th>Events</th></tr></thead>
+        <tbody>{events.map(({ reason, scope, count }) => <tr key={JSON.stringify([reason, scope])}>
+          <td>{PROTECTION_LABELS[reason] ?? reason}</td><td>{scope || "All"}</td><td className="mono">{count.toLocaleString()}</td>
+        </tr>)}</tbody>
+      </table>
+    </>}
+  </article>;
 }
 
 function formatAge(ms: number) {

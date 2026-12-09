@@ -291,6 +291,38 @@ async function deep(browserType, name) {
     }
   });
 
+  await check(name + " applies and resets a traffic protection policy", async () => {
+    await page.goto(BASE + "/#/config");
+    const panel = page.locator("details.protection-details");
+    const open = async () => {
+      await panel.waitFor();
+      if (await panel.getAttribute("open") === null) await panel.locator("summary").click();
+    };
+    const policy = panel.getByRole("group", { name: "HTTP connections over TCP", exact: true }).getByRole("combobox");
+    const apply = panel.getByRole("button", { name: "Apply traffic protection", exact: true });
+    const read = async () => (await (await page.request.get(BASE + "/api/config")).json()).config.trafficProtection;
+    await open();
+    try {
+      await policy.selectOption("off");
+      await apply.click();
+      await panel.getByRole("status").getByText("Traffic protection updated.", { exact: true }).waitFor();
+      if ((await read())?.tcpConnections !== "off") throw new Error("The disabled policy was not saved.");
+      await page.reload();
+      await open();
+      if (await policy.inputValue() !== "off") throw new Error("The policy did not survive a reload.");
+    } finally {
+      if ((await read())?.tcpConnections === "off") {
+        await open();
+        await policy.selectOption("default");
+        await apply.click();
+        await page.waitForFunction(async () => {
+          const response = await fetch("/api/config");
+          return (await response.json()).config.trafficProtection?.tcpConnections === undefined;
+        });
+      }
+    }
+  });
+
   await check(name + " pauses telemetry when the document is hidden", async () => {
     const events = [];
     const capture = (request) => { if (new URL(request.url()).pathname === "/api/overview") events.push(Date.now()); };

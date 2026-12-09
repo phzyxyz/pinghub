@@ -1,94 +1,333 @@
-//! Fixed-size ceilings on in-flight requests. The tables do not grow when
-//! a client rotates addresses, so a flood cannot spend memory on the limiter.
+//! Live admission counters. A policy change affects new work and existing
+//! permits keep their accounting until their requests or connections finish.
+use std::collections::{HashMap, hash_map::RandomState};
+use std::hash::BuildHasher;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, Weak};
+use std::time::Duration;
 
-use std::net::IpAddr;
-use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::Arc;
+use arc_swap::ArcSwap;
+use pinghub_config::{CompiledSnapshot, ListenerConnectionLimits, TrafficLimit};
+use pinghub_observe::{Metrics, ProtectionEvent};
+use tokio::sync::watch;
 
-const CLIENT_SLOTS: usize = 256;
+const CLIENT_SLOTS: usize = 16;
+const CLIENT_TABLE: usize = 4096;
+
+pub struct CountHold(Arc<AtomicU32>);
+
+impl Drop for CountHold {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Release);
+    }
+}
+
+pub fn room(open: &AtomicU32, limit: Option<u32>) -> bool {
+    open.load(Ordering::Acquire) < limit.unwrap_or(u32::MAX)
+}
+
+pub fn claim_count(open: &Arc<AtomicU32>, limit: Option<u32>) -> Option<CountHold> {
+    let limit = limit.unwrap_or(u32::MAX);
+    let mut current = open.load(Ordering::Relaxed);
+    loop {
+        if current >= limit {
+            return None;
+        }
+        match open.compare_exchange_weak(current, current + 1, Ordering::AcqRel, Ordering::Relaxed) {
+            Ok(_) => return Some(CountHold(Arc::clone(open))),
+            Err(actual) => current = actual,
+        }
+    }
+}
 
 pub struct Admission {
-    open: AtomicU32,
-    clients: [AtomicU32; CLIENT_SLOTS],
+    open: Arc<AtomicU32>,
+    clients: Arc<ClientBook>,
 }
 
 pub struct Permit {
-    admission: Arc<Admission>,
-    client_slot: Option<usize>,
-}
-
-impl Drop for Permit {
-    fn drop(&mut self) {
-        self.admission.open.fetch_sub(1, Ordering::Release);
-        if let Some(slot) = self.client_slot {
-            self.admission.clients[slot].fetch_sub(1, Ordering::Release);
-        }
-    }
+    _process: CountHold,
+    clients: Arc<ClientBook>,
+    client: Option<ClientHold>,
 }
 
 impl Admission {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
-            open: AtomicU32::new(0),
-            clients: std::array::from_fn(|_| AtomicU32::new(0)),
+            open: Arc::new(AtomicU32::new(0)),
+            clients: Arc::new(ClientBook::new()),
         })
     }
 
-    pub fn try_acquire(self: &Arc<Self>, limit: u32) -> Option<Permit> {
-        let limit = limit.max(1);
-        let mut current = self.open.load(Ordering::Relaxed);
-        loop {
-            if current >= limit {
-                return None;
-            }
-            match self.open.compare_exchange_weak(current, current + 1, Ordering::AcqRel, Ordering::Relaxed) {
-                Ok(_) => return Some(Permit { admission: Arc::clone(self), client_slot: None }),
-                Err(actual) => current = actual,
-            }
-        }
+    pub fn try_acquire(&self, limit: Option<u32>) -> Option<Permit> {
+        Some(Permit {
+            _process: claim_count(&self.open, limit)?,
+            clients: self.clients.clone(),
+            client: None,
+        })
     }
 
     #[cfg(test)]
-    pub fn open(&self) -> u32 {
+    fn open(&self) -> u32 {
         self.open.load(Ordering::Relaxed)
     }
 }
 
 impl Permit {
-    /// Count this client in a fixed hash slot. A second call does not double-count.
-    pub fn claim_client(&mut self, ip: IpAddr, limit: u32) -> bool {
-        if self.client_slot.is_some() {
-            return true;
+    pub fn claim_client(&mut self, ip: IpAddr, limit: Option<u32>) -> Result<(), ClientRejection> {
+        if self.client.is_none() {
+            self.client = Some(self.clients.claim(ip, limit)?);
         }
-        let limit = limit.max(1);
-        let slot = client_slot(ip);
-        let cell = &self.admission.clients[slot];
-        let mut current = cell.load(Ordering::Relaxed);
-        loop {
-            if current >= limit {
-                return false;
+        Ok(())
+    }
+}
+
+pub(crate) struct ClientBook {
+    shards: [Mutex<HashMap<IpAddr, u32>>; CLIENT_SLOTS],
+    hasher: RandomState,
+    distinct: AtomicUsize,
+    table: usize,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum ClientRejection {
+    Limit,
+    Table,
+}
+
+impl ClientBook {
+    fn new() -> Self {
+        Self::with_table(CLIENT_TABLE)
+    }
+
+    pub(crate) fn with_table(table: usize) -> Self {
+        Self {
+            shards: std::array::from_fn(|_| Mutex::new(HashMap::new())),
+            hasher: RandomState::new(),
+            distinct: AtomicUsize::new(0),
+            table,
+        }
+    }
+
+    pub(crate) fn claim(self: &Arc<Self>, ip: IpAddr, limit: Option<u32>) -> Result<ClientHold, ClientRejection> {
+        let mut counts = self.shard(ip);
+        let limit = limit.unwrap_or(u32::MAX);
+        if let Some(count) = counts.get_mut(&ip) {
+            if *count >= limit {
+                return Err(ClientRejection::Limit);
             }
-            match cell.compare_exchange_weak(current, current + 1, Ordering::AcqRel, Ordering::Relaxed) {
-                Ok(_) => {
-                    self.client_slot = Some(slot);
-                    return true;
-                }
-                Err(actual) => current = actual,
+            *count += 1;
+        } else {
+            self.distinct
+                .fetch_update(Ordering::AcqRel, Ordering::Relaxed, |current| (current < self.table).then_some(current + 1))
+                .map_err(|_| ClientRejection::Table)?;
+            counts.insert(ip, 1);
+        }
+        Ok(ClientHold { book: Arc::clone(self), ip })
+    }
+
+    fn shard(&self, ip: IpAddr) -> std::sync::MutexGuard<'_, HashMap<IpAddr, u32>> {
+        self.shards[(self.hasher.hash_one(ip) as usize) % CLIENT_SLOTS]
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+    }
+}
+
+pub(crate) struct ClientHold {
+    book: Arc<ClientBook>,
+    ip: IpAddr,
+}
+
+impl Drop for ClientHold {
+    fn drop(&mut self) {
+        let mut counts = self.book.shard(self.ip);
+        if let Some(count) = counts.get_mut(&self.ip) {
+            *count -= 1;
+            if *count == 0 {
+                counts.remove(&self.ip);
+                self.book.distinct.fetch_sub(1, Ordering::Release);
             }
         }
     }
 }
 
-fn client_slot(ip: IpAddr) -> usize {
-    let mixed = match ip {
-        IpAddr::V4(ip) => u32::from(ip),
-        IpAddr::V6(ip) => {
-            let octets = ip.octets();
-            u32::from_be_bytes([octets[12], octets[13], octets[14], octets[15]])
-                ^ u32::from_be_bytes([octets[0], octets[1], octets[2], octets[3]])
+pub(crate) struct Connections {
+    snapshot: Arc<ArcSwap<CompiledSnapshot>>,
+    listeners: Mutex<HashMap<SocketAddr, Weak<ListenerAdmission>>>,
+    clients: Arc<ClientBook>,
+    default_per_ip: u32,
+    metrics: Option<Arc<Metrics>>,
+}
+
+impl Connections {
+    pub(crate) fn new(snapshot: Arc<ArcSwap<CompiledSnapshot>>, default_per_ip: u32, metrics: Option<Arc<Metrics>>) -> Self {
+        Self {
+            snapshot,
+            listeners: Mutex::new(HashMap::new()),
+            clients: Arc::new(ClientBook::new()),
+            default_per_ip,
+            metrics,
         }
-    };
-    (mixed as usize) % CLIENT_SLOTS
+    }
+
+    pub(crate) fn listener(&self, address: SocketAddr) -> Arc<ListenerAdmission> {
+        let mut listeners = self.listeners.lock().unwrap_or_else(|error| error.into_inner());
+        listeners.retain(|_, entry| entry.strong_count() > 0);
+        if let Some(entry) = listeners.get(&address).and_then(Weak::upgrade) {
+            return entry;
+        }
+        let entry = Arc::new(ListenerAdmission {
+            snapshot: self.snapshot.clone(),
+            address,
+            label: Arc::from(address.to_string()),
+            open: Arc::new(AtomicU32::new(0)),
+            process_clients: self.clients.clone(),
+            listener_clients: Arc::new(ClientBook::new()),
+            default_per_ip: self.default_per_ip,
+            metrics: self.metrics.clone(),
+        });
+        listeners.insert(address, Arc::downgrade(&entry));
+        entry
+    }
+}
+
+pub(crate) struct ListenerAdmission {
+    snapshot: Arc<ArcSwap<CompiledSnapshot>>,
+    address: SocketAddr,
+    label: Arc<str>,
+    open: Arc<AtomicU32>,
+    process_clients: Arc<ClientBook>,
+    listener_clients: Arc<ClientBook>,
+    default_per_ip: u32,
+    metrics: Option<Arc<Metrics>>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum ConnectionProtocol {
+    HttpTcp,
+    Quic,
+    Tunnel,
+}
+
+impl ConnectionProtocol {
+    pub(crate) fn event(self) -> ProtectionEvent {
+        match self {
+            Self::HttpTcp => ProtectionEvent::TcpCapacity,
+            Self::Quic => ProtectionEvent::QuicCapacity,
+            Self::Tunnel => ProtectionEvent::TunnelCapacity,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct ConnectionPolicy {
+    pub(crate) process_total: Option<u32>,
+    listener: ListenerConnectionLimits,
+    process_per_ip: Option<u32>,
+}
+
+impl ListenerAdmission {
+    pub(crate) fn quic_requests(&self, default: u32) -> Option<u32> {
+        TrafficLimit::resolve(self.snapshot.load().config.traffic_protection.quic_requests, default)
+    }
+
+    pub(crate) fn record(&self, event: ProtectionEvent) {
+        if let Some(metrics) = &self.metrics {
+            metrics.record_scoped_protection(event, self.label.clone());
+        }
+    }
+
+    pub(crate) fn policy(&self, protocol: ConnectionProtocol, default_total: u32) -> ConnectionPolicy {
+        let snapshot = self.snapshot.load();
+        let protection = &snapshot.config.traffic_protection;
+        let protocol_limit = match protocol {
+            ConnectionProtocol::HttpTcp => protection.tcp_connections,
+            ConnectionProtocol::Quic => protection.quic_connections,
+            ConnectionProtocol::Tunnel => protection.tunnel_connections,
+        };
+        let listener = snapshot
+            .listeners
+            .get(&self.address.port())
+            .and_then(|names| names.iter().filter_map(|name| snapshot.entry_points.get(name.as_ref()))
+                .find(|entry| entry.listen == self.address))
+            .map_or_else(ListenerConnectionLimits::default, |entry| entry.connection_limits);
+        let process_per_ip = match protocol {
+            ConnectionProtocol::Tunnel => protection.connections_per_ip.and_then(|policy| TrafficLimit::resolve(Some(policy), 0)),
+            _ => TrafficLimit::resolve(protection.connections_per_ip, self.default_per_ip),
+        };
+        ConnectionPolicy { process_total: TrafficLimit::resolve(protocol_limit, default_total), listener, process_per_ip }
+    }
+
+    pub(crate) fn room(&self, policy: ConnectionPolicy) -> bool {
+        room(&self.open, TrafficLimit::resolve(policy.listener.total, u32::MAX))
+    }
+
+    pub(crate) fn claim_total(self: &Arc<Self>, policy: ConnectionPolicy) -> Option<ListenerHold> {
+        Some(ListenerHold {
+            _slot: claim_count(&self.open, TrafficLimit::resolve(policy.listener.total, u32::MAX))?,
+            _admission: self.clone(),
+        })
+    }
+
+    /// A listener may finish accept while another listener fills the shared
+    /// pool. Keep at most that one socket waiting for admission in this loop.
+    pub(crate) async fn claim_tcp(
+        self: &Arc<Self>,
+        open: &Arc<AtomicU32>,
+        protocol: ConnectionProtocol,
+        default_total: u32,
+        stop: &mut watch::Receiver<bool>,
+        release: &AtomicBool,
+    ) -> Option<(CountHold, ListenerHold, ConnectionPolicy)> {
+        let mut previous = None;
+        loop {
+            if *stop.borrow() || crate::inherit::released(release) {
+                return None;
+            }
+            let policy = self.policy(protocol, default_total);
+            let event = if let Some(process) = claim_count(open, policy.process_total) {
+                if let Some(listener) = self.claim_total(policy) {
+                    return Some((process, listener, policy));
+                }
+                ProtectionEvent::ListenerCapacity
+            } else {
+                protocol.event()
+            };
+            if previous != Some(event) {
+                self.record(event);
+                previous = Some(event);
+            }
+            tokio::select! {
+                _ = stop.changed() => return None,
+                _ = tokio::time::sleep(Duration::from_millis(5)) => {}
+            }
+        }
+    }
+
+    pub(crate) fn claim_client(
+        &self,
+        ip: IpAddr,
+        policy: ConnectionPolicy,
+    ) -> Result<(ClientHold, ClientHold), ProtectionEvent> {
+        let (process, listener) = match policy.listener.per_ip {
+            None => (policy.process_per_ip, None),
+            Some(limit) => (None, TrafficLimit::resolve(Some(limit), 0)),
+        };
+        let event = |error| match error {
+            ClientRejection::Limit => ProtectionEvent::ConnectionsPerIp,
+            ClientRejection::Table => ProtectionEvent::ClientTableFull,
+        };
+        let global = self.process_clients.claim(ip, process).map_err(event)?;
+        let local = self.listener_clients.claim(ip, listener).map_err(event)?;
+        Ok((global, local))
+    }
+}
+
+pub(crate) struct ListenerHold {
+    _slot: CountHold,
+    // Keep the same listener counter alive while a retired handler drains.
+    _admission: Arc<ListenerAdmission>,
 }
 
 #[cfg(test)]
@@ -96,38 +335,76 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_full_process_refuses_the_next_request_until_one_finishes() {
+    fn tightening_or_enabling_a_limit_keeps_existing_permits_counted() {
         let admission = Admission::new();
-        let first = admission.try_acquire(2).expect("first");
-        let second = admission.try_acquire(2).expect("second");
-        assert!(admission.try_acquire(2).is_none());
-        assert_eq!(admission.open(), 2);
+        let first = admission.try_acquire(None).unwrap();
+        let second = admission.try_acquire(None).unwrap();
+        assert!(admission.try_acquire(Some(1)).is_none());
         drop(first);
-        let third = admission.try_acquire(2).expect("after release");
-        assert!(admission.try_acquire(2).is_none());
+        assert!(admission.try_acquire(Some(1)).is_none());
         drop(second);
-        drop(third);
         assert_eq!(admission.open(), 0);
+        assert!(admission.try_acquire(Some(1)).is_some());
     }
 
     #[test]
-    fn one_client_cannot_take_every_slot() {
-        let admission = Admission::new();
-        let ip = "203.0.113.9".parse().unwrap();
-        let other = "203.0.113.10".parse().unwrap();
-        let mut held = Vec::new();
-        for _ in 0..2 {
-            let mut permit = admission.try_acquire(8).unwrap();
-            assert!(permit.claim_client(ip, 2));
-            held.push(permit);
-        }
-        let mut blocked = admission.try_acquire(8).unwrap();
-        assert!(!blocked.claim_client(ip, 2));
-        drop(blocked);
-        let mut neighbor = admission.try_acquire(8).unwrap();
-        assert!(neighbor.claim_client(other, 2));
+    fn enabling_a_listener_limit_counts_active_connections_and_keeps_other_listeners_available() {
+        let config = pinghub_config::Config::default();
+        let listen = config.entry_points["web"].address.parse().unwrap();
+        let other = config.entry_points["websecure"].address.parse().unwrap();
+        let snapshot = Arc::new(ArcSwap::from_pointee(pinghub_config::compile(&config, 1)));
+        let connections = Connections::new(snapshot.clone(), 64, None);
+        let first = connections.listener(listen);
+        let second = connections.listener(other);
+        let ip = "203.0.113.1".parse().unwrap();
+        let before = first.policy(ConnectionProtocol::HttpTcp, 16384);
+        let held = first.claim_total(before).unwrap();
+        let client = first.claim_client(ip, before).unwrap();
+
+        let mut next = config;
+        let cap = Some(TrafficLimit::Count(1.try_into().unwrap()));
+        next.entry_points.get_mut("web").unwrap().connection_limits = ListenerConnectionLimits { total: cap, per_ip: cap };
+        snapshot.store(Arc::new(pinghub_config::compile(&next, 2)));
+        let after = first.policy(ConnectionProtocol::HttpTcp, 16384);
+        assert!(!first.room(after));
+        assert!(first.claim_total(after).is_none());
+        assert!(first.claim_client(ip, after).is_err());
+        assert!(second.claim_client(ip, second.policy(ConnectionProtocol::HttpTcp, 16384)).is_ok());
         drop(held);
-        drop(neighbor);
-        assert_eq!(admission.open(), 0);
+        drop(client);
+        assert!(first.claim_total(after).is_some());
+        assert!(first.claim_client(ip, after).is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_socket_accepted_as_another_listener_fills_the_pool_waits_for_capacity() {
+        let mut config = pinghub_config::Config::default();
+        config.traffic_protection.tcp_connections = Some(TrafficLimit::Count(1.try_into().unwrap()));
+        let listen = config.entry_points["web"].address.parse().unwrap();
+        let snapshot = Arc::new(ArcSwap::from_pointee(pinghub_config::compile(&config, 1)));
+        let admission = Connections::new(snapshot, 64, None).listener(listen);
+        let open = Arc::new(AtomicU32::new(0));
+        let other_listener = claim_count(&open, Some(1)).unwrap();
+        let (_shutdown, mut stop) = watch::channel(false);
+        let release = AtomicBool::new(false);
+        let pending = admission.claim_tcp(&open, ConnectionProtocol::HttpTcp, 16384, &mut stop, &release);
+        tokio::pin!(pending);
+        assert!(tokio::time::timeout(Duration::from_millis(30), &mut pending).await.is_err());
+        drop(other_listener);
+        assert!(tokio::time::timeout(Duration::from_secs(1), pending).await.unwrap().is_some());
+    }
+
+    #[test]
+    fn client_counters_do_not_merge_addresses_with_the_same_last_octet() {
+        let admission = Admission::new();
+        let mut first = admission.try_acquire(Some(8)).unwrap();
+        let mut second = admission.try_acquire(Some(8)).unwrap();
+        let mut other = admission.try_acquire(Some(8)).unwrap();
+        let ip = "203.0.113.1".parse().unwrap();
+        first.claim_client(ip, None).unwrap();
+        assert!(second.claim_client(ip, Some(1)).is_err());
+        assert!(other.claim_client("198.51.100.1".parse().unwrap(), Some(1)).is_ok());
+        drop(first);
+        assert!(second.claim_client(ip, Some(1)).is_ok());
     }
 }

@@ -274,6 +274,7 @@ pub fn from_nginx(text: &str) -> Result<Config, String> {
         admin: AdminConfig::default(),
         trusted_proxies: Vec::new(),
         observe: crate::ObserveConfig::default(),
+        traffic_protection: Default::default(),
     };
     let mut servers = Vec::new();
     let mut proxy_protocol = Vec::new();
@@ -706,10 +707,11 @@ fn ensure_entry(config: &mut Config, listen: &Listen) -> Result<String, String> 
     }
     let name = listen.name.clone().unwrap_or_else(|| auto_entry_name(&listen.address, listen.ssl, &config.entry_points));
     config.entry_points.insert(name.clone(), EntryPoint {
+        connection_limits: Default::default(),
         address: listen.address.clone(),
         tcp: None,
         proxy_protocol: None,
-        http: EntryPointHttp { redirections: None, tls: if listen.ssl { Some(EntrypointTls::default()) } else { None }, max_body_bytes: 32 * 1024 * 1024 },
+        http: EntryPointHttp { redirections: None, tls: if listen.ssl { Some(EntrypointTls::default()) } else { None }, max_body_bytes: 32 * 1024 * 1024, disable_body_limit: false },
     });
     Ok(name)
 }

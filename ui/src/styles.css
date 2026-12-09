@@ -780,3 +780,20 @@ summary:focus-visible { outline: 2px solid var(--copper-2); outline-offset: 3px;
 @media (pointer: coarse) {
   .log .tool-button { --control-size: 44px; }
 }
+
+.protection-details > summary { display: list-item; cursor: pointer; font-weight: 650; }
+.protection-details:not(.card) { margin: 12px 0; }
+.protection-details[open] > summary { margin-bottom: 8px; }
+.protection-limit {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 100px), 1fr));
+  gap: 6px;
+  min-width: 0;
+  margin: 6px 0;
+  padding: 5px 8px 8px;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+}
+.protection-limit legend { padding-inline: 4px; color: var(--muted); font-size: .87rem; }
+.protection-limit label { margin: 0; }
+.protection-summary td:last-child, .protection-summary th:last-child { text-align: end; }

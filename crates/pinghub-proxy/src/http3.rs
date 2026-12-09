@@ -18,6 +18,7 @@ use pingora::proxy::HttpProxy;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::watch;
 
+use crate::admit::{claim_count, ConnectionProtocol, Connections, CountHold, ListenerAdmission};
 use crate::{resolver_handle, CertResolver, Hub};
 
 const BRIDGE: usize = 64 * 1024;
@@ -39,7 +40,7 @@ pub fn sync(
     proxy: &Arc<HttpProxy<Hub>>,
     resolver: &Arc<CertResolver>,
     shutdown: &watch::Receiver<bool>,
-    clients: Arc<crate::front::ClientBook>,
+    connections: &Connections,
     share: Arc<crate::ListenerShare>,
 ) {
     let wanted: Vec<(String, SocketAddr)> = snapshot
@@ -68,11 +69,11 @@ pub fn sync(
         let proxy = proxy.clone();
         let resolver = resolver.clone();
         let shutdown = shutdown.clone();
-        let clients = clients.clone();
+        let admission = connections.listener(listen);
         let task = tokio::spawn(async move {
             let Ok(endpoint) = bind_quic(listen, resolver, QUIC_STREAMS, share.take_udp(listen)) else { return };
             share.set_udp_live(listen, true);
-            serve_endpoint(endpoint, listen, proxy, watch_stop, shutdown, QUIC_CONNECTIONS, QUIC_REQUESTS, Some(clients)).await;
+            serve_endpoint(endpoint, listen, proxy, watch_stop, shutdown, QUIC_CONNECTIONS, QUIC_REQUESTS, Some(admission)).await;
             share.set_udp_live(listen, false);
         });
         running.insert(key, QuicListener { stop, task });
@@ -89,10 +90,10 @@ async fn serve_quic(
     limit: u32,
     request_limit: u32,
     streams: u32,
-    clients: Option<Arc<crate::front::ClientBook>>,
+    admission: Option<Arc<ListenerAdmission>>,
 ) {
     if let Ok(endpoint) = bind_quic(listen, resolver, streams, None) {
-        serve_endpoint(endpoint, listen, proxy, stop, shutdown, limit, request_limit, clients).await;
+        serve_endpoint(endpoint, listen, proxy, stop, shutdown, limit, request_limit, admission).await;
     }
 }
 
@@ -104,7 +105,7 @@ async fn serve_endpoint(
     mut shutdown: watch::Receiver<bool>,
     limit: u32,
     request_limit: u32,
-    clients: Option<Arc<crate::front::ClientBook>>,
+    admission: Option<Arc<ListenerAdmission>>,
 ) {
     let open = Arc::new(AtomicU32::new(0));
     let requests = Arc::new(AtomicU32::new(0));
@@ -122,28 +123,30 @@ async fn serve_endpoint(
             }
             incoming = endpoint.accept() => {
                 let Some(incoming) = incoming else { break };
-                if let Some(slot) = reserve_quic(&open, limit) {
-                    if !spawn_quic(incoming, slot, &clients, proxy.clone(), shutdown.clone(), requests.clone(), request_limit, listen) {
+                if let Some(slot) = claim_count(&open, quic_limit(admission.as_deref(), limit)) {
+                    if !spawn_quic(incoming, slot, admission.as_ref(), proxy.clone(), shutdown.clone(), requests.clone(), request_limit, listen) {
                         continue;
                     }
                 } else if waiters.load(Ordering::Acquire) >= QUIC_WAITERS {
+                    if let Some(admission) = &admission { admission.record(ConnectionProtocol::Quic.event()); }
                     incoming.refuse();
                 } else {
                     waiters.fetch_add(1, Ordering::AcqRel);
                     let open = open.clone();
                     let waiters = waiters.clone();
-                    let clients = clients.clone();
+                    let admission = admission.clone();
                     let proxy = proxy.clone();
                     let shutdown = shutdown.clone();
                     let requests = requests.clone();
                     tokio::spawn(async move {
-                        let slot = wait_quic_slot(&open, limit).await;
+                        let slot = wait_quic_slot(&open, admission.as_deref(), limit).await;
                         waiters.fetch_sub(1, Ordering::AcqRel);
                         let Some(slot) = slot else {
+                            if let Some(admission) = &admission { admission.record(ConnectionProtocol::Quic.event()); }
                             incoming.refuse();
                             return;
                         };
-                        let _ = spawn_quic(incoming, slot, &clients, proxy, shutdown, requests, request_limit, listen);
+                        let _ = spawn_quic(incoming, slot, admission.as_ref(), proxy, shutdown, requests, request_limit, listen);
                     });
                 }
             }
@@ -156,62 +159,59 @@ async fn serve_endpoint(
     endpoint.close(0u32.into(), b"closing");
 }
 
-struct QuicSlot(Arc<AtomicU32>);
-
-impl Drop for QuicSlot {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::AcqRel);
-    }
-}
-
 fn spawn_quic(
     incoming: quinn::Incoming,
-    slot: QuicSlot,
-    clients: &Option<Arc<crate::front::ClientBook>>,
+    slot: CountHold,
+    admission: Option<&Arc<ListenerAdmission>>,
     proxy: Arc<HttpProxy<Hub>>,
     shutdown: watch::Receiver<bool>,
     requests: Arc<AtomicU32>,
     request_limit: u32,
     listen: SocketAddr,
 ) -> bool {
-    let client = clients.as_ref().and_then(|book| book.claim(incoming.remote_address().ip()));
-    if clients.is_some() && client.is_none() {
-        incoming.refuse();
-        drop(slot);
-        return false;
-    }
+    let holds = if let Some(admission) = admission {
+        let policy = admission.policy(ConnectionProtocol::Quic, QUIC_CONNECTIONS);
+        let Some(slot) = admission.claim_total(policy) else {
+            admission.record(pinghub_observe::ProtectionEvent::ListenerCapacity);
+            incoming.refuse();
+            return false;
+        };
+        match admission.claim_client(incoming.remote_address().ip(), policy) {
+            Ok(client) => Some((slot, client)),
+            Err(event) => {
+                admission.record(event);
+                incoming.refuse();
+                return false;
+            }
+        }
+    } else {
+        None
+    };
+    let admission = admission.cloned();
     tokio::spawn(async move {
         let _slot = slot;
-        let _client = client;
-        if let Err(error) = accept_connection(incoming, listen, proxy, shutdown, requests, request_limit).await {
+        let _holds = holds;
+        if let Err(error) = accept_connection(incoming, listen, proxy, shutdown, requests, request_limit, admission).await {
             tracing::debug!(%error, "http3 connection closed");
         }
     });
     true
 }
 
-async fn wait_quic_slot(open: &Arc<AtomicU32>, limit: u32) -> Option<QuicSlot> {
+fn quic_limit(admission: Option<&ListenerAdmission>, default: u32) -> Option<u32> {
+    admission.map_or(Some(default), |item| item.policy(ConnectionProtocol::Quic, default).process_total)
+}
+
+async fn wait_quic_slot(open: &Arc<AtomicU32>, admission: Option<&ListenerAdmission>, limit: u32) -> Option<CountHold> {
     let deadline = tokio::time::Instant::now() + QUIC_WAIT;
     loop {
-        if let Some(slot) = reserve_quic(open, limit) {
+        if let Some(slot) = claim_count(open, quic_limit(admission, limit)) {
             return Some(slot);
         }
         if tokio::time::Instant::now() >= deadline {
             return None;
         }
         tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-    }
-}
-
-fn reserve_quic(open: &Arc<AtomicU32>, limit: u32) -> Option<QuicSlot> {
-    loop {
-        let current = open.load(Ordering::Acquire);
-        if current >= limit {
-            return None;
-        }
-        if open.compare_exchange(current, current + 1, Ordering::AcqRel, Ordering::Acquire).is_ok() {
-            return Some(QuicSlot(open.clone()));
-        }
     }
 }
 
@@ -253,6 +253,7 @@ async fn accept_connection(
     shutdown: watch::Receiver<bool>,
     requests: Arc<AtomicU32>,
     request_limit: u32,
+    admission: Option<Arc<ListenerAdmission>>,
 ) -> Result<(), String> {
     let connection = incoming.await.map_err(|error| error.to_string())?;
     let remote = connection.remote_address();
@@ -262,7 +263,11 @@ async fn accept_connection(
     loop {
         let request = h3.accept().await.map_err(|error| error.to_string())?;
         let Some(resolver) = request else { break };
-        let Some(slot) = reserve_quic(&requests, request_limit) else {
+        let limit = admission.as_ref().map_or(Some(request_limit), |item| item.quic_requests(request_limit));
+        let Some(slot) = claim_count(&requests, limit) else {
+            if let Some(item) = &admission {
+                item.record(pinghub_observe::ProtectionEvent::QuicRequests);
+            }
             if let Ok((_request, mut stream)) = resolver.resolve_request().await {
                 if let Ok(response) = http::Response::builder().status(503).header("retry-after", "1").body(()) {
                     let _ = stream.send_response(response).await;
