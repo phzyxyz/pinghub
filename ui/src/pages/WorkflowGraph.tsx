@@ -1,5 +1,5 @@
 import { useId, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from "react";
-import { Icon } from "../flow";
+import { Icon } from "../icons";
 import type { PipelineStep } from "../api";
 
 export type GraphJob = {
@@ -112,7 +112,7 @@ export function WorkflowGraph({ jobs, selected, onSelect, label = "Workflow depe
           const connected = selected && (edge.from === selected || edge.to === selected);
           return <g key={index} data-state={state} data-connected={!!connected}>
             <path d={edge.d} className="workflow-edge" markerEnd={`url(#${id})`} />
-            {(connected || state === "running") && <path d={edge.d} className="workflow-signal" pathLength="100" />}
+            {state === "running" && <path d={edge.d} className="workflow-signal" pathLength="100" />}
           </g>;
         })}
       </svg>

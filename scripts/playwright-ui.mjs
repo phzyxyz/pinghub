@@ -194,7 +194,7 @@ async function deep(browserType, name) {
     try {
       for (const theme of ["Dark", "Light"]) {
         await page.getByRole("button", { name: theme, exact: true }).click();
-        for (const [width, height] of [[320, 740], [375, 812], [667, 375], [768, 1024], [1024, 768], [1440, 900], [1920, 1080]]) {
+        for (const [width, height] of [[1920, 1080], [1440, 900], [1024, 768], [768, 1024], [667, 375], [375, 812], [320, 740]]) {
           await page.setViewportSize({ width, height });
           for (const [route, title] of PAGES) {
             await page.goto(BASE + "/#/" + route, { waitUntil: "domcontentloaded" });
@@ -222,6 +222,68 @@ async function deep(browserType, name) {
     await graph.press("Escape");
     await page.getByRole("button", { name: "Requests", exact: true }).click();
     await page.getByText("Requests / second", { exact: true }).waitFor();
+  });
+
+  await check(name + " keeps open desktop views usable while the window is resized", async () => {
+    const sizes = [[1920, 1080], [1366, 768], [1024, 600], [980, 610], [850, 530], [768, 520], [1366, 768]];
+    const resize = async (width, height) => {
+      await page.setViewportSize({ width, height });
+      await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    };
+    try {
+      await page.goto(BASE + "/#/insights");
+      const day = page.getByRole("button", { name: "24 h", exact: true });
+      await day.click();
+      await page.getByRole("button", { name: "Show session rows", exact: true }).click();
+      for (const [width, height] of sizes) {
+        await resize(width, height);
+        const layout = await page.evaluate(() => {
+          const columns = (selector) => getComputedStyle(document.querySelector(selector)).gridTemplateColumns.split(" ").length;
+          const links = [...document.querySelectorAll(".console-nav a")];
+          return {
+            meters: columns(".instruments"),
+            charts: columns(".cockpit"),
+            navRows: new Set(links.map((link) => link.offsetTop)).size,
+            overflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+          };
+        });
+        const box = await day.boundingBox();
+        if (layout.meters < 3 || layout.charts !== 2 || layout.navRows !== 1 || layout.overflow > 2 || !box || box.height > 42) {
+          throw new Error(`Unusable Insights layout at ${width}×${height}: ${JSON.stringify(layout)}`);
+        }
+        if (await day.getAttribute("aria-pressed") !== "true" || !await page.getByRole("button", { name: "Hide session rows" }).isVisible()) {
+          throw new Error("Resizing cleared the selected time span or closed the session rows.");
+        }
+      }
+
+      await page.goto(BASE + "/#/routers");
+      const router = page.locator(".split .item").first();
+      await router.click();
+      const field = page.locator(".split .form-grid input:not([type=checkbox])").first();
+      await field.fill("resize-draft");
+      for (const [width, height] of sizes) {
+        await resize(width, height);
+        const bounds = await page.locator(".split").evaluate((split) => {
+          const [list, editor] = split.children;
+          return { listEnd: list.getBoundingClientRect().right, editorStart: editor.getBoundingClientRect().left };
+        });
+        if (bounds.listEnd >= bounds.editorStart || (await field.inputValue()) !== "resize-draft") {
+          throw new Error(`Router editor moved below its list or lost its draft at ${width}×${height}.`);
+        }
+      }
+      const menu = page.getByRole("button", { name: "Proxy", exact: true });
+      await menu.click();
+      const panel = page.locator(".menu-links:not([hidden])");
+      await resize(850, 530);
+      const bounds = await panel.boundingBox();
+      if (!bounds || bounds.x < 0 || bounds.x + bounds.width > 850 || bounds.y + bounds.height > 530) {
+        throw new Error("The open Proxy menu does not fit in a short desktop window.");
+      }
+      await page.keyboard.press("Escape");
+      if (await menu.getAttribute("aria-expanded") !== "false") throw new Error("Escape did not close the Proxy menu.");
+    } finally {
+      await page.setViewportSize({ width: 1440, height: 900 });
+    }
   });
 
   await check(name + " pauses telemetry when the document is hidden", async () => {
@@ -294,7 +356,14 @@ async function deep(browserType, name) {
     await wizard.getByText(/Start with a letter/).waitFor();
     await wizard.locator(".step[aria-current][data-state=invalid]").waitFor();
     await wizard.getByLabel("Pipeline name").fill("pwpipe");
+    await wizard.locator('.step-link[data-state="handoff"] .step-pulse').waitFor({ state: "attached" });
     await wizard.getByRole("button", { name: "Continue" }).click();
+    const folderHelp = wizard.getByRole("button", { name: "Help choosing a folder" });
+    await folderHelp.focus();
+    await wizard.getByRole("tooltip").getByText(/checks and selects/).waitFor();
+    await folderHelp.press("Escape");
+    const continueBox = await wizard.getByRole("button", { name: "Continue" }).boundingBox();
+    if (!continueBox || continueBox.y + continueBox.height > 900) throw new Error("Source step moves Continue below the desktop viewport.");
     const path = wizard.getByRole("textbox", { name: "Folder path", exact: true });
     await path.fill(join(work, "missing"));
     await path.press("Enter");
@@ -321,10 +390,12 @@ async function deep(browserType, name) {
     await editor.getByRole("button", { name: "Workflow", exact: true }).click();
     await editor.getByRole("button", { name: "Run workflow" }).click();
     await page.getByRole("button", { name: "Approve hold" }).waitFor({ timeout: 20000 });
+    await page.locator(".pipeline-run .chip.holding").getByText("Awaiting approval").waitFor();
     const logResponse = page.waitForResponse((response) => response.url().includes("/jobs/test/log"), { timeout: 15000 });
     await page.locator("button.job").filter({ hasText: /^test/ }).click();
     const logBody = await (await logResponse).json();
     if (!/checkout|test/.test(logBody.log || "")) throw new Error(JSON.stringify(logBody).slice(0, 240));
+    if (await page.locator(".pipeline-run .workflow-signal").count()) throw new Error("A selected idle edge appeared to be running.");
     page.once("dialog", (dialog) => dialog.accept());
     await page.getByRole("button", { name: "Approve hold" }).click();
     await page.waitForFunction(() => {
@@ -374,13 +445,15 @@ async function deep(browserType, name) {
 
   await check(`${name} project and site round-trip`, async () => {
     await page.goto(`${BASE}/#/projects`);
-    const form = page.locator("form.row");
+    const form = page.locator("form", { has: page.getByRole("textbox", { name: "Project name", exact: true }) });
     await form.getByPlaceholder("name").fill("pwproj");
-    await form.getByPlaceholder("what this group is").fill("playwright");
+    await form.getByRole("textbox", { name: "Project description" }).fill("playwright");
     await form.getByRole("button", { name: "Create" }).click();
     await page.getByRole("heading", { name: "pwproj" }).waitFor();
     page.once("dialog", (dialog) => dialog.accept());
-    await page.locator("article", { has: page.getByRole("heading", { name: "pwproj" }) }).getByRole("button", { name: "Delete" }).click();
+    const row = page.locator("article", { has: page.getByRole("heading", { name: "pwproj" }) });
+    await row.locator("summary[aria-label='More project actions']").click();
+    await row.getByRole("button", { name: "Delete", exact: true }).click();
     await page.getByRole("heading", { name: "pwproj" }).waitFor({ state: "detached" });
 
     await page.goto(`${BASE}/#/sites`);
@@ -434,9 +507,12 @@ async function deep(browserType, name) {
     await page.goto(`${BASE}/#/pipelines`);
     page.once("dialog", (dialog) => dialog.accept());
     const card = page.locator("article.card", { hasText: "pwpipe" });
-    if (await card.count()) {
-      await card.getByRole("button", { name: "Delete" }).click();
-      await page.getByRole("heading", { name: "pwpipe" }).waitFor({ state: "detached" });
+    await card.waitFor();
+    await card.getByRole("button", { name: "Delete", exact: true }).click();
+    await card.waitFor({ state: "detached" });
+    const response = await page.request.get(BASE + "/api/pipelines");
+    if (!response.ok() || (await response.json()).some((pipeline) => pipeline.name === "pwpipe")) {
+      throw new Error("Fixture pipeline still exists after cleanup.");
     }
   });
 

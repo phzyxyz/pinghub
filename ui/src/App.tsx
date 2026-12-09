@@ -17,6 +17,7 @@ import { FilesPage } from "./pages/Files";
 import { ImagesPage } from "./pages/Images";
 import { SystemPage } from "./pages/System";
 import { useLiveEvents } from "./live";
+import { Icon, IconButton } from "./icons";
 import { ProjectsPage } from "./pages/Projects";
 import { QuotasPage } from "./pages/Quotas";
 import { SitesPage } from "./pages/Sites";
@@ -154,7 +155,7 @@ export function App() {
           {pipelines && SHIP.map(navigationLink)}
         </nav>
         <div className="console-controls"><ThemeSwitch />
-          <button className="btn ghost" type="button" title={user} onClick={() => api.logout().then(() => setAuthed(false))}>Sign out</button>
+          <IconButton className="sign-out" icon="signOut" label="Sign out" title={"Sign out " + user} onClick={() => api.logout().then(() => setAuthed(false))} />
         </div>
       </header>
       <nav className="console-tools" aria-label="Management" ref={management}
@@ -172,7 +173,7 @@ export function App() {
           return <div key={name} className="menu-group">
             <button type="button" ref={open ? groupTrigger : undefined} className="menu-trigger" data-current={current}
               aria-expanded={open} aria-controls={id} onClick={() => setNavGroup(open ? "" : name)}>
-              {name}<span aria-hidden="true" />
+              {name}<Icon name="down" />
             </button>
             <div className="menu-links" id={id} hidden={!open} onClick={() => setNavGroup("")}>
               {items.map(navigationLink)}
@@ -223,9 +224,9 @@ function ThemeSwitch() {
     setTheme(next);
   };
   return (
-    <div className="themes">
-      <button type="button" className={theme === "clean" ? "on" : ""} aria-pressed={theme === "clean"} onClick={() => pick("clean")}>Light</button>
-      <button type="button" className={theme === "aurora" ? "on" : ""} aria-pressed={theme === "aurora"} onClick={() => pick("aurora")}>Dark</button>
+    <div className="theme-tools" role="group" aria-label="Color theme">
+      <IconButton icon="sun" label="Light" aria-pressed={theme === "clean"} onClick={() => pick("clean")} />
+      <IconButton icon="moon" label="Dark" aria-pressed={theme === "aurora"} onClick={() => pick("aurora")} />
     </div>
   );
 }
@@ -261,7 +262,7 @@ function Topology({ config }: { config?: PingConfig }) {
   if (!config) return <p className="sub">Loading the map…</p>;
   return (
     <>
-      <header className="top"><div><h1>Topology</h1><p className="lede">Entrypoints feed routers. Routers pick a service. Services own the upstreams.</p></div></header>
+      <header className="top"><div><h1>Topology</h1></div></header>
       <div className="topology-flow">
         <article className="card">
           <h2>Entrypoints</h2>
@@ -317,7 +318,7 @@ function Entrypoints({ view, setView }: { view: ConfigView | null; setView: (vie
     api.putEntrypoint(name, draft).then(setView).catch((reason: Error) => setError(reason.message));
   };
   return (
-    <Editor title="Entrypoints" lede="A listener. Changing the address applies with the config: new connections move, and a request that is already open finishes. A byte tunnel copies the raw connection to a local database. PROXY protocol is accepted only from the networks you list." names={names} selected={selected} onSelect={setSelected} onCreate={() => { setSelected(""); setName("web"); setDraft({ address: "127.0.0.1:8080", tcp: null, proxyProtocol: null, http: { maxBodyBytes: 32 * 1024 * 1024, tls: null, redirections: null } }); }}>
+    <Editor title="Entrypoints" lede="HTTP, HTTPS, and TCP listeners." names={names} selected={selected} onSelect={setSelected} onCreate={() => { setSelected(""); setName("web"); setDraft({ address: "127.0.0.1:8080", tcp: null, proxyProtocol: null, http: { maxBodyBytes: 32 * 1024 * 1024, tls: null, redirections: null } }); }}>
       {error && <p className="error" role="alert">{error}</p>}
       <div className="form-grid">
         <label><span>Name</span><input value={name} onChange={(event) => setName(event.target.value)} /></label>
@@ -364,7 +365,7 @@ function Routers({ view, setView }: { view: ConfigView | null; setView: (view: C
   return (
     <div className="cluster">
     <ExplainBox entries={Object.keys(config.entryPoints)} />
-    <Editor title="Routers" lede="The first matching rule wins. Host length and an exact path raise the score. Try a request below when a call 404s and you cannot see why." names={names} selected={selected} detail={config.http.routers[selected]?.rule} onSelect={setSelected} onCreate={() => { setSelected(""); setName("app"); setDraft(blank()); }}>
+    <Editor title="Routers" lede="Match requests to upstream services." names={names} selected={selected} detail={config.http.routers[selected]?.rule} onSelect={setSelected} onCreate={() => { setSelected(""); setName("app"); setDraft(blank()); }}>
       {error && <p className="error" role="alert">{error}</p>}
       {draft && (
         <>
@@ -485,7 +486,7 @@ function Services({ view, setView }: { view: ConfigView | null; setView: (view: 
   });
   const lb = draft?.loadBalancer;
   return (
-    <Editor title="Services" lede="Round robin, least connections, server weights, cookie, random, address hash, or first. Split across services sends a share of requests to each named service. A pin header forces one of them. Five connection failures open a 15 second circuit." names={names} selected={selected} onSelect={setSelected} onCreate={() => { setSelected(""); setName("app"); setDraft(blank()); }}>
+    <Editor title="Services" lede="Upstream pools and load balancing." names={names} selected={selected} onSelect={setSelected} onCreate={() => { setSelected(""); setName("app"); setDraft(blank()); }}>
       {error && <p className="error" role="alert">{error}</p>}
       {draft && lb && (
         <div className="cluster">
@@ -631,7 +632,7 @@ function Middlewares({ view, setView }: { view: ConfigView | null; setView: (vie
   if (!config) return null;
   const kind = draft ? Object.keys(draft)[0] : "compress";
   return (
-    <Editor title="Middlewares" lede="Ordered steps. A chain expands in place. Passwords and API keys come back redacted. Put a rate limit before a response cache if cache hits should count." names={names} selected={selected} detail={selected ? Object.keys(config.http.middlewares[selected] ?? {})[0] : undefined} onSelect={setSelected} onCreate={() => { setSelected(""); setName("secure"); setDraft(blankMiddleware("headers")); }}>
+    <Editor title="Middlewares" lede="Ordered request and response policies." names={names} selected={selected} detail={selected ? Object.keys(config.http.middlewares[selected] ?? {})[0] : undefined} onSelect={setSelected} onCreate={() => { setSelected(""); setName("secure"); setDraft(blankMiddleware("headers")); }}>
       {error && <p className="error" role="alert">{error}</p>}
       {draft && (
         <>
@@ -722,8 +723,8 @@ function SelectionList({ label, options, selected, onChange, ordered }: {
         <label className="check"><input type="checkbox" checked={index !== -1} onChange={(event) => onChange(event.target.checked
           ? [...selected, item] : selected.filter((value) => value !== item))} />{item}</label>
         {ordered && index !== -1 && <div className="selection-order">
-          <button type="button" aria-label={"Move " + item + " earlier"} disabled={index === 0} onClick={() => move(index, -1)}>↑</button>
-          <button type="button" aria-label={"Move " + item + " later"} disabled={index === selected.length - 1} onClick={() => move(index, 1)}>↓</button>
+          <IconButton icon="arrowUp" label={"Move " + item + " earlier"} disabled={index === 0} onClick={() => move(index, -1)} />
+          <IconButton icon="down" label={"Move " + item + " later"} disabled={index === selected.length - 1} onClick={() => move(index, 1)} />
         </div>}
       </li>;
     })}</ul> : <p className="hint">None configured.</p>}
@@ -746,7 +747,7 @@ function Certificates() {
   return (
     <>
       <header className="top">
-        <div><h1>Certificates</h1><p className="lede">Public names get a free Let’s Encrypt certificate. Names that stay off the public internet are signed by the local CA. A certificate you already have is used as-is and is not renewed.</p></div>
+        <div><h1>Certificates</h1><p className="lede">Managed TLS and uploaded certificates.</p></div>
         <a className="btn ghost" href="/api/ca">Download CA</a>
       </header>
       {error && <p className="error" role="alert">{error}</p>}
@@ -815,20 +816,20 @@ function Logs() {
   return (
     <>
       <header className="top">
-        <div><h1>Logs</h1><p className="lede">Access events from this process. The tail holds 200 lines.</p></div>
-        <button className="btn ghost" onClick={() => setPaused((value) => !value)}>{paused ? "Resume" : "Pause"}</button>
+        <div><h1>Logs</h1><p className="lede">Last 200 access events.</p></div>
+        <IconButton icon={paused ? "play" : "pause"} label={paused ? "Resume" : "Pause"} aria-pressed={paused} onClick={() => setPaused((value) => !value)} />
       </header>
       <div className="log-filters">
         <label><span>Search requests</span><input type="search" value={query} onChange={(event) => setQuery(event.target.value)} /></label>
         <label><span>Status</span><select value={status} onChange={(event) => setStatus(event.target.value)}>
           <option value="">All statuses</option><option value="2">2xx</option><option value="3">3xx</option><option value="4">4xx</option><option value="5">5xx</option>
         </select></label>
-        <button className="btn ghost" type="button" disabled={!lines.length} onClick={() => setLines([])}>Clear view</button>
+        <IconButton icon="trash" label="Clear view" disabled={!lines.length} onClick={() => setLines([])} />
       </div>
       <div className="log" aria-label="Access log" tabIndex={0}>
         {matches.map(({ key, line }) => (
           <div key={key} className={line.status >= 500 ? "st5" : line.status >= 400 ? "st4" : line.status >= 300 ? "st3" : "st2"}>
-            {new Date(line.atUnixMs).toLocaleTimeString()} {line.requestId} {line.status} {line.durationMs}ms {line.method} {line.host}{line.path} {line.router} {line.upstream} {line.clientIp} <button className="btn ghost" type="button" onClick={() => { sessionStorage.setItem("pinghub-explain", JSON.stringify({ method: line.method, host: line.host, path: line.path, entryPoint: "" })); window.location.hash = "#/routers"; }}>Why</button>
+            {new Date(line.atUnixMs).toLocaleTimeString()} {line.requestId} {line.status} {line.durationMs}ms {line.method} {line.host}{line.path} {line.router} {line.upstream} {line.clientIp} <IconButton icon="help" label="Why" onClick={() => { sessionStorage.setItem("pinghub-explain", JSON.stringify({ method: line.method, host: line.host, path: line.path, entryPoint: "" })); window.location.hash = "#/routers"; }} />
           </div>
         ))}
         {!matches.length && <div>{lines.length ? "No requests match the filter." : "Waiting for traffic."}</div>}
@@ -856,7 +857,7 @@ function ConfigPage({ view, setView }: { view: ConfigView | null; setView: (view
       <header className="top">
         <div>
           <h1>Config</h1>
-          <p className="lede">Version {view?.version ?? "—"}. YAML and nginx edit the same proxy. Apply replaces the live snapshot. The forms on the other pages edit it too. Basic-auth lines that still say *** keep the stored password.</p>
+          <p className="lede">Version {view?.version ?? "—"}. Apply updates the live proxy. Keep masked passwords as ***.</p>
         </div>
         <div className="themes" role="group" aria-label="Config format">
           <button className={mode === "yaml" ? "on" : ""} aria-pressed={mode === "yaml"} type="button" onClick={() => setMode("yaml")}>YAML</button>

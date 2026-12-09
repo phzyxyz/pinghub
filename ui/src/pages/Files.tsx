@@ -1,3 +1,4 @@
+import { IconButton } from "../icons";
 import { useEffect, useState } from "react";
 import { api, type FileCdnView } from "../api";
 import { formatBytes } from "../charts";
@@ -30,7 +31,7 @@ export function FilesPage() {
       <header className="top">
         <div>
           <h1>File CDN</h1>
-          <p className="lede">Each file CDN belongs to a project. It stores many paths, keeps the previous version when you replace a file, and can require a signed link.</p>
+          <p className="lede">Versioned files and signed links.</p>
         </div>
       </header>
       {error && <p className="error" role="alert">{error}</p>}
@@ -98,7 +99,7 @@ function FileDesk({ cdn, base, onBack, onReload, onError }: { cdn: FileCdnView; 
             <p className="hint">project {cdn.project} · {cdn.assets.length} files · {cdn.hits} downloads · {formatBytes(cdn.bytesOut)} · {cdn.private ? "private" : "public"}</p>
           </div>
           <div className="actions">
-            <button className="btn ghost" type="button" onClick={onBack}>All CDNs</button>
+            <IconButton icon="back" label="All CDNs" onClick={onBack} />
             <button className="btn danger" type="button" onClick={() => { if (window.confirm(`Delete file CDN ${cdn.name}?`)) api.deleteFileCdn(cdn.name).then(() => { onBack(); onReload(); }).catch((reason: Error) => onError(reason.message)); }}>Delete</button>
           </div>
         </div>
@@ -125,7 +126,7 @@ function FileDesk({ cdn, base, onBack, onReload, onError }: { cdn: FileCdnView; 
                 <p className="mono">{asset.sha256.slice(0, 16)} · {url}</p>
               </div>
               <div className="actions">
-                <button className="btn ghost" type="button" onClick={() => void copy(asset.path, url)}>{copied === asset.path ? "Copied" : "Copy"}</button>
+                <IconButton icon={copied === asset.path ? "check" : "copy"} label={copied === asset.path ? "Copied" : "Copy"} onClick={() => void copy(asset.path, url)} />
                 <button className="btn ghost" type="button" onClick={() => api.signCdnFile(cdn.name, asset.path, 3600).then((body) => navigator.clipboard.writeText(body.url)).catch((reason: Error) => onError(reason.message))}>Sign 1h</button>
                 <button className="btn danger" type="button" onClick={() => { if (window.confirm(`Delete ${asset.path}?`)) api.deleteCdnFile(cdn.name, asset.path).then(onReload).catch((reason: Error) => onError(reason.message)); }}>Delete</button>
               </div>

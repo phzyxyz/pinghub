@@ -201,13 +201,15 @@ await check("an uploaded site is served on the hosting port", async () => {
 const project = `${MARK}proj`;
 await check("a project can be created and removed from the console", async () => {
   await page.goto(`${BASE}/#/projects`);
-  const form = page.locator("form.row");
+  const form = page.locator("form", { has: page.getByRole("textbox", { name: "Project name", exact: true }) });
   await form.getByPlaceholder("name").fill(project);
-  await form.getByPlaceholder("what this group is").fill("end to end");
+  await form.getByRole("textbox", { name: "Project description" }).fill("end to end");
   await form.getByRole("button", { name: "Create" }).click();
   await page.getByRole("heading", { name: project }).waitFor();
   page.once("dialog", (dialog) => dialog.accept());
-  await page.locator("article", { has: page.getByRole("heading", { name: project }) }).getByRole("button", { name: "Delete" }).click();
+  const row = page.locator("article", { has: page.getByRole("heading", { name: project }) });
+  await row.locator("summary[aria-label='More project actions']").click();
+  await row.getByRole("button", { name: "Delete", exact: true }).click();
   await page.getByRole("heading", { name: project }).waitFor({ state: "detached" });
 });
 

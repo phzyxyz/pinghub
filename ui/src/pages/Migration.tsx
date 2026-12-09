@@ -1,3 +1,4 @@
+import { Icon, IconButton } from "../icons";
 import { useState, type FormEvent } from "react";
 import { send } from "../api";
 import { useLive } from "../live";
@@ -104,10 +105,10 @@ export function MigrationPage() {
 
   return <>
     <header className="top">
-      <div><h1>Migration</h1><p className="lede">Import a proxy, review listener ownership, and verify the cutover.</p></div>
+      <div><h1>Migration</h1><p className="lede">Import a proxy and verify the cutover.</p></div>
       <div className="job-actions">
-        {(selected || form) && <button className="btn ghost" onClick={() => { select(undefined); setForm(false); setError(""); }}>History</button>}
-        {!form && <button className="btn" onClick={openNew}>New migration</button>}
+        {(selected || form) && <IconButton icon="history" label="History" onClick={() => { select(undefined); setForm(false); setError(""); }} />}
+        {!form && <button className="btn" onClick={openNew}><Icon name="add" /> New migration</button>}
       </div>
     </header>
     {error && <p className="error" role="alert">{error}</p>}
@@ -145,9 +146,9 @@ export function MigrationPage() {
             <option value="">HTTP</option><option value="sse">SSE</option><option value="websocket">WebSocket</option>
           </select></label>
           {item.status >= 300 && item.status < 400 && <label><span>Redirect location</span><input value={item.location || ""} required onChange={(e) => updateProbe(index, { location: e.target.value })} /></label>}
-          <button className="btn ghost" type="button" onClick={() => setProbes(probes.filter((_, i) => i !== index))}>Remove probe</button>
+          <IconButton icon="trash" label="Remove probe" onClick={() => setProbes(probes.filter((_, i) => i !== index))} />
         </div>)}
-        <button className="btn ghost" type="button" disabled={probes.length === 64} onClick={() => setProbes([...probes, { listener: "listen-1", host: "", path: "/", status: 200 }])}>Add probe</button>
+        <button className="btn ghost" type="button" disabled={probes.length === 64} onClick={() => setProbes([...probes, { listener: "listen-1", host: "", path: "/", status: 200 }])}><Icon name="add" /> Add probe</button>
       </fieldset>
       <button className="btn" disabled={busy}>{busy ? "Discovering…" : "Preview migration"}</button>
     </form> : selected ? <section className="job-layout">
@@ -173,7 +174,7 @@ export function MigrationPage() {
         </details>}
         {(["reviewing", "failed", "blocked", "cancelled"].includes(selected.phase) || selected.export) && <div className="job-actions">
           {["reviewing", "failed", "blocked", "cancelled"].includes(selected.phase) && <button className="btn ghost" type="button" onClick={revise}>Revise preview</button>}
-          {selected.export && <button className="btn ghost" type="button" onClick={() => download("pinghub-import.yaml", selected.export!)}>Export YAML</button>}
+          {selected.export && <IconButton icon="download" label="Export YAML" onClick={() => download("pinghub-import.yaml", selected.export!)} />}
         </div>}
         {(selected.phase === "reviewing" || selected.phase === "staging") && <div className="job-actions">
           {selected.phase === "reviewing" && <>

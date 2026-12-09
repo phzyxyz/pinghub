@@ -1,3 +1,4 @@
+import { IconButton } from "../icons";
 import { useState } from "react";
 import { send } from "../api";
 import { formatBytes } from "../charts";
@@ -50,7 +51,7 @@ export function WorkloadsPage() {
     <header className="top"><div>
       <h1>{current ? current.name : "Workloads"}</h1>
       <p className="lede">{current ? current.group + " · " + LABELS[current.profile] : "Routes, processes, deployments, and tunnels"}</p>
-    </div>{current && <button className="btn ghost" onClick={() => { setCurrent(undefined); setDetail(undefined); }}>All workloads</button>}</header>
+    </div>{current && <IconButton icon="back" label="All workloads" onClick={() => { setCurrent(undefined); setDetail(undefined); }} />}</header>
     {error && <p className="error" role="alert">{error}</p>}
     {current ? detail ? <WorkloadDetail detail={detail} /> : <p className="sub" role="status">Reading workload metrics…</p> :
       <article className="card">
@@ -129,7 +130,7 @@ function WorkloadDetail({ detail }: { detail: Detail }) {
       </table> : <p className="sub">No active sessions.</p>}
     </article>}
     {detail.inspector && <article className="card">
-      <div className="job-heading"><h2>Recent requests</h2><button className="btn ghost" onClick={() => void inspect()}>{requests ? "Refresh requests" : "Inspect requests"}</button></div>
+      <div className="job-heading"><h2>Recent requests</h2><IconButton icon={requests ? "refresh" : "log"} label={requests ? "Refresh requests" : "Inspect requests"} onClick={() => void inspect()} /></div>
       {requestError && <p className="error" role="alert">{requestError}</p>}
       {requests && (requests.length ? <table><thead><tr><th>Time</th><th>Route</th><th>Protocol</th><th>Status</th><th>Duration</th><th>Out</th></tr></thead>
         <tbody>{requests.map((event, index) => <tr key={event.atMs + "-" + index}><td>{new Date(event.atMs).toLocaleTimeString()}</td><td>{event.route}</td><td>{event.protocol}</td><td>{event.status}</td><td>{event.durationMs} ms</td><td>{formatBytes(event.bytesOut)}</td></tr>)}</tbody>

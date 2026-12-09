@@ -21,7 +21,7 @@ export function StoragePage() {
 
   return (
     <>
-      <header className="top"><div><h1>Storage</h1><p className="lede">Buckets and objects on this machine. The same files answer a small S3 API: list, put, get, head, and delete, with a bearer token or Signature Version 4.</p></div></header>
+      <header className="top"><div><h1>Storage</h1><p className="lede">Local buckets with S3-compatible access.</p></div></header>
       {error && <p className="error" role="alert">{error}</p>}
       <div className="cluster">
         <article className="sheet">

@@ -1,3 +1,4 @@
+import { IconButton } from "../icons";
 import { useEffect, useMemo, useState } from "react";
 import { api, type ImageCdnView } from "../api";
 import { formatBytes } from "../charts";
@@ -29,7 +30,7 @@ export function ImagesPage() {
       <header className="top">
         <div>
           <h1>Image CDN</h1>
-          <p className="lede">Each image CDN belongs to a project. It holds a library of originals, named presets, a disk cache, and signed or public URLs.</p>
+          <p className="lede">Original images, presets, and cache.</p>
         </div>
       </header>
       {error && <p className="error" role="alert">{error}</p>}
@@ -101,7 +102,7 @@ function CdnDesk({ cdn, base, onBack, onReload, onError }: { cdn: ImageCdnView; 
             <p className="hint">project {cdn.project} · {cdn.assets.length} originals · cache {hitRate} · {cdn.cacheFiles} cached renders · {formatBytes(cdn.bytesOut)} out</p>
           </div>
           <div className="actions">
-            <button className="btn ghost" type="button" onClick={onBack}>All CDNs</button>
+            <IconButton icon="back" label="All CDNs" onClick={onBack} />
             <button className="btn ghost" type="button" onClick={() => api.purgeCdnImages(cdn.name).then(onReload).catch((reason: Error) => onError(reason.message))}>Purge cache</button>
             <button className="btn danger" type="button" onClick={() => { if (window.confirm(`Delete image CDN ${cdn.name}?`)) api.deleteImageCdn(cdn.name).then(() => { onBack(); onReload(); }).catch((reason: Error) => onError(reason.message)); }}>Delete</button>
           </div>
@@ -141,7 +142,7 @@ function CdnDesk({ cdn, base, onBack, onReload, onError }: { cdn: ImageCdnView; 
                 <p className="mono">{url}</p>
               </div>
               <div className="actions">
-                <button className="btn ghost" type="button" onClick={() => void copy(asset.path, url)}>{copied === asset.path ? "Copied" : "Copy"}</button>
+                <IconButton icon={copied === asset.path ? "check" : "copy"} label={copied === asset.path ? "Copied" : "Copy"} onClick={() => void copy(asset.path, url)} />
                 <button className="btn ghost" type="button" onClick={() => api.signCdnImage(cdn.name, asset.path, 3600).then((body) => navigator.clipboard.writeText(body.url)).catch((reason: Error) => onError(reason.message))}>Sign 1h</button>
                 <button className="btn ghost" type="button" onClick={() => api.purgeCdnImages(cdn.name, asset.path).then(onReload).catch((reason: Error) => onError(reason.message))}>Purge</button>
                 <button className="btn danger" type="button" onClick={() => { if (window.confirm(`Delete ${asset.path}?`)) api.deleteCdnImage(cdn.name, asset.path).then(onReload).catch((reason: Error) => onError(reason.message)); }}>Delete</button>

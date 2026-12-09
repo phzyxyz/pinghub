@@ -13,7 +13,7 @@ export function QuotasPage() {
 
   return (
     <>
-      <header className="top"><div><h1>Quotas</h1><p className="lede">A project cap covers its processes and its hosted files. Ceiling refuses new work. Hard also stops a process that crosses memory or CPU. Zero means no cap.</p></div></header>
+      <header className="top"><div><h1>Quotas</h1><p className="lede">Resource limits by project. Zero is unlimited.</p></div></header>
       {error && <p className="error" role="alert">{error}</p>}
       <div className="cluster">
         <article className="sheet">
@@ -27,6 +27,7 @@ export function QuotasPage() {
                 <option value="ceiling">Ceiling</option>
                 <option value="hard">Hard</option>
               </select>
+              {form.mode === "hard" && <small className="hint">Hard caps can stop processes above CPU or memory limits.</small>}
             </label>
             <label><span>Memory MB</span><input type="number" min={0} value={form.memoryMb} onChange={(event) => setForm({ ...form, memoryMb: Number(event.target.value) })} /></label>
             <label><span>CPU percent</span><input type="number" min={0} value={form.cpuPercent} onChange={(event) => setForm({ ...form, cpuPercent: Number(event.target.value) })} /></label>

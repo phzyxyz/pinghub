@@ -15,7 +15,7 @@ export function SitesPage() {
 
   return (
     <>
-      <header className="top"><div><h1>Sites</h1><p className="lede">Publish a static site. Give it a hostname and Pinghub adds the HTTPS route. Or open it directly at the hosting port under /s/name/.</p></div></header>
+      <header className="top"><div><h1>Sites</h1><p className="lede">Static hosting with optional HTTPS routing.</p></div></header>
       {error && <p className="error" role="alert">{error}</p>}
       <div className="cluster">
         <article className="sheet">

@@ -1,3 +1,4 @@
+import { Icon, IconButton } from "../icons";
 import { useState, type FormEvent } from "react";
 import { send } from "../api";
 import { useLive } from "../live";
@@ -100,8 +101,8 @@ export function DeploymentsPage() {
 
   return <>
     <header className="top">
-      <div><h1>Deployments</h1><p className="lede">{managed ? "Managed engine · " + engineLabel(managed) : "Compose export and existing service connections"}</p></div>
-      {(selected || spec) && <button className="btn ghost" onClick={overview}>Catalog</button>}
+      <div><h1>Deployments</h1><p className="lede">{managed ? "Managed engine · " + engineLabel(managed) : "Export Compose or connect a service."}</p></div>
+      {(selected || spec) && <IconButton icon="back" label="Catalog" onClick={overview} />}
     </header>
     {error && <p className="error" role="alert">{error}</p>}
     {spec && recipe ? <form className="card job-form" onSubmit={save}>
@@ -159,12 +160,12 @@ export function DeploymentsPage() {
           <button className="btn ghost" disabled={busy || ACTIVE.includes(selected.phase) || selected.phase === "recoveryRequired"} onClick={() => edit(selected)}>Edit plan</button>
           {selected.compose && <button className="btn ghost" aria-expanded={showBundle} onClick={() => setShowBundle(!showBundle)}>{showBundle ? "Hide Compose" : "Review Compose"}</button>}
           {!selected.spec.existing && index?.catalog.find((item) => item.id === selected.spec.recipe)?.repository === "" &&
-            <button className="btn ghost" onClick={() => void downloadBuild()}>Download Dockerfile</button>}
+            <IconButton icon="download" label="Download Dockerfile" onClick={() => void downloadBuild()} />}
           {selected.canRollback && <button className="btn ghost" disabled={busy || ACTIVE.includes(selected.phase)} onClick={() => { if (window.confirm(`Restore the previous revision of ${selected.name}?`)) void apply("rollback"); }}>Restore previous revision</button>}
         </div>
         {showBundle && selected.compose && <>
           <pre className="code job-code">{selected.compose}</pre>
-          <button className="btn ghost" onClick={() => download("compose.yaml", selected.compose!)}>Download Compose</button>
+          <button className="btn ghost" onClick={() => download("compose.yaml", selected.compose!)}><Icon name="download" /> Download Compose</button>
         </>}
       </article>
       <article className="card"><h2>Activity</h2><JobTimeline steps={selected.events.map((event) => ({
@@ -182,7 +183,9 @@ export function DeploymentsPage() {
         {(["static", "http", "database"] as const).map((type) => <div key={type}>
           <h2>{type === "static" ? "Static sites" : type === "http" ? "Applications" : "Databases"}</h2>
           <div className="recipe-grid">{index.catalog.filter((item) => item.workload === type).map((item) => <button className="recipe" key={item.id} onClick={() => choose(item)}>
-            <strong>{item.title}</strong><span>{item.versions.join(" / ")}<i aria-hidden="true">↗</i></span>
+            <span className="recipe-symbol"><Icon name={type === "database" ? "database" : type === "static" ? "image" : "terminal"} /></span>
+            <span className="recipe-name"><strong>{item.title}</strong><small>{item.versions.join(" / ")}</small></span>
+            <span className="recipe-open"><Icon name="next" /></span>
           </button>)}</div>
         </div>)}
       </section>}

@@ -95,7 +95,7 @@ fn browse(
     if !folder.is_dir() {
         return Err(missing());
     }
-    let (entries, truncated) = subfolders(&folder, MAX_ENTRIES)?;
+    let (entries, truncated) = subfolders(&folder, MAX_ENTRIES, MAX_SCANNED)?;
     let mut breadcrumbs: Vec<_> = folder
         .ancestors()
         .map(|ancestor| DirectoryEntry {
@@ -127,12 +127,16 @@ fn expand_home(value: &str, home: Option<&Path>) -> PathBuf {
 }
 
 /// Names of the subfolders in `folder`, folders only, in case-insensitive order.
-fn subfolders(folder: &Path, limit: usize) -> Result<(Vec<DirectoryEntry>, bool), String> {
+fn subfolders(
+    folder: &Path,
+    limit: usize,
+    scan_limit: usize,
+) -> Result<(Vec<DirectoryEntry>, bool), String> {
     let mut entries = std::fs::read_dir(folder)
         .map_err(|error| format!("{} could not be read: {error}", plain(folder)))?;
     let mut names: Vec<_> = entries
         .by_ref()
-        .take(MAX_SCANNED)
+        .take(scan_limit)
         .flatten()
         .filter(|entry| {
             entry
@@ -261,13 +265,53 @@ mod tests {
         for index in 0..5 {
             std::fs::create_dir_all(root.join(format!("folder-{index}"))).unwrap();
         }
-        let (entries, truncated) = subfolders(&root, 3).unwrap();
+        let (entries, truncated) = subfolders(&root, 3, MAX_SCANNED).unwrap();
         assert_eq!(entries.len(), 3);
         assert!(truncated);
-        let (entries, truncated) = subfolders(&root, MAX_ENTRIES).unwrap();
+        let (entries, truncated) = subfolders(&root, MAX_ENTRIES, MAX_SCANNED).unwrap();
         assert_eq!(entries.len(), 5);
         assert!(!truncated);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn breadcrumbs_run_from_root_through_parent_to_the_selected_folder() {
+        let root = scratch("breadcrumbs");
+        let folder = root.join("apps").join("sample app");
+        std::fs::create_dir_all(&folder).unwrap();
+
+        let view = browse(Some("apps/sample app"), Some(&root), None).unwrap();
+        let canonical = folder.canonicalize().unwrap();
+        assert_eq!(
+            view.breadcrumbs.first().unwrap().path,
+            plain(canonical.ancestors().last().unwrap())
+        );
+        assert_eq!(view.breadcrumbs.last().unwrap().name, "sample app");
+        assert_eq!(view.breadcrumbs.last().unwrap().path, view.path);
+        assert_eq!(
+            view.breadcrumbs[view.breadcrumbs.len() - 2].path,
+            view.parent.unwrap()
+        );
+
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn scan_budget_marks_the_listing_incomplete_even_below_the_output_cap() {
+        let root = scratch("scan");
+        for index in 0..7 {
+            std::fs::create_dir(root.join(format!("folder-{index}"))).unwrap();
+        }
+
+        let (entries, truncated) = subfolders(&root, MAX_ENTRIES, 3).unwrap();
+        assert_eq!(entries.len(), 3);
+        assert!(truncated);
+
+        let (entries, truncated) = subfolders(&root, MAX_ENTRIES, 7).unwrap();
+        assert_eq!(entries.len(), 7);
+        assert!(!truncated);
+
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

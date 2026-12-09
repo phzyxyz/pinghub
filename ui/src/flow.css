@@ -468,3 +468,24 @@
 .context-form textarea { min-height: 64px; }
 .pipeline-page input[aria-invalid="true"], .pipeline-page select[aria-invalid="true"] { border-color: var(--flow-red); }
 @media (max-width: 620px) { .context-form { grid-template-columns: minmax(0, 1fr); } }
+
+.step-link[data-state="handoff"] { color: var(--flow-green); }
+.step-link[data-state="handoff"] .step-pulse {
+  display: initial;
+  stroke-width: 3;
+  stroke-linecap: round;
+  stroke-dasharray: 14 86;
+  animation: signal-flow 760ms ease-out 1 both;
+}
+.wizard-body > .wizard-note { max-width: none; margin: 9px 0 0; }
+.picker-caption { display: flex; gap: 6px; align-items: center; padding: 5px 10px 3px; }
+.picker-caption .picker-label { margin: 0; }
+.context-form input, .context-form textarea { display: block; }
+.pipeline-page .chip.holding { color: var(--flow-active); border-color: color-mix(in srgb, var(--flow-active) 50%, var(--line)); }
+@media (max-width: 430px) {
+  .step-label { font-size: .84rem; }
+  .step-detail { font-size: .78rem; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .step-link[data-state="handoff"] .step-pulse { animation: none; }
+}

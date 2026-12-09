@@ -1,6 +1,6 @@
 import { useEffect, useId, useRef, useState, type FormEvent } from "react";
 import { api, type PipelineDefinition, type PipelineStep } from "../api";
-import { Icon } from "../flow";
+import { Icon } from "../icons";
 import { stepDetails, WorkflowGraph } from "./WorkflowGraph";
 
 export function PipelineEditor({ name, onSaved, onClose, onRun }: {

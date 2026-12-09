@@ -1,7 +1,7 @@
 import { useLive } from "../live";
 import { useEffect, useRef, useState } from "react";
 import { api, type ContextView, type PipelineRun, type PipelineSummary, type RunSummary } from "../api";
-import { Icon } from "../flow";
+import { Icon, IconButton } from "../icons";
 import { PipelineEditor } from "./PipelineEditor";
 import { runLabel, WorkflowGraph } from "./WorkflowGraph";
 import "../flow.css";
@@ -110,15 +110,19 @@ export function PipelinesPage() {
   const current = runId && run?.id === runId ? run : null;
   const activeRun = current?.status === "queued" || current?.status === "running";
   const selectedJob = current?.jobs.find((item) => item.name === job);
+  const jobs = current?.jobs ?? [];
+  const statuses = new Map(jobs.map((item) => [item.name, item.status]));
+  const needsApproval = current?.status === "running" && jobs.some((item) => item.status === "holding")
+    && !jobs.some((item) => item.status === "running" || (item.status === "queued" &&
+      (item.requires ?? []).every((name) => ["success", "skipped"].includes(statuses.get(name) ?? ""))));
 
   return (
     <div className="pipeline-page">
       <header className="top">
         <div>
           <h1>Pipelines</h1>
-          <p className="lede">Build, test, and deploy on this host.</p>
         </div>
-        {!creating && <button ref={addButton} className="btn" type="button" onClick={() => setCreating(true)}>New pipeline</button>}
+        {!creating && <button ref={addButton} className="btn" type="button" onClick={() => setCreating(true)}><Icon name="add" /> New pipeline</button>}
       </header>
       {error && <p className="error" role="alert">{error}</p>}
       <div className="cluster">
@@ -139,14 +143,14 @@ export function PipelinesPage() {
             <article key={pipeline.name} className="card pipeline-card" data-selected={selected === pipeline.name}>
               <header className="row">
                 <h2>{pipeline.name}</h2>
-                <span className={`chip ${pipeline.latest?.status ?? "none"}`}>{pipeline.latest ? runLabel(pipeline.latest.status) : "Never run"}</span>
+                <span className={`chip ${pipeline.latest?.status ?? "none"}`}>{pipeline.latest ? runListLabel(pipeline.latest.status) : "Never run"}</span>
               </header>
               <p className="pipeline-origin"><Icon name={pipeline.source === "git" ? "branch" : "folder"} /><code>{pipeline.detail}</code></p>
               <div className="actions">
-                <button className="btn" type="button" disabled={creating || !!pending} onClick={() => void startRun(pipeline.name)}>{pending === pipeline.name ? "Starting…" : "Run"}</button>
-                <button className="btn ghost" type="button" disabled={creating} onClick={() => open(pipeline.name)}>Edit</button>
-                {pipeline.latest && <button className="btn ghost" type="button" disabled={creating}
-                  onClick={() => showRun(pipeline.name, pipeline.latest!.id)}>Latest run</button>}
+                <button className="btn" type="button" disabled={creating || !!pending} onClick={() => void startRun(pipeline.name)}><Icon name="play" />{pending === pipeline.name ? "Starting…" : "Run"}</button>
+                <IconButton icon="edit" label="Edit" disabled={creating} onClick={() => open(pipeline.name)} />
+                {pipeline.latest && <IconButton icon="history" label="Latest run" disabled={creating}
+                  onClick={() => showRun(pipeline.name, pipeline.latest!.id)} />}
                 <button className="btn danger" type="button" disabled={creating} onClick={() => {
                   if (window.confirm(`Delete pipeline ${pipeline.name}?`)) act(api.deletePipeline(pipeline.name).then(() => {
                     if (selected === pipeline.name) open("");
@@ -166,13 +170,13 @@ export function PipelinesPage() {
             <div>
               <p className="pipeline-kicker">{selected}</p>
               <h2 ref={runHeading} tabIndex={-1}>{runId}</h2>
-              {current && <span className={`chip ${current.status}`} data-status={current.status}>{runLabel(current.status)}</span>}
+              {current && <span className={`chip ${needsApproval ? "holding" : current.status}`} data-status={current.status}>{needsApproval ? "Awaiting approval" : runLabel(current.status)}</span>}
               {current?.branch && <span className="run-branch"><Icon name="branch" />{current.branch}</span>}
             </div>
-            <button type="button" className="btn ghost" onClick={() => open(selected)}>Workflow</button>
+            <button type="button" className="btn ghost" onClick={() => open(selected)}><Icon name="back" /> Workflow</button>
           </header>
           {history.length > 1 && <label className="run-history"><span>Run history</span><select value={runId} onChange={(event) => showRun(selected, event.target.value)}>
-            {history.map((item) => <option key={item.id} value={item.id}>{item.id} · {runLabel(item.status)}</option>)}
+            {history.map((item) => <option key={item.id} value={item.id}>{item.id} · {runListLabel(item.status)}</option>)}
           </select></label>}
           {!current ? <p className="sub" role="status">Loading run…</p> : <>
             <div className="actions">
@@ -239,4 +243,8 @@ export function PipelinesPage() {
       </div>
     </div>
   );
+}
+
+function runListLabel(status: string) {
+  return status === "running" ? "Active" : runLabel(status);
 }

@@ -1,6 +1,7 @@
 import { Fragment, useEffect, useId, useRef, useState, type FormEvent } from "react";
 import { api, type DirectoryView, type PipelineSource, type ProjectView } from "../api";
-import { Choices, Help, Icon, Stepper, type StepState } from "../flow";
+import { Choices, Help, Stepper, type StepState } from "../flow";
+import { Icon, IconButton } from "../icons";
 import { WorkflowGraph } from "./WorkflowGraph";
 
 const STEPS = ["Name", "Source", "Deploy", "Review"] as const;
@@ -58,12 +59,13 @@ export function PipelineWizard({ existing, onClose, onCreated, onOpen }: {
     : !NAME_RULE.test(key) ? NAME_MESSAGE
     : existing.includes(key) ? "A pipeline already uses that name." : "";
   const showNameError = !!nameProblem && (nameAttempted || (nameTouched && !!key));
+  const invalidRepository = !url.trim() || /^-|\s/.test(url.trim());
+  const gitBranch = branch.trim();
+  const invalidBranch = !!gitBranch && (!/^[A-Za-z0-9._/-]{1,200}$/.test(gitBranch) || /^-|\.\./.test(gitBranch));
   const sourceProblem = sourceKind === "path"
-    ? folderError ? "Open a valid path before continuing." : folder ? "" : "Choose a folder to use for this pipeline."
-    : !url.trim() ? "Enter a repository address."
-    : /^-|\s/.test(url.trim()) ? "Use a repository address without spaces."
-    : branch.trim() && (!/^[A-Za-z0-9._/-]{1,200}$/.test(branch.trim()) || /^-|\.\./.test(branch.trim()))
-      ? "Enter a valid branch name." : "";
+    ? folderError ? "Open a valid path before continuing." : folder ? "" : "Choose a folder."
+    : invalidRepository ? "Enter a repository address without spaces."
+    : invalidBranch ? "Enter a valid branch name." : "";
   const deployProblem = deploy && (!project || !service) ? "Choose a project and service." : "";
   const problems = [nameProblem, sourceProblem, deployProblem];
   const warnings = [showNameError, !!sourceProblem && (sourceTouched || folderError), !!deployProblem && deployTouched, !!failure];
@@ -162,7 +164,7 @@ export function PipelineWizard({ existing, onClose, onCreated, onOpen }: {
     <section className="wizard" aria-labelledby={headingId}>
       <header className="wizard-head">
         <h2 id={headingId}>New pipeline</h2>
-        <button type="button" className="icon-btn" aria-label="Close setup" disabled={busy} onClick={onClose}><Icon name="close" /></button>
+        <IconButton icon="close" label="Close setup" disabled={busy} onClick={onClose} />
       </header>
       <Stepper steps={steps} current={created ? -1 : step} onSelect={go} />
       {created ? (
@@ -226,14 +228,26 @@ export function PipelineWizard({ existing, onClose, onCreated, onOpen }: {
                       <label htmlFor={urlInput}>Repository address</label>
                       <Help>The repository each run copies into its own folder.</Help>
                     </div>
-                    <input id={urlInput} aria-invalid={sourceTouched && !!sourceProblem && (!url.trim() || /^-|\s/.test(url.trim()))} aria-describedby={sourceTouched && sourceProblem ? sourceError : undefined} value={url} autoComplete="off" spellCheck={false} placeholder="https://example.com/app.git" onChange={(event) => setUrl(event.target.value)} />
+                    <div className="path-field">
+                      <Icon name="terminal" />
+                      <input id={urlInput} aria-invalid={sourceTouched && invalidRepository}
+                        aria-describedby={sourceTouched && invalidRepository ? sourceError : undefined}
+                        value={url} autoComplete="off" spellCheck={false} placeholder="https://host/team/app.git"
+                        onChange={(event) => setUrl(event.target.value)} />
+                    </div>
                   </div>
                   <div className="field">
                     <div className="field-label">
                       <label htmlFor={branchInput}>Branch</label>
                       <Help>The branch each run checks out. Leave it empty to use main.</Help>
                     </div>
-                    <input id={branchInput} value={branch} autoComplete="off" spellCheck={false} placeholder="main" onChange={(event) => setBranch(event.target.value)} />
+                    <div className="path-field">
+                      <Icon name="branch" />
+                      <input id={branchInput} aria-invalid={sourceTouched && invalidBranch}
+                        aria-describedby={sourceTouched && invalidBranch ? sourceError : undefined}
+                        value={branch} autoComplete="off" spellCheck={false} placeholder="main"
+                        onChange={(event) => setBranch(event.target.value)} />
+                    </div>
                   </div>
                 </div>
               )}
@@ -316,15 +330,14 @@ function DirectoryPicker({ selected, onSelect, onError }: {
   onError: (error: boolean) => void;
 }) {
   const [view, setView] = useState<DirectoryView | null>(null);
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
   const [typed, setTyped] = useState(selected);
-  const [showFolders, setShowFolders] = useState(true);
+  const [showFolders, setShowFolders] = useState(false);
   const input = useId();
   const listing = useId();
   const errorId = useId();
   const active = useRef<AbortController | null>(null);
-  const initialPath = useRef(selected);
   const typedByUser = useRef(false);
 
   async function open(path: string, select = false) {
@@ -349,15 +362,20 @@ function DirectoryPicker({ selected, onSelect, onError }: {
     }
   }
 
-  useEffect(() => {
-    void open(initialPath.current);
-    return () => active.current?.abort();
-  }, []);
+  useEffect(() => () => active.current?.abort(), []);
+
+  function toggleFolders() {
+    if (!showFolders && !view && !loading) void open(selected);
+    setShowFolders(!showFolders);
+  }
 
   const currentIsSelected = !!view && view.path === selected;
   const browse = () => { if (typed.trim()) void open(typed, true); };
   return <div className="picker">
-    <label htmlFor={input} className="picker-label">Folder path</label>
+    <div className="picker-caption">
+      <label htmlFor={input} className="picker-label">Folder path</label>
+      <Help label="Help choosing a folder">Use path checks and selects the address you type. Browse folders opens the host filesystem. Use this folder selects the open folder.</Help>
+    </div>
     <div className="picker-path">
       <div className="path-field">
         <Icon name="folder" />
@@ -374,15 +392,15 @@ function DirectoryPicker({ selected, onSelect, onError }: {
     </div>
     {error && <p className="picker-error" id={errorId} role="alert"><Icon name="alert" />{error}</p>}
     <div className="picker-toolbar">
-      <button type="button" className="btn ghost" aria-expanded={showFolders} aria-controls={listing} onClick={() => setShowFolders(!showFolders)}>
+      <button type="button" className="btn ghost" aria-expanded={showFolders} aria-controls={listing} onClick={toggleFolders}>
         <Icon name="folder" />{showFolders ? "Hide folders" : "Browse folders"}
       </button>
       {selected && <p className="picker-here" role="status"><Icon name="check" /> <span>Selected <code>{selected}</code></span></p>}
     </div>
     <div className="picker-browser" id={listing} hidden={!showFolders} aria-busy={loading}>
       <div className="picker-bar">
-        <button type="button" className="icon-btn" aria-label="Go up one folder" disabled={!view?.parent || loading}
-          onClick={() => { typedByUser.current = false; if (view?.parent) void open(view.parent); }}><Icon name="arrowUp" /></button>
+        <IconButton icon="arrowUp" label="Go up one folder" disabled={!view?.parent || loading}
+          onClick={() => { typedByUser.current = false; if (view?.parent) void open(view.parent); }} />
         <nav className="crumbs" aria-label="Folder breadcrumbs">
           {view?.breadcrumbs.map((crumb, index) => index < view.breadcrumbs.length - 1
             ? <Fragment key={crumb.path}>
@@ -398,7 +416,7 @@ function DirectoryPicker({ selected, onSelect, onError }: {
             <button type="button" disabled={loading} onClick={() => { typedByUser.current = false; void open(entry.path); }}><Icon name="folder" />{entry.name}</button>
           </li>)}
         </ul> : <p className="picker-status">No subfolders.</p>}
-      {view?.truncated && <p className="picker-status">Some folders are hidden. Use a path to open them directly.</p>}
+      {view?.truncated && <p className="picker-status">More folders available by path.</p>}
       <div className="picker-use">
         <button type="button" className="btn ghost" disabled={!view || loading || !!error || currentIsSelected}
           onClick={() => view && onSelect(view.path)}>
