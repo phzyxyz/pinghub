@@ -618,14 +618,14 @@ details.fold summary { cursor: pointer; color: var(--muted); }
 .job-code { max-height: 420px; overflow: auto; padding: 14px; background: var(--panel-2); }
 .recipe-catalog { display: grid; gap: 16px; }
 .recipe-catalog h2 { margin-bottom: 8px; }
-.recipe-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 178px), 1fr)); gap: 6px; }
+.recipe-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 190px), 1fr)); gap: 7px; }
 .recipe {
   display: grid;
   grid-template-columns: auto minmax(0, 1fr) auto;
   align-items: center;
   gap: 8px;
-  min-block-size: 55px;
-  padding: 7px 8px;
+  min-block-size: 64px;
+  padding: 9px 10px;
   text-align: left;
   border: 1px solid var(--line);
   border-radius: 5px;
@@ -634,9 +634,8 @@ details.fold summary { cursor: pointer; color: var(--muted); }
 .recipe:hover { border-color: var(--copper-2); background: var(--panel-2); }
 .recipe-symbol { display: grid; place-items: center; width: 27px; height: 27px; border-radius: 4px; color: var(--copper-2); background: color-mix(in srgb, var(--copper-2) 12%, var(--panel)); }
 .recipe-name { display: grid; min-width: 0; gap: 2px; }
-/* Every title keeps two lines, so the version under it lines up across a row. */
-.recipe-name strong { font-size: .87rem; line-height: 1.2; min-block-size: 2.4em; overflow-wrap: anywhere; }
-.recipe-name small { color: var(--muted); font: .72rem/1.2 var(--mono); overflow-wrap: anywhere; }
+.recipe-name strong { font-size: .87rem; line-height: 1.2; overflow-wrap: anywhere; }
+.recipe-name small { color: var(--muted); font-size: .75rem; line-height: 1.25; overflow-wrap: anywhere; }
 .recipe-open { color: var(--copper-2); font-size: .7rem; }
 
 @media (max-width: 800px) {

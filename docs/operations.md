@@ -66,15 +66,32 @@ Install valid certificates in Pinghub before reviewing an HTTPS migration. Add a
 
 ## Deployments
 
-Use **Deploy a container** for a new application or database. Use **Connect an existing service** to register an HTTP origin or a private database endpoint. The setup remains export-only until the operator sets `PINGHUB_DEPLOYMENT_ENGINE` to the available Docker or Podman Compose provider. Native and containerized Pinghub can use this setting. For containerized Pinghub, explicitly configure access to the host's engine. An operator-approved external `PINGHUB_DEPLOYMENT_NETWORK` allows Pinghub and its application containers to share a network without publishing application ports to the host.
+### AI services and databases
 
-For a managed container installation, make the selected engine client and its Compose provider available inside Pinghub's container. Configure its connection to the host engine, such as `DOCKER_HOST=unix:///var/run/docker.sock` with the Docker socket mounted. Give that access only to a trusted Pinghub instance because the engine can manage the host's containers. Join Pinghub to the named external network before enabling `PINGHUB_DEPLOYMENT_NETWORK`. Review the generated bundle and keep database ports private.
+Open **Deployments**, select a service, and choose **Deploy**. Pinghub uses the configured host engine and starts the job from the same form. Choose **Connect an existing service** to use an HTTP origin or a private IP and port. When a host engine is unavailable, **Review deployment** lets you download the Compose bundle. Supply the listed secrets through a private environment file and run it with an explicit Compose project name.
 
-Install the selected engine's init helper for bundles that use `init: true`. Minimal Podman installations may require a separate `catatonit` package.
+| Template | Use | Default limits |
+| --- | --- | --- |
+| Local AI API | Private OpenAI-compatible chat API. llama.cpp downloads and serves the bundled Qwen2.5 0.5B Instruct starter on CPU. | 2 vCPUs, 2 GiB RAM, 2,048-token context, one slot. Allow disk space for the image and 491 MB model. |
+| PostgreSQL + pgvector | Relational data and vector search in one database. Run `CREATE EXTENSION IF NOT EXISTS vector;` in each database that needs it. | 1 vCPU, 512 MiB RAM |
+| Qdrant | Dedicated vector and metadata filtering service | 1 vCPU, 1 GiB RAM |
+| Valkey | Redis-compatible cache and job queues with append-only persistence | 1 vCPU, 256 MiB RAM |
 
-Review Compose before running an exported plan. Provide the listed values through a private environment file. For an application, the generated Dockerfile uses `npm ci` with `package-lock.json` or pip with a hash-locked `requirements.txt`. Set the build base image and, for static sites, a small HTTP server image as digest-pinned build arguments. React and Vue build to `dist/`, Nuxt builds to `.output/`, and FastAPI expects `app:app`. Express and its React and Angular variants use the package's production `start` script. Publish the image to the host's configured registry and enter its digest in the deployment. The React and Angular variants can connect to an existing MongoDB using the host-provided `PINGHUB_DEPLOYMENT_MONGODB_URI`.
+The Local AI API uses a small model for trying clients and building prototypes. The first startup depends on download bandwidth. The bundled model has an Apache-2.0 license. It can run without a GPU or a cloud API account. [llama.cpp Docker images](https://github.com/ggml-org/llama.cpp/blob/master/docs/docker.md) · [Qwen model card](https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF) · [Valkey container images](https://github.com/valkey-io/valkey-container)
 
-Managed catalog deployments resolve tags to immutable digests before starting. Applications using engine-assigned loopback ports or the shared engine network start on a separate revision endpoint. Pinghub switches the route after readiness and then stops the previous revision. A fixed loopback port keeps the existing endpoint and requires an in-place update. PostgreSQL, pgvector, MySQL Community, and Qdrant use private ports and named volumes. Generated passwords for managed deployments live in their local `credentials.env` file under `data/deployments`. Access that file through the host's administrator account. Do not delete the named volume when rolling back. Test a backup and restore before migrating a major database version.
+Private services retain data in named volumes and publish no host ports. Open a healthy deployment to see its Compose network and service address. Connect your application container to that network and use the displayed service address. For inference, use `http://<service-address>/v1` and send the generated `LLAMA_API_KEY` as a bearer token. The Local AI API and Valkey pin tested image digests in their Compose exports. Generated credentials are stored in `data/deployments/<name>/credentials.env` on the daemon host. Keep them out of frontend code and logs. Take a backup and test a restore before upgrading a database to a different major version.
+
+### Deploy an application
+
+Next.js and FastAPI cover typical self-hosted full-stack apps and Python APIs. Streamlit is useful for data apps, demos, and internal AI tools. Download the template Dockerfile from the setup form, build and publish your application's image, then enter its registry digest. Enter your route hostname to attach the application after readiness passes. [Next.js self-hosting](https://nextjs.org/docs/app/guides/self-hosting) · [Render's FastAPI guide](https://render.com/docs/deploy-fastapi) · [Streamlit Docker guide](https://docs.streamlit.io/deploy/tutorials/docker)
+
+Exclude credentials, private configuration, and local build output with `.dockerignore`. Set `BUILD_IMAGE` and, for static sites, `STATIC_IMAGE` to digest-pinned build arguments. Node builds use `package-lock.json` with `npm ci`. Python builds use a hash-locked `requirements.txt`. Next.js expects standard `build` and `start` scripts. Streamlit expects `streamlit_app.py` and checks `/_stcore/health`. FastAPI expects `app:app`. Vite sites build to `dist/` and Nuxt builds to `.output/`. Express and its React variant use the production `start` script. React + Express can use an existing MongoDB with the host-provided `PINGHUB_DEPLOYMENT_MONGODB_URI`. Saved deployments whose template was retired are still available under **Existing deployments**.
+
+### Enable a host engine
+
+Set `PINGHUB_DEPLOYMENT_ENGINE` to `docker` or `podman` and install its Compose provider and init helper. Minimal Podman installations may require `catatonit`. In a containerized installation, explicitly provide the engine client and access to the host's engine. Give that access only to a trusted Pinghub instance because the engine can manage the host's containers. For an app network with no published application ports, join Pinghub to an approved external network and set `PINGHUB_DEPLOYMENT_NETWORK` to its name. Private services keep their own network.
+
+Managed catalog deployments resolve version tags to immutable image digests. Applications using engine-assigned loopback ports or the shared engine network start on a separate revision endpoint. Pinghub switches the route after readiness and then stops the previous revision. A fixed loopback port keeps the existing endpoint and updates in place.
 
 ## Traffic protection
 

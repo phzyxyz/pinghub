@@ -362,9 +362,28 @@ async function deep(browserType, name) {
     if (!jobs.some((job) => job.id === id && job.phase === "blocked")) throw new Error("Preview did not appear in migration history.");
   });
 
+  await check(name + " shows AI templates and a Streamlit build recipe", async () => {
+    await page.goto(BASE + "/#/deployments");
+    const catalog = page.locator(".recipe-catalog");
+    await catalog.getByRole("heading", { name: "AI services" }).waitFor();
+    if (await catalog.getByText(/Angular/).count()) throw new Error("Angular is still in the new-deployment catalog.");
+    await catalog.getByRole("button", { name: /^Local AI API / }).waitFor();
+    await catalog.getByRole("button", { name: /^Next.js / }).waitFor();
+    await catalog.getByRole("button", { name: /^Streamlit / }).click();
+    await page.getByText("Advanced settings", { exact: true }).click();
+    if (await page.getByLabel("Readiness path").inputValue() !== "/_stcore/health") {
+      throw new Error("Streamlit should use its built-in readiness endpoint.");
+    }
+    const recipe = await page.request.get(BASE + "/api/deployments/templates/streamlit/dockerfile");
+    if (!recipe.ok() || !(await recipe.text()).includes("streamlit_app.py")) {
+      throw new Error("The Streamlit build recipe must be available before creating a deployment.");
+    }
+    await page.getByRole("button", { name: "Catalog", exact: true }).click();
+  });
+
   await check(name + " reviews a PostgreSQL Compose bundle", async () => {
     await page.goto(BASE + "/#/deployments");
-    await page.getByRole("button", { name: /^PostgreSQL / }).first().click();
+    await page.locator(".recipe").filter({ has: page.getByText("PostgreSQL", { exact: true }) }).click();
     await page.getByLabel("Name", { exact: true }).fill("pw-postgres");
     await page.getByRole("button", { name: "Review deployment" }).click();
     await page.getByRole("button", { name: "Review Compose" }).click();

@@ -23,6 +23,10 @@ pub fn routes(app: Router<Arc<Admin>>) -> Router<Arc<Admin>> {
     app.route("/api/deployments", get(index).post(save))
         .route("/api/deployments/{name}", get(detail))
         .route("/api/deployments/{name}/dockerfile", get(dockerfile))
+        .route(
+            "/api/deployments/templates/{id}/dockerfile",
+            get(template_dockerfile),
+        )
         .route("/api/deployments/{name}/apply", post(apply))
         .route("/api/deployments/{name}/rollback", post(rollback))
 }
@@ -48,6 +52,10 @@ struct Recipe {
     id: &'static str,
     title: &'static str,
     workload: &'static str,
+    group: &'static str,
+    summary: &'static str,
+    #[serde(rename = "private")]
+    private: bool,
     versions: &'static [&'static str],
     repository: &'static str,
     port: u16,
@@ -56,90 +64,24 @@ struct Recipe {
 
 const CATALOG: &[Recipe] = &[
     Recipe {
-        id: "react",
-        title: "React + Vite",
-        workload: "static",
-        versions: &["22", "24"],
-        repository: "",
+        id: "llama-cpp",
+        title: "Local AI API",
+        workload: "http",
+        group: "ai",
+        summary: "CPU inference with a starter model",
+        private: true,
+        versions: &["server-b12921"],
+        repository: "ghcr.io/ggml-org/llama.cpp",
         port: 8080,
-        memory: 128,
-    },
-    Recipe {
-        id: "vue",
-        title: "Vue + Vite",
-        workload: "static",
-        versions: &["22", "24"],
-        repository: "",
-        port: 8080,
-        memory: 128,
-    },
-    Recipe {
-        id: "nuxt",
-        title: "Nuxt",
-        workload: "http",
-        versions: &["22", "24"],
-        repository: "",
-        port: 3000,
-        memory: 384,
-    },
-    Recipe {
-        id: "fastapi",
-        title: "FastAPI",
-        workload: "http",
-        versions: &["3.12", "3.13"],
-        repository: "",
-        port: 8000,
-        memory: 256,
-    },
-    Recipe {
-        id: "express",
-        title: "Node.js + Express",
-        workload: "http",
-        versions: &["22", "24"],
-        repository: "",
-        port: 3000,
-        memory: 256,
-    },
-    Recipe {
-        id: "mern",
-        title: "React + Express",
-        workload: "http",
-        versions: &["22", "24"],
-        repository: "",
-        port: 3000,
-        memory: 384,
-    },
-    Recipe {
-        id: "mean",
-        title: "Angular + Express",
-        workload: "http",
-        versions: &["22", "24"],
-        repository: "",
-        port: 3000,
-        memory: 384,
-    },
-    Recipe {
-        id: "postgres",
-        title: "PostgreSQL",
-        workload: "database",
-        versions: &["16", "17"],
-        repository: "docker.io/library/postgres",
-        port: 5432,
-        memory: 384,
-    },
-    Recipe {
-        id: "mysql",
-        title: "MySQL Community",
-        workload: "database",
-        versions: &["8.4"],
-        repository: "docker.io/library/mysql",
-        port: 3306,
-        memory: 768,
+        memory: 2048,
     },
     Recipe {
         id: "pgvector",
         title: "PostgreSQL + pgvector",
         workload: "database",
+        group: "ai",
+        summary: "SQL and vector search together",
+        private: true,
         versions: &["pg16", "pg17"],
         repository: "docker.io/pgvector/pgvector",
         port: 5432,
@@ -149,12 +91,160 @@ const CATALOG: &[Recipe] = &[
         id: "qdrant",
         title: "Qdrant",
         workload: "database",
+        group: "ai",
+        summary: "Dedicated vector search",
+        private: true,
         versions: &["v1.15.5", "v1.16.3"],
         repository: "docker.io/qdrant/qdrant",
         port: 6333,
         memory: 1024,
     },
+    Recipe {
+        id: "nextjs",
+        title: "Next.js",
+        workload: "http",
+        group: "apps",
+        summary: "Full-stack React app",
+        private: false,
+        versions: &["24", "22"],
+        repository: "",
+        port: 3000,
+        memory: 512,
+    },
+    Recipe {
+        id: "fastapi",
+        title: "FastAPI",
+        workload: "http",
+        group: "apps",
+        summary: "Python APIs and AI backends",
+        private: false,
+        versions: &["3.12", "3.13"],
+        repository: "",
+        port: 8000,
+        memory: 256,
+    },
+    Recipe {
+        id: "streamlit",
+        title: "Streamlit",
+        workload: "http",
+        group: "apps",
+        summary: "Python demos and data apps",
+        private: false,
+        versions: &["3.13", "3.12"],
+        repository: "",
+        port: 8501,
+        memory: 512,
+    },
+    Recipe {
+        id: "nuxt",
+        title: "Nuxt",
+        workload: "http",
+        group: "apps",
+        summary: "Server-rendered Vue app",
+        private: false,
+        versions: &["22", "24"],
+        repository: "",
+        port: 3000,
+        memory: 384,
+    },
+    Recipe {
+        id: "express",
+        title: "Node.js + Express",
+        workload: "http",
+        group: "apps",
+        summary: "Node.js web API",
+        private: false,
+        versions: &["22", "24"],
+        repository: "",
+        port: 3000,
+        memory: 256,
+    },
+    Recipe {
+        id: "mern",
+        title: "React + Express",
+        workload: "http",
+        group: "apps",
+        summary: "React UI with a Node.js API",
+        private: false,
+        versions: &["22", "24"],
+        repository: "",
+        port: 3000,
+        memory: 384,
+    },
+    Recipe {
+        id: "postgres",
+        title: "PostgreSQL",
+        workload: "database",
+        group: "data",
+        summary: "Relational database",
+        private: true,
+        versions: &["16", "17"],
+        repository: "docker.io/library/postgres",
+        port: 5432,
+        memory: 384,
+    },
+    Recipe {
+        id: "valkey",
+        title: "Valkey",
+        workload: "database",
+        group: "data",
+        summary: "Cache and background job queues",
+        private: true,
+        versions: &["8.1-alpine"],
+        repository: "docker.io/valkey/valkey",
+        port: 6379,
+        memory: 256,
+    },
+    Recipe {
+        id: "mysql",
+        title: "MySQL Community",
+        workload: "database",
+        group: "data",
+        summary: "Relational database",
+        private: true,
+        versions: &["8.4"],
+        repository: "docker.io/library/mysql",
+        port: 3306,
+        memory: 768,
+    },
+    Recipe {
+        id: "react",
+        title: "React + Vite",
+        workload: "static",
+        group: "sites",
+        summary: "Static React site",
+        private: false,
+        versions: &["22", "24"],
+        repository: "",
+        port: 8080,
+        memory: 128,
+    },
+    Recipe {
+        id: "vue",
+        title: "Vue + Vite",
+        workload: "static",
+        group: "sites",
+        summary: "Static Vue site",
+        private: false,
+        versions: &["22", "24"],
+        repository: "",
+        port: 8080,
+        memory: 128,
+    },
 ];
+
+const LEGACY_MEAN: Recipe = Recipe {
+    id: "mean",
+    title: "Angular + Express",
+    workload: "http",
+    group: "apps",
+    summary: "Existing Angular deployment",
+    private: false,
+    versions: &["22", "24"],
+    repository: "",
+    port: 3000,
+    memory: 384,
+};
 
 #[derive(Clone, Deserialize, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -220,6 +310,10 @@ struct Record {
 struct Draft {
     name: String,
     spec: Spec,
+    #[serde(default)]
+    start: bool,
+    #[serde(default)]
+    create_only: bool,
 }
 
 impl Record {
@@ -262,19 +356,37 @@ impl Record {
     }
 
     fn view(&self, export: bool) -> Value {
-        let recipe = recipe(&self.draft.recipe).ok();
+        let template = recipe(&self.draft.recipe).ok();
         let compose = if export {
-            recipe.and_then(|recipe| {
+            template.and_then(|recipe| {
                 compose(recipe, &self.draft, &export_image(self, recipe), false).ok()
             })
         } else {
             None
         };
-        let secrets = recipe
+        let secrets = template
             .map(|recipe| secret_keys(recipe, &self.draft))
             .unwrap_or_default();
+        let connection = self
+            .current
+            .as_ref()
+            .filter(|_| export && self.phase() != "recoveryRequired")
+            .and_then(|revision| {
+                let recipe = recipe(&revision.spec.recipe).ok()?;
+                if !recipe.private || !revision.spec.existing.is_empty() {
+                    return None;
+                }
+                let project = project(&self.name, None);
+                let address = if matches!(recipe.id, "valkey" | "llama-cpp") {
+                    format!("{project}-app:{}", recipe.port)
+                } else {
+                    format!("app:{}", recipe.port)
+                };
+                Some(json!({ "network": format!("{project}_default"), "address": address }))
+            });
         json!({
-            "name": self.name, "spec": self.draft, "phase": self.phase(), "events": self.events,
+            "name": self.name, "spec": self.draft, "template": template, "phase": self.phase(), "events": self.events,
+            "connection": connection,
             "compose": compose, "secrets": secrets,
             "healthy": self.current.as_ref().filter(|_| self.phase() != "recoveryRequired").map(|revision| &revision.image),
             "canRollback": self.previous.is_some() || self.phase() == "recoveryRequired",
@@ -297,6 +409,7 @@ fn execution_engine() -> Option<Engine> {
 fn recipe(id: &str) -> Result<Recipe, String> {
     CATALOG
         .iter()
+        .chain(std::iter::once(&LEGACY_MEAN))
         .find(|recipe| recipe.id == id)
         .copied()
         .ok_or_else(|| "Unknown deployment template.".into())
@@ -351,6 +464,14 @@ async fn dockerfile(State(state): State<Arc<Admin>>, IdPath(name): IdPath<String
     let template = revision
         .as_ref()
         .and_then(|deployment| recipe(&deployment.draft.recipe).ok());
+    build_recipe(template)
+}
+
+async fn template_dockerfile(IdPath(id): IdPath<String>) -> Response {
+    build_recipe(CATALOG.iter().find(|item| item.id == id).copied())
+}
+
+fn build_recipe(template: Option<Recipe>) -> Response {
     let Some(recipe) = template.filter(|recipe| recipe.repository.is_empty()) else {
         return problem(
             StatusCode::NOT_FOUND,
@@ -373,6 +494,24 @@ EXPOSE 8080
 CMD ["httpd", "-f", "-p", "8080", "-h", "/srv"]
 "#
         }
+        "nextjs" => {
+            r#"ARG BUILD_IMAGE
+FROM $BUILD_IMAGE AS build
+WORKDIR /app
+COPY package.json package-lock.json ./
+RUN npm ci
+COPY . .
+RUN npm run build && npm prune --omit=dev
+FROM $BUILD_IMAGE
+WORKDIR /app
+COPY --from=build --chown=node:node /app ./
+ENV NODE_ENV=production
+ENV PORT=3000
+USER node
+EXPOSE 3000
+CMD ["npm", "start", "--", "--hostname", "0.0.0.0"]
+"#
+        }
         "nuxt" => {
             r#"ARG BUILD_IMAGE
 FROM $BUILD_IMAGE AS build
@@ -387,6 +526,19 @@ COPY --from=build /app/.output ./
 ENV NITRO_HOST=0.0.0.0
 EXPOSE 3000
 CMD ["node", "server/index.mjs"]
+"#
+        }
+        "streamlit" => {
+            r#"ARG BUILD_IMAGE
+FROM $BUILD_IMAGE
+WORKDIR /app
+COPY requirements.txt ./
+RUN python -m pip install --no-cache-dir --require-hashes -r requirements.txt
+COPY . .
+ENV HOME=/tmp
+USER 10001:10001
+EXPOSE 8501
+CMD ["python", "-m", "streamlit", "run", "streamlit_app.py", "--server.headless=true", "--server.address=0.0.0.0", "--server.port=8501"]
 "#
         }
         "fastapi" => {
@@ -486,18 +638,13 @@ fn validate(spec: &Spec) -> Result<Recipe, String> {
         );
     }
     if spec.connect_mongo && !matches!(recipe.id, "mern" | "mean") {
-        return Err(
-            "External MongoDB is supported by the React and Angular Express templates.".into(),
-        );
+        return Err("This template does not support an external MongoDB connection.".into());
     }
-    if recipe.workload == "database" && (spec.host_port.is_some() || !spec.hostname.is_empty()) {
-        return Err(
-            "Database ports are private. Public database traffic requires a dedicated TCP tunnel."
-                .into(),
-        );
+    if recipe.private && (spec.host_port.is_some() || !spec.hostname.is_empty()) {
+        return Err("This service uses a private container network.".into());
     }
     if !spec.existing.is_empty() {
-        if recipe.workload != "database" {
+        if !recipe.private {
             parse_upstream(&spec.existing)
                 .ok_or_else(|| "Use an HTTP or HTTPS upstream origin.")?;
             let (_, authority) = spec.existing.split_once("://").unwrap_or_default();
@@ -510,7 +657,7 @@ fn validate(spec: &Spec) -> Result<Recipe, String> {
                 );
             }
         } else {
-            parse_listen(&spec.existing).ok_or_else(|| "Enter a private database IP and port.")?;
+            parse_listen(&spec.existing).ok_or_else(|| "Enter a private service IP and port.")?;
         }
     } else if !spec.image.is_empty()
         && (!is_digest(&spec.image)
@@ -536,11 +683,23 @@ async fn save(State(state): State<Arc<Admin>>, Json(draft): Json<Draft>) -> Resp
     let _gate = state.deployment.lock().await;
     let root = root(&state);
     let mut record = match read_record(&root, &draft.name) {
+        Ok(_) if draft.create_only || draft.start => {
+            return problem(
+                StatusCode::CONFLICT,
+                "A deployment with this name already exists.",
+            );
+        }
         Ok(record) => record,
         Err(_) if root.join(&draft.name).join("deployment.json").exists() => {
             return problem(
                 StatusCode::CONFLICT,
                 "The existing deployment record could not be loaded.",
+            );
+        }
+        Err(_) if template.id == LEGACY_MEAN.id => {
+            return problem(
+                StatusCode::BAD_REQUEST,
+                "This deployment template has been retired.",
             );
         }
         Err(_) if all(&root).len() >= 128 => {
@@ -561,11 +720,17 @@ async fn save(State(state): State<Arc<Admin>>, Json(draft): Json<Draft>) -> Resp
             "Resolve the active deployment or recovery first.",
         );
     }
+    if template.id == LEGACY_MEAN.id && record.draft.recipe != LEGACY_MEAN.id {
+        return problem(
+            StatusCode::BAD_REQUEST,
+            "This deployment template has been retired.",
+        );
+    }
     if let Some(current) = &record.current {
         if current.spec.recipe != draft.spec.recipe
             || current.spec.engine != draft.spec.engine
             || current.spec.existing.is_empty() != draft.spec.existing.is_empty()
-            || template.workload == "database" && current.spec.version != draft.spec.version
+            || template.private && current.spec.version != draft.spec.version
         {
             return problem(
                 StatusCode::CONFLICT,
@@ -574,11 +739,28 @@ async fn save(State(state): State<Arc<Admin>>, Json(draft): Json<Draft>) -> Resp
         }
     }
     record.draft = draft.spec;
+    if draft.start {
+        if let Err(error) = can_start(&root, &record.draft) {
+            return problem(StatusCode::CONFLICT, error);
+        }
+        if record.draft.existing.is_empty()
+            && template.repository.is_empty()
+            && record.draft.image.is_empty()
+        {
+            return problem(
+                StatusCode::BAD_REQUEST,
+                "Enter a registry image digest before deploying this application.",
+            );
+        }
+    }
     if std::fs::create_dir_all(root.join(&record.name)).is_err() {
         return problem(
             StatusCode::INTERNAL_SERVER_ERROR,
             "Could not open deployment history.",
         );
+    }
+    if draft.start {
+        return enqueue(&state, root, record, false, false);
     }
     match record.event(&root, "draft", "Deployment plan saved") {
         Ok(()) => Json(record.view(true)).into_response(),
@@ -597,16 +779,10 @@ async fn rollback(State(state): State<Arc<Admin>>, IdPath(name): IdPath<String>)
 async fn begin(state: Arc<Admin>, name: String, rollback: bool) -> Response {
     let _gate = state.deployment.lock().await;
     let root = root(&state);
-    let mut record = match read_record(&root, &name) {
+    let record = match read_record(&root, &name) {
         Ok(record) => record,
         Err(error) => return problem(StatusCode::NOT_FOUND, error),
     };
-    if all(&root).iter().any(Record::active) {
-        return problem(
-            StatusCode::CONFLICT,
-            "A deployment is already running on this host.",
-        );
-    }
     let recovering = record.phase() == "recoveryRequired";
     if rollback && record.previous.is_none() && !recovering {
         return problem(
@@ -625,12 +801,29 @@ async fn begin(state: Arc<Admin>, name: String, rollback: bool) -> Response {
     } else {
         &record.draft
     };
-    if spec.existing.is_empty() && execution_engine() != Some(spec.engine) {
-        return problem(
-            StatusCode::CONFLICT,
-            "Export the Compose bundle or enable its selected host engine.",
-        );
+    if let Err(error) = can_start(&root, spec) {
+        return problem(StatusCode::CONFLICT, error);
     }
+    enqueue(&state, root, record, rollback, recovering)
+}
+
+fn can_start(root: &Path, spec: &Spec) -> Result<(), &'static str> {
+    if all(root).iter().any(Record::active) {
+        return Err("A deployment is already running on this host.");
+    }
+    if spec.existing.is_empty() && execution_engine() != Some(spec.engine) {
+        return Err("Export the Compose bundle or enable its selected host engine.");
+    }
+    Ok(())
+}
+
+fn enqueue(
+    state: &Arc<Admin>,
+    root: PathBuf,
+    mut record: Record,
+    rollback: bool,
+    recovering: bool,
+) -> Response {
     if let Err(error) = record.event(&root, "queued", "Deployment queued") {
         return problem(StatusCode::INTERNAL_SERVER_ERROR, error);
     }
@@ -753,7 +946,20 @@ fn export_image(record: &Record, recipe: Recipe) -> String {
     if recipe.repository.is_empty() {
         return secret_ref("PINGHUB_APP_IMAGE");
     }
-    format!("{}:{}", recipe.repository, record.draft.version)
+    catalog_image(recipe, &record.draft.version)
+}
+
+fn catalog_image(recipe: Recipe, version: &str) -> String {
+    let digest = match (recipe.id, version) {
+        ("llama-cpp", "server-b12921") => {
+            "7749304db2a3d77d469eaebd7c7d094a54e132ad3e060955531bca4cdcba0373"
+        }
+        ("valkey", "8.1-alpine") => {
+            "bed06242130285d540e3ab29a3a4128b72a05aeef0753d89320d5c1bd9a3998f"
+        }
+        _ => return format!("{}:{version}", recipe.repository),
+    };
+    format!("{}@sha256:{digest}", recipe.repository)
 }
 
 fn secret_keys(recipe: Recipe, spec: &Spec) -> Vec<&'static str> {
@@ -761,6 +967,8 @@ fn secret_keys(recipe: Recipe, spec: &Spec) -> Vec<&'static str> {
         "postgres" | "pgvector" => vec!["POSTGRES_PASSWORD"],
         "mysql" => vec!["MYSQL_ROOT_PASSWORD", "MYSQL_PASSWORD"],
         "qdrant" => vec!["QDRANT_API_KEY"],
+        "llama-cpp" => vec!["LLAMA_API_KEY"],
+        "valkey" => vec!["VALKEY_PASSWORD"],
         "mern" | "mean" if spec.connect_mongo => vec!["MONGODB_URI"],
         _ => vec![],
     }
@@ -776,10 +984,13 @@ fn compose(recipe: Recipe, spec: &Spec, image: &str, managed: bool) -> Result<St
         return Err("Existing service connections do not need Compose.".into());
     }
     let mut environment = Map::new();
+    let cpus = spec
+        .cpus
+        .unwrap_or(if recipe.id == "llama-cpp" { 2.0 } else { 1.0 });
     let mut container = json!({
         "image": image, "restart": "unless-stopped", "init": true,
         "mem_limit": format!("{}m", spec.memory_mib.unwrap_or(recipe.memory)),
-        "cpus": spec.cpus.unwrap_or(1.0), "expose": [recipe.port],
+        "cpus": cpus, "expose": [recipe.port],
     });
     let mut data_volume = None;
     match recipe.id {
@@ -811,6 +1022,50 @@ fn compose(recipe: Recipe, spec: &Spec, image: &str, managed: bool) -> Result<St
             );
             data_volume = Some("/qdrant/storage");
         }
+        "llama-cpp" => {
+            environment.insert("LLAMA_API_KEY".into(), json!(secret_ref("LLAMA_API_KEY")));
+            environment.insert(
+                "LLAMA_ARG_MODEL".into(),
+                json!("/models/qwen2.5-0.5b-instruct-q4_k_m.gguf"),
+            );
+            environment.insert(
+                "LLAMA_ARG_MODEL_URL".into(),
+                json!("https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/9217f5db79a29953eb74d5343926648285ec7e67/qwen2.5-0.5b-instruct-q4_k_m.gguf"),
+            );
+            environment.insert("LLAMA_ARG_ALIAS".into(), json!("qwen2.5-0.5b-instruct"));
+            environment.insert("LLAMA_ARG_CTX_SIZE".into(), json!("2048"));
+            environment.insert("LLAMA_ARG_N_PARALLEL".into(), json!("1"));
+            environment.insert(
+                "LLAMA_ARG_THREADS".into(),
+                json!(cpus.ceil().min(32.0).to_string()),
+            );
+            data_volume = Some("/models");
+            container["healthcheck"] = json!({
+                "test": ["CMD", "curl", "-qfsS", "http://127.0.0.1:8080/health"],
+                "interval": "3s", "timeout": "2s", "retries": 5, "start_period": "5m",
+            });
+        }
+        "valkey" => {
+            environment.insert(
+                "VALKEY_PASSWORD".into(),
+                json!(secret_ref("VALKEY_PASSWORD")),
+            );
+            data_volume = Some("/data");
+            container["command"] = json!([
+                "sh",
+                "-ec",
+                r#"umask 077
+conf=$$(mktemp)
+password_hash=$$(printf '%s' "$${VALKEY_PASSWORD}" | sha256sum | cut -d ' ' -f 1)
+printf 'bind 0.0.0.0\nappendonly yes\nuser default on #%s ~* &* +@all\n' "$$password_hash" > "$$conf"
+chown valkey:valkey "$$conf"
+exec docker-entrypoint.sh valkey-server "$$conf""#
+            ]);
+            container["healthcheck"] = json!({
+                "test": ["CMD-SHELL", r#"REDISCLI_AUTH="$${VALKEY_PASSWORD}" valkey-cli ping | grep -qx PONG"#],
+                "interval": "3s", "timeout": "2s", "retries": 20,
+            });
+        }
         "fastapi" => {
             if let Some(workers) = spec.workers {
                 environment.insert("WEB_CONCURRENCY".into(), json!(workers.to_string()));
@@ -825,9 +1080,15 @@ fn compose(recipe: Recipe, spec: &Spec, image: &str, managed: bool) -> Result<St
         container["environment"] = Value::Object(environment);
     }
     let mut spec_doc = json!({ "services": { "app": container } });
-    if let Some(target) = data_volume {
+    if recipe.private {
+        let target =
+            data_volume.ok_or("The private service template has no storage configured.")?;
         spec_doc["services"]["app"]["volumes"] = json!([format!("data:{target}")]);
         spec_doc["volumes"] = json!({ "data": {} });
+        if matches!(recipe.id, "llama-cpp" | "valkey") {
+            let alias = format!("{}-app", secret_ref("COMPOSE_PROJECT_NAME"));
+            spec_doc["services"]["app"]["networks"] = json!({ "default": { "aliases": [alias] } });
+        }
     } else if let Some(network) = managed
         .then(|| std::env::var("PINGHUB_DEPLOYMENT_NETWORK").ok())
         .flatten()
@@ -883,36 +1144,42 @@ async fn make_revision(
                 "Build the application from its lockfile and enter its image digest.".into(),
             );
         }
-        let tag = format!("{}:{}", recipe.repository, spec.version);
+        let reference = catalog_image(recipe, &spec.version);
         let mut pull = Command::new(provider);
-        pull.args(["pull", &tag]);
+        pull.args(["pull", &reference]);
         run(pull, 180, "Could not pull the selected catalog image.").await?;
-        let mut inspect = Command::new(provider);
-        inspect.args([
-            "image",
-            "inspect",
-            "--format",
-            "{{json .RepoDigests}}",
-            &tag,
-        ]);
-        let result = run(inspect, 15, "Could not verify the image digest.").await?;
-        let digests: Vec<String> = serde_json::from_str(result.trim())
-            .map_err(|_| "Could not read the resolved image digest.")?;
-        image = digests
-            .iter()
-            .filter_map(|digest| digest.rsplit_once('@'))
-            .find_map(|(repository, digest)| {
-                let same = repository == recipe.repository
-                    || recipe.repository.strip_prefix("docker.io/") == Some(repository)
-                    || recipe.repository.strip_prefix("docker.io/library/") == Some(repository);
-                let canonical = format!("{}@{digest}", recipe.repository);
-                (same && is_digest(&canonical)).then_some(canonical)
-            })
-            .ok_or("The engine did not identify an immutable digest in the catalog repository.")?;
+        if is_digest(&reference) {
+            image = reference;
+        } else {
+            let mut inspect = Command::new(provider);
+            inspect.args([
+                "image",
+                "inspect",
+                "--format",
+                "{{json .RepoDigests}}",
+                &reference,
+            ]);
+            let result = run(inspect, 15, "Could not verify the image digest.").await?;
+            let digests: Vec<String> = serde_json::from_str(result.trim())
+                .map_err(|_| "Could not read the resolved image digest.")?;
+            image = digests
+                .iter()
+                .filter_map(|digest| digest.rsplit_once('@'))
+                .find_map(|(repository, digest)| {
+                    let same = repository == recipe.repository
+                        || recipe.repository.strip_prefix("docker.io/") == Some(repository)
+                        || recipe.repository.strip_prefix("docker.io/library/") == Some(repository);
+                    let canonical = format!("{}@{digest}", recipe.repository);
+                    (same && is_digest(&canonical)).then_some(canonical)
+                })
+                .ok_or(
+                    "The engine did not identify an immutable digest in the catalog repository.",
+                )?;
+        }
     }
     let bundle = compose(recipe, spec, &image, true)?;
     ensure_credentials(&root.join(name), recipe, spec)?;
-    let slot = (recipe.workload != "database"
+    let slot = (!recipe.private
         && (spec.host_port.is_none() || std::env::var_os("PINGHUB_DEPLOYMENT_NETWORK").is_some()))
     .then(|| fresh_token()[..10].to_string());
     Ok(Revision {
@@ -980,6 +1247,8 @@ fn engine_command(engine: Engine, root: &Path, name: &str, slot: Option<&str>) -
         "MYSQL_PASSWORD",
         "MYSQL_ROOT_PASSWORD",
         "QDRANT_API_KEY",
+        "LLAMA_API_KEY",
+        "VALKEY_PASSWORD",
         "MONGODB_URI",
     ] {
         command.env_remove(name);
@@ -1000,16 +1269,16 @@ async fn activate(
     let spec = &revision.spec;
     let recipe = validate(spec)?;
     let endpoint = if !spec.existing.is_empty() {
-        if recipe.workload == "database" {
+        if recipe.private {
             let address =
-                parse_listen(&spec.existing).ok_or_else(|| "Invalid database endpoint.")?;
+                parse_listen(&spec.existing).ok_or_else(|| "Invalid private service endpoint.")?;
             tokio::time::timeout(
                 Duration::from_secs(3),
                 tokio::net::TcpStream::connect(address),
             )
             .await
-            .map_err(|_| "The existing database connection timed out.")?
-            .map_err(|_| "The existing database endpoint is unavailable.")?;
+            .map_err(|_| "The existing service connection timed out.")?
+            .map_err(|_| "The existing service endpoint is unavailable.")?;
             return Ok(());
         }
         spec.existing.trim_end_matches('/').to_owned()
@@ -1035,8 +1304,8 @@ async fn activate(
             "Compose could not activate the selected revision.",
         )
         .await?;
-        if recipe.workload == "database" {
-            return wait_database(spec.engine, name, recipe).await;
+        if recipe.private {
+            return wait_private_service(spec.engine, name, recipe).await;
         }
         let document: Value = serde_yaml::from_str(&revision.compose)
             .map_err(|_| "The stored Compose bundle could not be read.")?;
@@ -1135,8 +1404,9 @@ async fn deployment_container(
     Ok(id.to_owned())
 }
 
-async fn wait_database(engine: Engine, name: &str, recipe: Recipe) -> Result<(), String> {
-    let until = Instant::now() + Duration::from_secs(70);
+async fn wait_private_service(engine: Engine, name: &str, recipe: Recipe) -> Result<(), String> {
+    let seconds = if recipe.id == "llama-cpp" { 320 } else { 70 };
+    let until = Instant::now() + Duration::from_secs(seconds);
     loop {
         if let Ok(id) = deployment_container(engine, name, None).await {
             let mut check = Command::new(engine.program());
@@ -1149,7 +1419,7 @@ async fn wait_database(engine: Engine, name: &str, recipe: Recipe) -> Result<(),
             } else {
                 check.args(["inspect", "--format", "{{.State.Health.Status}}", &id]);
             }
-            if run(check, 8, "Database readiness check failed.")
+            if run(check, 8, "Private service readiness check failed.")
                 .await
                 .is_ok_and(|result| active_check || result.trim() == "healthy")
             {
@@ -1157,7 +1427,7 @@ async fn wait_database(engine: Engine, name: &str, recipe: Recipe) -> Result<(),
             }
         }
         if Instant::now() >= until {
-            return Err("Database did not pass its readiness check.".into());
+            return Err("The private service did not pass its readiness check.".into());
         }
         tokio::time::sleep(Duration::from_millis(750)).await;
     }
@@ -1259,6 +1529,45 @@ pub(crate) async fn database_counters(state: &Admin, name: &str) -> Option<(u64,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn installed_template_catalog_retires_angular_without_breaking_existing_records() {
+        assert!(!CATALOG.iter().any(|template| template.id == "mean"));
+        assert_eq!(recipe("mean").unwrap().port, 3000);
+        assert!(CATALOG.iter().any(|template| template.id == "nextjs"));
+        assert!(CATALOG.iter().any(|template| template.id == "streamlit"));
+    }
+
+    #[test]
+    fn ai_and_queue_bundles_have_private_storage_and_require_credentials() {
+        for (id, version, key, volume) in [
+            (
+                "llama-cpp",
+                "server-b12921",
+                "LLAMA_API_KEY",
+                "data:/models",
+            ),
+            ("valkey", "8.1-alpine", "VALKEY_PASSWORD", "data:/data"),
+        ] {
+            let mut spec: Spec = serde_json::from_value(json!({
+                "recipe": id, "version": version, "engine": "docker"
+            }))
+            .unwrap();
+            let template = validate(&spec).unwrap();
+            let image = catalog_image(template, version);
+            assert!(is_digest(&image));
+            let bundle = compose(template, &spec, &image, false).unwrap();
+            let doc: Value = serde_yaml::from_str(&bundle).unwrap();
+            let service = &doc["services"]["app"];
+            assert!(service.get("ports").is_none());
+            assert_eq!(service["image"], image);
+            assert_eq!(service["volumes"][0], volume);
+            assert_eq!(service["environment"][key], secret_ref(key));
+            assert!(service["healthcheck"]["test"].is_array());
+            spec.hostname = "public.example.test".into();
+            assert!(validate(&spec).is_err());
+        }
+    }
 
     #[test]
     fn database_bundle_retains_private_storage_and_uses_a_password_reference() {

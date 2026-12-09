@@ -1,4 +1,4 @@
-"""Execute and inspect isolated database deployments with the managed engine."""
+"""Validate isolated deployments with a managed Compose provider."""
 
 from contextlib import ExitStack
 import http.client
@@ -38,7 +38,7 @@ def until(action, seconds):
 
 @unittest.skipUnless(BIN, "set PINGHUB_BIN to a Pinghub daemon")
 class DeploymentTest(unittest.TestCase):
-    def deploy(self, recipe, version, operation):
+    def deploy(self, recipe, version, operation, *, start=False):
         with tempfile.TemporaryDirectory(prefix="pinghub-deploy-") as folder, ExitStack() as cleanup:
             root = Path(folder)
             name = "db-" + recipe + "-" + root.name.split("-")[-1].lower().replace("_", "x")
@@ -90,14 +90,25 @@ class DeploymentTest(unittest.TestCase):
             try:
                 until(lambda: api("session"), 20)
                 api("login", {"user": "admin", "password": "pinghub-deployment-fixture"})
-                draft = api("deployments", {"name": name, "spec": {"recipe": recipe, "version": version, "engine": ENGINE}})
-                self.assertIn("volumes:", draft["compose"])
-                self.assertNotIn("ports:", draft["compose"])
+                draft = api("deployments", {
+                    "name": name, "start": start, "createOnly": True,
+                    "spec": {"recipe": recipe, "version": version, "engine": ENGINE},
+                })
                 path = "deployments/" + name
-                api(path + "/apply", {})
-                result = until(status, 255)
+                if start:
+                    self.assertEqual(draft["phase"], "queued")
+                    with self.assertRaises(urllib.error.HTTPError) as duplicate:
+                        api("deployments", {"name": name, "start": True, "spec": draft["spec"]})
+                    with duplicate.exception as response:
+                        self.assertEqual(response.code, 409)
+                else:
+                    api(path + "/apply", {})
+                result = until(status, 520 if recipe == "llama-cpp" else 255)
                 self.assertEqual(result["phase"], "healthy", result["events"])
                 self.assertIn("@sha256:", result["healthy"])
+                self.assertIn("volumes:", result["compose"])
+                self.assertNotIn("ports:", result["compose"])
+                self.assertEqual(result["connection"]["network"], f"pinghub-{name}_default")
                 cid = container()
                 published = json.loads(subprocess.check_output(
                     [ENGINE, "inspect", "--format", "{{json .HostConfig.PortBindings}}", cid], text=True, timeout=12))
@@ -242,6 +253,48 @@ class DeploymentTest(unittest.TestCase):
                 "CREATE TABLE lab (n int); INSERT INTO lab VALUES (42); SELECT n FROM lab;")
             self.assertEqual(value, "42")
         self.deploy("mysql", "8.4", operation)
+
+    def test_valkey(self):
+        def operation(engine, _cid, job):
+            alias = f"pinghub-{job.name}-app"
+            probe = ("exec", "-T", "app", "valkey-cli", "-h", alias)
+            self.assertIn("NOAUTH", engine(*probe, "ping"))
+            authenticated = (
+                "exec", "-T", "app", "sh", "-ec",
+                'REDISCLI_AUTH="$VALKEY_PASSWORD" exec valkey-cli -h "$@"', "valkey-fixture", alias,
+            )
+            self.assertEqual(engine(*authenticated, "set", "fixture", "42"), "OK")
+            engine("up", "-d", "--force-recreate", "--no-build")
+
+            def persisted():
+                try:
+                    return engine(*authenticated, "get", "fixture") == "42"
+                except subprocess.CalledProcessError:
+                    return False
+
+            self.assertTrue(until(persisted, 25))
+
+        self.deploy("valkey", "8.1-alpine", operation, start=True)
+
+    @unittest.skipUnless(os.environ.get("PINGHUB_LAB_AI") == "true", "downloads the starter AI model")
+    def test_local_ai(self):
+        def operation(engine, _cid, job):
+            url = f"http://pinghub-{job.name}-app:8080"
+            code = engine("exec", "-T", "app", "curl", "-qsS", "-o", "/dev/null", "-w", "%{http_code}", url + "/v1/models")
+            self.assertEqual(code, "401")
+            request = json.dumps({
+                "model": "qwen2.5-0.5b-instruct", "messages": [{"role": "user", "content": "Say hello."}],
+                "max_tokens": 8, "temperature": 0,
+            })
+            result = engine(
+                "exec", "-T", "app", "sh", "-ec",
+                'exec curl -qfsS -m 30 -H "Authorization: Bearer $LLAMA_API_KEY" '
+                '-H "Content-Type: application/json" --data-binary "$1" "$2"',
+                "ai-fixture", request, url + "/v1/chat/completions",
+            )
+            self.assertTrue(json.loads(result)["choices"][0]["message"]["content"])
+
+        self.deploy("llama-cpp", "server-b12921", operation, start=True)
 
     def test_qdrant(self):
         def operation(_engine, cid, job):
