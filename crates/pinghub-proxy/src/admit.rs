@@ -8,7 +8,10 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use arc_swap::ArcSwap;
-use pinghub_config::{CompiledSnapshot, ListenerConnectionLimits, TrafficLimit};
+use pinghub_config::{
+    CompiledOverrides, CompiledSnapshot, ConcurrentOverride, OverrideCapacity, OverrideHold,
+    SourceAddresses, TrafficLimit,
+};
 use pinghub_observe::{Metrics, ProtectionEvent};
 use tokio::sync::watch;
 
@@ -50,6 +53,7 @@ pub struct Permit {
     _process: CountHold,
     clients: Arc<ClientBook>,
     client: Option<ClientHold>,
+    _overrides: Option<Box<OverrideHolds>>,
 }
 
 impl Admission {
@@ -65,6 +69,7 @@ impl Admission {
             _process: claim_count(&self.open, limit)?,
             clients: self.clients.clone(),
             client: None,
+            _overrides: None,
         })
     }
 
@@ -81,6 +86,86 @@ impl Permit {
         }
         Ok(())
     }
+
+    pub(crate) fn claim_client_with_overrides(
+        &mut self,
+        ip: IpAddr,
+        limit: Option<u32>,
+        policy: &CompiledOverrides<ConcurrentOverride>,
+        sources: SourceAddresses,
+    ) -> Result<(), ProtectionEvent> {
+        if self.client.is_none() {
+            let event = ProtectionEvent::InFlightRequestsPerIp;
+            let (client, overrides) = claim_with_overrides(policy, sources, event,
+                |address, limit| address != ip.to_canonical() || self.clients.room(ip, limit),
+                |selection| {
+                    let limit = match selection {
+                        Some((address, limit)) if address == ip.to_canonical() => limit,
+                        Some(_) => None,
+                        None => limit,
+                    };
+                    self.clients.claim(ip, limit).map_err(|error| client_event(error, event))
+                },
+            )?;
+            self.client = Some(client);
+            self._overrides = overrides;
+        }
+        Ok(())
+    }
+}
+
+struct OverrideHolds {
+    _enforced: Option<OverrideHold>,
+    _observed: Option<OverrideHold>,
+}
+
+fn client_event(error: ClientRejection, limit: ProtectionEvent) -> ProtectionEvent {
+    match error {
+        ClientRejection::Limit => limit,
+        ClientRejection::Table => ProtectionEvent::ClientTableFull,
+    }
+}
+
+fn claim_with_overrides<T>(
+    policy: &CompiledOverrides<ConcurrentOverride>,
+    sources: SourceAddresses,
+    event: ProtectionEvent,
+    room: impl FnOnce(IpAddr, Option<u32>) -> bool,
+    claim: impl FnOnce(Option<(IpAddr, Option<u32>)>) -> Result<T, ProtectionEvent>,
+) -> Result<(T, Option<Box<OverrideHolds>>), ProtectionEvent> {
+    let selected = policy.select(sources);
+    let per_ip = |limits: ConcurrentOverride| TrafficLimit::resolve(Some(limits.per_ip), u32::MAX);
+    let observed = selected.observe.and_then(|(rule, address)| {
+        if !room(address, per_ip(rule.limits)) {
+            return None;
+        }
+        rule.runtime.try_hold(address, rule.limits).ok()
+    });
+    let mut enforced = None;
+    let result = if let Some((rule, address)) = selected.enforce {
+        let result = rule.runtime.try_hold(address, rule.limits).map_err(|error| match error {
+            OverrideCapacity::PerIp => event,
+            OverrideCapacity::Total => ProtectionEvent::SourceOverrideCapacity,
+            OverrideCapacity::ClientTable => ProtectionEvent::ClientTableFull,
+        }).and_then(|hold| {
+            let admitted = claim(Some((address, per_ip(rule.limits))))?;
+            enforced = Some(hold);
+            Ok(admitted)
+        });
+        rule.runtime.record(result.is_ok());
+        result
+    } else {
+        claim(None)
+    };
+    if let Some((rule, _)) = selected.observe {
+        rule.runtime.observe(result.is_ok(), observed.is_some());
+    }
+    let holds = if enforced.is_some() || observed.is_some() {
+        Some(Box::new(OverrideHolds { _enforced: enforced, _observed: observed }))
+    } else {
+        None
+    };
+    result.map(|admitted| (admitted, holds))
 }
 
 pub(crate) struct ClientBook {
@@ -125,6 +210,10 @@ impl ClientBook {
             counts.insert(ip, 1);
         }
         Ok(ClientHold { book: Arc::clone(self), ip })
+    }
+
+    fn room(&self, ip: IpAddr, limit: Option<u32>) -> bool {
+        limit.is_none_or(|limit| self.shard(ip).get(&ip).copied().unwrap_or(0) < limit)
     }
 
     fn shard(&self, ip: IpAddr) -> std::sync::MutexGuard<'_, HashMap<IpAddr, u32>> {
@@ -220,10 +309,11 @@ impl ConnectionProtocol {
     }
 }
 
-#[derive(Clone, Copy)]
 pub(crate) struct ConnectionPolicy {
     pub(crate) process_total: Option<u32>,
-    listener: ListenerConnectionLimits,
+    listener_total: Option<u32>,
+    listener_per_ip: Option<TrafficLimit>,
+    overrides: Option<Arc<CompiledOverrides<ConcurrentOverride>>>,
     process_per_ip: Option<u32>,
 }
 
@@ -251,21 +341,31 @@ impl ListenerAdmission {
             .get(&self.address.port())
             .and_then(|names| names.iter().filter_map(|name| snapshot.entry_points.get(name.as_ref()))
                 .find(|entry| entry.listen == self.address))
-            .map_or_else(ListenerConnectionLimits::default, |entry| entry.connection_limits);
+            .map(|entry| &entry.connection_limits);
         let process_per_ip = match protocol {
             ConnectionProtocol::Tunnel => protection.connections_per_ip.and_then(|policy| TrafficLimit::resolve(Some(policy), 0)),
             _ => TrafficLimit::resolve(protection.connections_per_ip, self.default_per_ip),
         };
-        ConnectionPolicy { process_total: TrafficLimit::resolve(protocol_limit, default_total), listener, process_per_ip }
+        ConnectionPolicy {
+            process_total: TrafficLimit::resolve(protocol_limit, default_total),
+            listener_total: TrafficLimit::resolve(listener.and_then(|limits| limits.total), u32::MAX),
+            listener_per_ip: listener.and_then(|limits| limits.per_ip),
+            overrides: if matches!(protocol, ConnectionProtocol::Quic) {
+                None
+            } else {
+                listener.and_then(|limits| limits.source_overrides.compiled()).cloned()
+            },
+            process_per_ip,
+        }
     }
 
-    pub(crate) fn room(&self, policy: ConnectionPolicy) -> bool {
-        room(&self.open, TrafficLimit::resolve(policy.listener.total, u32::MAX))
+    pub(crate) fn room(&self, policy: &ConnectionPolicy) -> bool {
+        room(&self.open, policy.listener_total)
     }
 
-    pub(crate) fn claim_total(self: &Arc<Self>, policy: ConnectionPolicy) -> Option<ListenerHold> {
+    pub(crate) fn claim_total(self: &Arc<Self>, policy: &ConnectionPolicy) -> Option<ListenerHold> {
         Some(ListenerHold {
-            _slot: claim_count(&self.open, TrafficLimit::resolve(policy.listener.total, u32::MAX))?,
+            _slot: claim_count(&self.open, policy.listener_total)?,
             _admission: self.clone(),
         })
     }
@@ -287,7 +387,7 @@ impl ListenerAdmission {
             }
             let policy = self.policy(protocol, default_total);
             let event = if let Some(process) = claim_count(open, policy.process_total) {
-                if let Some(listener) = self.claim_total(policy) {
+                if let Some(listener) = self.claim_total(&policy) {
                     return Some((process, listener, policy));
                 }
                 ProtectionEvent::ListenerCapacity
@@ -308,20 +408,48 @@ impl ListenerAdmission {
     pub(crate) fn claim_client(
         &self,
         ip: IpAddr,
-        policy: ConnectionPolicy,
-    ) -> Result<(ClientHold, ClientHold), ProtectionEvent> {
-        let (process, listener) = match policy.listener.per_ip {
-            None => (policy.process_per_ip, None),
-            Some(limit) => (None, TrafficLimit::resolve(Some(limit), 0)),
-        };
-        let event = |error| match error {
-            ClientRejection::Limit => ProtectionEvent::ConnectionsPerIp,
-            ClientRejection::Table => ProtectionEvent::ClientTableFull,
-        };
-        let global = self.process_clients.claim(ip, process).map_err(event)?;
-        let local = self.listener_clients.claim(ip, listener).map_err(event)?;
-        Ok((global, local))
+        policy: &ConnectionPolicy,
+    ) -> Result<ConnectionClients, ProtectionEvent> {
+        self.claim_client_from(ip, None, policy)
     }
+
+    pub(crate) fn claim_client_from(
+        &self,
+        peer: IpAddr,
+        proxy_client: Option<IpAddr>,
+        policy: &ConnectionPolicy,
+    ) -> Result<ConnectionClients, ProtectionEvent> {
+        let ip = proxy_client.unwrap_or(peer);
+        let event = ProtectionEvent::ConnectionsPerIp;
+        let claim = |selection| {
+            let (process, listener) = match selection {
+                Some((address, limit)) if address == ip.to_canonical() => (None, limit),
+                Some(_) => (None, None),
+                None => match policy.listener_per_ip {
+                    None => (policy.process_per_ip, None),
+                    Some(limit) => (None, TrafficLimit::resolve(Some(limit), 0)),
+                },
+            };
+            let global = self.process_clients.claim(ip, process).map_err(|error| client_event(error, event))?;
+            let local = self.listener_clients.claim(ip, listener).map_err(|error| client_event(error, event))?;
+            Ok((global, local))
+        };
+        let (clients, overrides) = if let Some(rules) = &policy.overrides {
+            let sources = SourceAddresses { peer: Some(peer), proxy_client, forwarded_client: None };
+            claim_with_overrides(rules, sources, event,
+                |address, limit| address != ip.to_canonical() || self.listener_clients.room(ip, limit),
+                claim,
+            )?
+        } else {
+            (claim(None)?, None)
+        };
+        Ok(ConnectionClients { _clients: clients, _overrides: overrides })
+    }
+}
+
+pub(crate) struct ConnectionClients {
+    _clients: (ClientHold, ClientHold),
+    _overrides: Option<Box<OverrideHolds>>,
 }
 
 pub(crate) struct ListenerHold {
@@ -333,6 +461,7 @@ pub(crate) struct ListenerHold {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pinghub_config::ListenerConnectionLimits;
 
     #[test]
     fn tightening_or_enabling_a_limit_keeps_existing_permits_counted() {
@@ -358,22 +487,60 @@ mod tests {
         let second = connections.listener(other);
         let ip = "203.0.113.1".parse().unwrap();
         let before = first.policy(ConnectionProtocol::HttpTcp, 16384);
-        let held = first.claim_total(before).unwrap();
-        let client = first.claim_client(ip, before).unwrap();
+        let held = first.claim_total(&before).unwrap();
+        let client = first.claim_client(ip, &before).unwrap();
 
         let mut next = config;
         let cap = Some(TrafficLimit::Count(1.try_into().unwrap()));
-        next.entry_points.get_mut("web").unwrap().connection_limits = ListenerConnectionLimits { total: cap, per_ip: cap };
+        next.entry_points.get_mut("web").unwrap().connection_limits = ListenerConnectionLimits { total: cap, per_ip: cap, ..Default::default() };
         snapshot.store(Arc::new(pinghub_config::compile(&next, 2)));
         let after = first.policy(ConnectionProtocol::HttpTcp, 16384);
-        assert!(!first.room(after));
-        assert!(first.claim_total(after).is_none());
-        assert!(first.claim_client(ip, after).is_err());
-        assert!(second.claim_client(ip, second.policy(ConnectionProtocol::HttpTcp, 16384)).is_ok());
+        assert!(!first.room(&after));
+        assert!(first.claim_total(&after).is_none());
+        assert!(first.claim_client(ip, &after).is_err());
+        assert!(second.claim_client(ip, &second.policy(ConnectionProtocol::HttpTcp, 16384)).is_ok());
         drop(held);
         drop(client);
-        assert!(first.claim_total(after).is_some());
-        assert!(first.claim_client(ip, after).is_ok());
+        assert!(first.claim_total(&after).is_some());
+        assert!(first.claim_client(ip, &after).is_ok());
+    }
+
+    #[test]
+    fn source_connection_group_stays_bounded_across_apply_and_restore() {
+        let config = pinghub_config::load_yaml(r#"
+entryPoints:
+  web:
+    address: 127.0.0.1:8080
+    connectionLimits:
+      perIp: 1
+      total: 8
+      sourceOverrides:
+        - name: runners
+          sourceRange: [192.0.2.0/24]
+          limits: { perIp: off, total: 2 }
+"#).unwrap();
+        let listen = config.entry_points["web"].address.parse().unwrap();
+        let snapshot = Arc::new(ArcSwap::from_pointee(pinghub_config::compile(&config, 1)));
+        let admission = Connections::new(snapshot.clone(), 64, None).listener(listen);
+        let runner = "192.0.2.10".parse().unwrap();
+        let ordinary = "198.51.100.15".parse().unwrap();
+        let policy = admission.policy(ConnectionProtocol::HttpTcp, 16384);
+        let first = admission.claim_client(runner, &policy).unwrap();
+        let second = admission.claim_client(runner, &policy).unwrap();
+        assert!(matches!(admission.claim_client("192.0.2.11".parse().unwrap(), &policy), Err(ProtectionEvent::SourceOverrideCapacity)));
+        let other = admission.claim_client(ordinary, &policy).unwrap();
+        assert!(matches!(admission.claim_client(ordinary, &policy), Err(ProtectionEvent::ConnectionsPerIp)));
+        let mut changed = config.clone();
+        changed.entry_points.get_mut("web").unwrap().connection_limits.source_overrides.rules.clear();
+        snapshot.store(Arc::new(pinghub_config::compile_next(&changed, 2, &snapshot.load())));
+        let policy = admission.policy(ConnectionProtocol::HttpTcp, 16384);
+        assert!(matches!(admission.claim_client(runner, &policy), Err(ProtectionEvent::ConnectionsPerIp)));
+        snapshot.store(Arc::new(pinghub_config::compile_next(&config, 3, &snapshot.load())));
+        let policy = admission.policy(ConnectionProtocol::HttpTcp, 16384);
+        assert!(matches!(admission.claim_client(runner, &policy), Err(ProtectionEvent::SourceOverrideCapacity)));
+        drop(second);
+        assert!(admission.claim_client(runner, &policy).is_ok());
+        drop((first, other));
     }
 
     #[tokio::test]

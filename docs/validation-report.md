@@ -135,3 +135,24 @@ The load driver exercised a stable, unrelated proxy route while each operation r
 ## Lab cleanup
 
 The campaign removed its temporary workspaces, test containers, networks, volumes, and service registrations across macOS, Ubuntu, and Windows. One packaged fixture left root-owned files, which were removed from its dedicated directories. An earlier Windows fixture refused a normal stop, so its verified fixture process was stopped and the service registration was confirmed absent. The source, built console assets, screenshots, and this report were retained.
+
+## Scoped source overrides
+
+The later source-override campaign verified the listener, request admission, and route rate policies on native macOS. Live checks covered the finite shared ceiling, ordinary policy outside the range, trusted PROXY and forwarded identities, expiry, Observe mode, IP deny middleware, preview, named counters, and audited Apply and restore with open connections. Separate live requests exercised PROXY attribution on HTTP/2 over TLS and socket-peer attribution over IPv6. The HTTP/3 regression test confirmed matching and counting a request on its original path. Connection overrides cover TCP. The changed-IP QUIC transition was outside the live checks. The Ubuntu lab was offline during this campaign.
+
+A Windows LAN client opened six connections for each policy state. The default limit admitted one, the Windows IP override admitted three, and disabling the rule returned admissions to one. The named counters recorded three admissions and three shared-cap rejections during enforcement.
+
+The macOS workspace suite passed 364 tests. The console regression suite passed 46 browser checks, including Firefox and WebKit smoke checks, and 11 end-to-end checks. The source override editor passed in both themes at 1440×900, 1024×600, 900×900, 850×430, and 390×844 in Chromium, with additional narrow-window coverage in Firefox and WebKit. An isolated Firefox profile let its browser run without changing the user's profile. The initial gzip-compressed JavaScript and CSS measured 115.32 KiB against the 120 KiB budget.
+
+### Native release comparison
+
+The archived RC2 binary and the candidate ran on the same Mac with the same native origin and offered load. Each configuration served four shuffled 15-second windows at 1,600 requests per second. It delivered 96,000 requests per configuration with zero errors or load shedding. The mixed workload included small responses, 32 KiB responses, and periodic SSE. The candidate miss and match configurations enabled overrides at the connection, request admission, and rate checkpoints. Results are medians across the four windows. Process CPU is relative to one logical core.
+
+| Configuration | Throughput | p95 | p99 | Scheduled p99 | Median CPU | Median peak RSS |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| RC2 | 1,600 req/s | 1.63 ms | 2.65 ms | 7.35 ms | 28.40% | 34.51 MiB |
+| Candidate, no overrides | 1,600 req/s | 1.65 ms | 2.65 ms | 7.40 ms | 27.70% | 34.70 MiB |
+| Candidate, rules miss | 1,600 req/s | 1.60 ms | 2.50 ms | 7.35 ms | 27.55% | 34.00 MiB |
+| Candidate, rules match | 1,600 req/s | 1.55 ms | 2.43 ms | 7.30 ms | 28.25% | 34.16 MiB |
+
+These HTTP/1.1 windows showed no repeatable p99 increase above 5%. They cover a small policy set on one native host. HTTP/2 and HTTP/3 coverage in this campaign was functional.

@@ -12,12 +12,13 @@ use std::time::Duration;
 use ipnet::IpNet;
 
 use arc_swap::ArcSwap;
-use pinghub_config::CompiledSnapshot;
+use pinghub_config::{CompiledSnapshot, SourceAddresses};
 use pinghub_observe::{Metrics, ProtectionEvent};
 use pingora::apps::ServerApp;
 use pingora::listeners::tls::TlsSettings;
 use pingora::protocols::l4::stream::Stream as Transport;
-use pingora::protocols::{GetSocketDigest, Stream};
+use pingora::protocols::raw_connect::ProxyDigest;
+use pingora::protocols::{GetProxyDigest, GetSocketDigest, Stream};
 use pingora::proxy::HttpProxy;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -416,7 +417,7 @@ async fn serve_one(
         let policy = admission.policy(protocol, limit);
         let blocked = if !room(&open, policy.process_total) {
             Some(protocol.event())
-        } else if !admission.room(policy) {
+        } else if !admission.room(&policy) {
             Some(ProtectionEvent::ListenerCapacity)
         } else {
             None
@@ -444,7 +445,7 @@ async fn serve_one(
                     break;
                 };
                 let client = if trusted.is_empty() {
-                    match admission.claim_client(peer.ip(), policy) {
+                    match admission.claim_client(peer.ip(), &policy) {
                         Ok(hold) => Some(hold),
                         Err(event) => {
                             admission.record(event);
@@ -468,12 +469,12 @@ async fn serve_one(
                 tokio::spawn(async move {
                     let _slot = slot;
                     let _listener_slot = listener_slot;
-                    let peer = if trusted.is_empty() {
-                        peer
-                    } else if !trusted.iter().any(|net| net.contains(&peer.ip())) {
+                    let proxy_client = if trusted.is_empty() {
+                        None
+                    } else if !SourceAddresses::trusts(&trusted, peer.ip()) {
                         return;
                     } else {
-                        match read_proxy_header(&mut socket, peer).await {
+                        match read_proxy_header(&mut socket).await {
                             Some(client) => client,
                             None => return,
                         }
@@ -481,7 +482,7 @@ async fn serve_one(
                     let _client = if let Some(hold) = client {
                         hold
                     } else {
-                        match admission.claim_client(peer.ip(), policy) {
+                        match admission.claim_client_from(peer.ip(), proxy_client.map(|addr| addr.ip()), &policy) {
                             Ok(hold) => hold,
                             Err(event) => {
                                 admission.record(event);
@@ -498,7 +499,14 @@ async fn serve_one(
                         }
                     }
                     let mut transport = Transport::from(socket);
-                    transport.set_socket_digest(socket_digest(&transport, peer, local));
+                    transport.set_socket_digest(socket_digest(&transport, proxy_client.unwrap_or(peer), local));
+                    if !trusted.is_empty() {
+                        set_source_addresses(&mut transport, SourceAddresses {
+                            peer: Some(peer.ip()),
+                            proxy_client: proxy_client.map(|addr| addr.ip()),
+                            forwarded_client: None,
+                        });
+                    }
                     let io = if tls {
                         match tokio::time::timeout(Duration::from_secs(60), acceptor.tls_handshake(transport)).await {
                             Ok(Ok(stream)) => Box::new(stream) as Stream,
@@ -538,22 +546,22 @@ pub(crate) fn prepare_socket(socket: &TcpStream) {
 
 const PROXY_V2: &[u8] = b"\r\n\r\n\0\r\nQUIT\n";
 
-async fn read_proxy_header(socket: &mut TcpStream, fallback: SocketAddr) -> Option<SocketAddr> {
+async fn read_proxy_header(socket: &mut TcpStream) -> Option<Option<SocketAddr>> {
     let read = async {
         let mut first = [0u8; 1];
         socket.read_exact(&mut first).await.ok()?;
         if first[0] == b'P' {
-            return read_proxy_v1(socket, fallback).await;
+            return read_proxy_v1(socket).await;
         }
         if first[0] == PROXY_V2[0] {
-            return read_proxy_v2(socket, fallback).await;
+            return read_proxy_v2(socket).await;
         }
         None
     };
     tokio::time::timeout(Duration::from_secs(5), read).await.ok().flatten()
 }
 
-async fn read_proxy_v1(socket: &mut TcpStream, fallback: SocketAddr) -> Option<SocketAddr> {
+async fn read_proxy_v1(socket: &mut TcpStream) -> Option<Option<SocketAddr>> {
     let mut buf = [0u8; 107];
     buf[0] = b'P';
     let mut filled = 1usize;
@@ -568,36 +576,39 @@ async fn read_proxy_v1(socket: &mut TcpStream, fallback: SocketAddr) -> Option<S
         let seen = filled + peeked;
         if let Some(end) = buf[..seen].windows(2).position(|pair| pair == b"\r\n").map(|index| index + 2) {
             socket.read_exact(&mut buf[filled..end]).await.ok()?;
-            return parse_proxy_v1(&buf[..end], fallback);
+            return parse_proxy_v1(&buf[..end]);
         }
         socket.read_exact(&mut buf[filled..seen]).await.ok()?;
         filled = seen;
     }
 }
 
-fn parse_proxy_v1(line: &[u8], fallback: SocketAddr) -> Option<SocketAddr> {
+fn parse_proxy_v1(line: &[u8]) -> Option<Option<SocketAddr>> {
     let text = std::str::from_utf8(line).ok()?.trim_end();
     let mut parts = text.split(' ');
     if parts.next() != Some("PROXY") {
         return None;
     }
     match parts.next() {
-        Some("UNKNOWN") => Some(fallback),
-        Some("TCP4") | Some("TCP6") => {
+        Some("UNKNOWN") => Some(None),
+        Some(family @ ("TCP4" | "TCP6")) => {
             let src: IpAddr = parts.next()?.parse().ok()?;
-            let _dst = parts.next()?;
+            let dst: IpAddr = parts.next()?.parse().ok()?;
+            if src.is_ipv4() != (family == "TCP4") || src.is_ipv4() != dst.is_ipv4() {
+                return None;
+            }
             let sport: u16 = parts.next()?.parse().ok()?;
             let _dport: u16 = parts.next()?.parse().ok()?;
             if parts.next().is_some() {
                 return None;
             }
-            Some(SocketAddr::new(src, sport))
+            Some(Some(SocketAddr::new(src, sport)))
         }
         _ => None,
     }
 }
 
-async fn read_proxy_v2(socket: &mut TcpStream, fallback: SocketAddr) -> Option<SocketAddr> {
+async fn read_proxy_v2(socket: &mut TcpStream) -> Option<Option<SocketAddr>> {
     let mut header = [0u8; 15];
     socket.read_exact(&mut header).await.ok()?;
     if &header[..11] != &PROXY_V2[1..] {
@@ -614,20 +625,21 @@ async fn read_proxy_v2(socket: &mut TcpStream, fallback: SocketAddr) -> Option<S
         if len > 0 {
             socket.read_exact(&mut body[..len]).await.ok()?;
         }
-        return proxy_v2_address(ver_cmd, family, &body[..len], fallback);
+        return proxy_v2_address(ver_cmd, family, &body[..len]);
     }
     let mut body = vec![0u8; len];
     socket.read_exact(&mut body).await.ok()?;
-    proxy_v2_address(ver_cmd, family, &body, fallback)
+    proxy_v2_address(ver_cmd, family, &body)
 }
 
-fn proxy_v2_address(ver_cmd: u8, family: u8, body: &[u8], fallback: SocketAddr) -> Option<SocketAddr> {
+fn proxy_v2_address(ver_cmd: u8, family: u8, body: &[u8]) -> Option<Option<SocketAddr>> {
     if ver_cmd >> 4 != 2 {
         return None;
     }
     match ver_cmd & 0x0f {
-        0 => Some(fallback),
-        1 => address_block(family >> 4, body).or(Some(fallback)),
+        0 => Some(None),
+        1 if matches!(family, 0x11 | 0x21) => address_block(family >> 4, body).map(Some),
+        1 => Some(None),
         _ => None,
     }
 }
@@ -647,6 +659,12 @@ fn address_block(family: u8, body: &[u8]) -> Option<SocketAddr> {
         }
         _ => None,
     }
+}
+
+// Only the listener sets this metadata. Incoming headers cannot set it.
+pub(crate) fn set_source_addresses(transport: &mut Transport, addresses: SourceAddresses) {
+    let response = pingora::http::ResponseHeader::build(200, None).expect("valid status");
+    transport.set_proxy_digest(ProxyDigest::new(Box::new(response), Some(Box::new(addresses))));
 }
 
 fn socket_digest(stream: &Transport, peer: SocketAddr, local: SocketAddr) -> pingora::protocols::SocketDigest {
@@ -705,14 +723,13 @@ mod tests {
         let mut first = [0u8; 1];
         server.read_exact(&mut first).await.unwrap();
         assert_eq!(first[0], b'P');
-        let peer = super::read_proxy_v1(&mut server, "127.0.0.1:1".parse().unwrap()).await.unwrap();
+        let peer = super::read_proxy_v1(&mut server).await.unwrap().unwrap();
         assert_eq!(peer, "203.0.113.9:50000".parse::<SocketAddr>().unwrap());
         let mut rest = [0u8; 4];
         server.read_exact(&mut rest).await.unwrap();
         assert_eq!(&rest, b"GET ");
-        let fallback = "127.0.0.1:9".parse().unwrap();
-        assert_eq!(super::parse_proxy_v1(b"PROXY UNKNOWN\r\n", fallback), Some(fallback));
-        assert!(super::parse_proxy_v1(b"PROXY TCP4 203.0.113.9\r\n", fallback).is_none());
+        assert_eq!(super::parse_proxy_v1(b"PROXY UNKNOWN\r\n"), Some(None));
+        assert!(super::parse_proxy_v1(b"PROXY TCP4 203.0.113.9\r\n").is_none());
         let v4 = [203, 0, 113, 9, 127, 0, 0, 1, 0xc3, 0x50, 0x1f, 0x90];
         assert_eq!(super::address_block(1, &v4), Some("203.0.113.9:50000".parse().unwrap()));
         let mut v6 = [0u8; 36];
@@ -723,7 +740,7 @@ mod tests {
         v6[33] = 0xbb;
         assert_eq!(super::address_block(2, &v6), Some("[2001::1]:443".parse().unwrap()));
         assert!(super::address_block(1, &[1, 2, 3]).is_none());
-        assert_eq!(super::proxy_v2_address(0x20, 0x11, &[], fallback), Some(fallback));
+        assert_eq!(super::proxy_v2_address(0x20, 0x11, &[]), Some(None));
         client.await.unwrap();
     }
 
@@ -1500,6 +1517,7 @@ http:
             redirect_to: None,
             max_body_bytes: Some(0),
             connection_limits: Default::default(),
+            concurrency_overrides: Default::default(),
             tcp_target: None,
             proxy_protocol: trusted.iter().map(|item| item.parse().unwrap()).collect(),
             client_ca_pem: ca.into(),

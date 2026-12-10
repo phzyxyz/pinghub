@@ -6,6 +6,7 @@ use serde::Deserialize;
 
 use crate::model::*;
 use crate::parse_duration;
+use crate::source_policy::{validate_overrides, AddressSource};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ValidationError {
@@ -73,6 +74,20 @@ pub fn validate(config: &Config) -> Vec<ValidationError> {
         errors.push(err("", "at least one entrypoint is required"));
     }
     for (name, entry) in &config.entry_points {
+        let conn_sources = if entry.proxy_protocol.is_some() && entry.tcp.is_none() {
+            &[AddressSource::Peer, AddressSource::ProxyClient][..]
+        } else {
+            &[AddressSource::Peer][..]
+        };
+        let request_sources = if entry.tcp.is_some() {
+            &[][..]
+        } else if entry.proxy_protocol.is_some() {
+            &[AddressSource::Peer, AddressSource::ProxyClient, AddressSource::ForwardedClient][..]
+        } else {
+            &[AddressSource::Peer, AddressSource::ForwardedClient][..]
+        };
+        validate_overrides(&entry.connection_limits.source_overrides, &format!("entryPoints.{name}.connectionLimits.sourceOverrides"), conn_sources, &mut errors);
+        validate_overrides(&entry.http.concurrency_overrides, &format!("entryPoints.{name}.http.concurrencyOverrides"), request_sources, &mut errors);
         if let Some(proxy) = &entry.proxy_protocol {
             if proxy.trusted.is_empty() {
                 errors.push(err(&format!("entryPoints.{name}.proxyProtocol.trusted"), "name at least one network"));
@@ -397,6 +412,8 @@ fn validate_middleware(
             }
         }
         Middleware::RateLimit { rate_limit } => {
+            validate_overrides(&rate_limit.source_overrides, &format!("{path}.rateLimit.sourceOverrides"),
+                &[AddressSource::Peer, AddressSource::ProxyClient, AddressSource::ForwardedClient], errors);
             if rate_limit.average == 0 && rate_limit.burst == 0 {
                 errors.push(err(&path, "rateLimit average or burst must be greater than 0"));
             }
@@ -864,6 +881,7 @@ http:
                     tls: Some(crate::EntrypointTls::default()),
                     max_body_bytes: 32 * 1024 * 1024,
                     disable_body_limit: false,
+                    concurrency_overrides: Default::default(),
                 },
                 tcp: Some(crate::EntryPointTcp { target: "127.0.0.1:54329".into() }),
                 proxy_protocol: None,

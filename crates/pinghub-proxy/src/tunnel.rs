@@ -233,9 +233,9 @@ async fn serve_shared(
     loop {
         if crate::inherit::released(&release) { break; }
         let policy = admission.as_ref().map(|item| item.policy(protocol, limit));
-        let blocked = if !room(&open, policy.map_or(Some(limit), |item| item.process_total)) {
+        let blocked = if !room(&open, policy.as_ref().map_or(Some(limit), |item| item.process_total)) {
             Some(protocol.event())
-        } else if admission.as_ref().zip(policy).is_some_and(|(item, policy)| !item.room(policy)) {
+        } else if admission.as_ref().zip(policy.as_ref()).is_some_and(|(item, policy)| !item.room(policy)) {
             Some(ProtectionEvent::ListenerCapacity)
         } else {
             None
@@ -260,7 +260,7 @@ async fn serve_shared(
                     let Some((slot, listener_slot, policy)) = item.claim_tcp(&open, protocol, limit, &mut shutdown, &release).await else {
                         break;
                     };
-                    match item.claim_client(peer.ip(), policy) {
+                    match item.claim_client(peer.ip(), &policy) {
                         Ok(hold) => (slot, Some((listener_slot, hold))),
                         Err(event) => {
                             item.record(event);

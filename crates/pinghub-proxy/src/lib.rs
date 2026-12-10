@@ -28,10 +28,10 @@ use flate2::write::GzEncoder;
 use flate2::Compression;
 use http::Uri;
 use ipnet::IpNet;
-use pinghub_config::{CompiledEntry, CompiledRedirect, CompiledService, CompiledSnapshot};
+use pinghub_config::{CompiledEntry, CompiledRedirect, CompiledService, CompiledSnapshot, SourceAddresses};
 use pinghub_match::{self, Request as MatchRequest};
 use pinghub_middleware::{
-    apply_from, apply_response_headers, cache_ttl, cached_reply, decorate_reply, hidden_response_headers, render_error, route_body_limit, status_matches, stripped_request_headers, CachePlan,
+    apply_from_with_sources, apply_response_headers, cache_ttl, cached_reply, decorate_reply, hidden_response_headers, render_error, route_body_limit, status_matches, stripped_request_headers, CachePlan,
     CacheSlot, ChainEnv, ChainOutcome, Effects, MirrorPlan, RateStamp, Reply, RequestMut,
 };
 use pinghub_observe::{now_millis, AccessEvent, Lane, LogHub, Metrics, TraceHub};
@@ -546,11 +546,18 @@ impl ProxyHttp for Hub {
         let per_client = pinghub_config::TrafficLimit::resolve(
             snapshot.config.traffic_protection.in_flight_requests_per_ip, snapshot.config.observe.max_in_flight_per_client,
         );
-        if let Some(reason) = ctx.permit.as_mut().and_then(|permit| permit.claim_client(client_ip, per_client).err()) {
-            let event = match reason {
+        let request_overrides = entry.and_then(|entry| entry.concurrency_overrides.compiled());
+        let sources = request_overrides.is_some().then(|| {
+            request_sources(session, entry, &snapshot.trusted_proxies, peer.map(|addr| addr.ip()))
+        });
+        let rejected = ctx.permit.as_mut().and_then(|permit| match (request_overrides, sources) {
+            (Some(rules), Some(sources)) => permit.claim_client_with_overrides(client_ip, per_client, rules, sources).err(),
+            _ => permit.claim_client(client_ip, per_client).err().map(|error| match error {
                 admit::ClientRejection::Limit => pinghub_observe::ProtectionEvent::InFlightRequestsPerIp,
                 admit::ClientRejection::Table => pinghub_observe::ProtectionEvent::ClientTableFull,
-            };
+            }),
+        });
+        if let Some(event) = rejected {
             self.metrics.record_protection(event);
             ctx.permit = None;
             return answer_static(
@@ -639,6 +646,11 @@ impl ProxyHttp for Hub {
         ctx.retries_left = router.retries;
         ctx.retry_statuses = Arc::clone(&router.retry_statuses);
         ctx.allow_any_method_retry = router.allow_any_method_retry;
+        let sources = if sources.is_none() && router.has_rate_overrides {
+            Some(request_sources(session, entry, &snapshot.trusted_proxies, peer.map(|addr| addr.ip())))
+        } else {
+            sources
+        };
         let mut headers_rewritten = router.rewrites_request_headers;
         let mut request = RequestMut {
             method: std::mem::take(&mut ctx.method),
@@ -658,7 +670,7 @@ impl ProxyHttp for Hub {
         let mut effects = Effects::default();
         let mut index = 0;
         loop {
-            match apply_from(&router.middlewares, index, &mut request, &self.chain) {
+            match apply_from_with_sources(&router.middlewares, index, &mut request, &self.chain, sources) {
                 ChainOutcome::Respond(reply) => {
                     use pinghub_middleware::PolicyDenial;
                     use pinghub_observe::ProtectionEvent;
@@ -2412,6 +2424,37 @@ fn quoted_forwarded(value: &str) -> String {
     out
 }
 
+fn request_sources(
+    session: &Session,
+    entry: Option<&CompiledEntry>,
+    trusted: &[IpNet],
+    socket: Option<IpAddr>,
+) -> SourceAddresses {
+    let downstream = session.as_downstream();
+    let recorded = downstream.digest()
+        .and_then(|digest| digest.proxy_digest.as_ref())
+        .and_then(|digest| digest.user_data.as_deref())
+        .and_then(|data| data.downcast_ref::<SourceAddresses>());
+    let mut sources = recorded.copied().unwrap_or(SourceAddresses {
+        peer: socket, proxy_client: None, forwarded_client: None,
+    });
+    if sources.proxy_client.is_some() && !sources.peer.is_some_and(|ip| {
+        entry.is_some_and(|entry| SourceAddresses::trusts(&entry.proxy_protocol, ip))
+    }) {
+        sources.proxy_client = None;
+    }
+    if let Some(sender) = sources.proxy_client.or(sources.peer) {
+        // A revoked PROXY connection delivered its HTTP request through a different sender.
+        if recorded.is_none() || sources.proxy_client.is_some() || socket == Some(sender) {
+            let mut values = downstream.req_header().headers.get_all("x-forwarded-for").iter();
+            if let Some(value) = values.next().filter(|_| values.next().is_none()) {
+                sources.forwarded_client = value.to_str().ok().and_then(|value| SourceAddresses::forwarded(trusted, sender, value));
+            }
+        }
+    }
+    sources
+}
+
 fn resolve_client_ip(trusted: &[IpNet], peer: IpAddr, peer_is_trusted: bool, forwarded_for: Option<&str>) -> IpAddr {
     if !peer_is_trusted {
         return peer;
@@ -3374,6 +3417,7 @@ mod header_tests {
             redirect_to: None,
             max_body_bytes: Some(0),
             connection_limits: Default::default(),
+            concurrency_overrides: Default::default(),
             tcp_target: None,
             proxy_protocol: Vec::new(),
             client_ca_pem: ca.into(),

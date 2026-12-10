@@ -1,7 +1,9 @@
 import { useLive } from "../live";
-import { useMemo, useState } from "react";
+import { lazy, Suspense, useMemo, useState } from "react";
 import { api, type Insights, type ProtectionCount } from "../api";
 import { formatBytes, Gauge, Meter, StatusChart, TransferChart, type Sample } from "../charts";
+
+const OverrideActivity = lazy(() => import("./SourceOverrides").then((module) => ({ default: module.OverrideActivity })));
 
 export function InsightsPage() {
   const [data, setData] = useState<Insights | null>(null);
@@ -155,10 +157,12 @@ const PROTECTION_LABELS: Record<string, string> = {
   ip_policy: "IP allow or deny rule",
   request_body: "Request body size",
   login_lockout: "Dashboard sign-in limit",
+  source_override_capacity: "Shared source limit",
 };
 
 function ProtectionSummary({ items }: { items: ProtectionCount[] }) {
   const events = items.filter((item) => item.count > 0);
+  const [details, setDetails] = useState(false);
   return <article className="card protection-summary">
     <h2>Traffic protection</h2>
     {!events.length ? <p className="hint">No limits reached since restart.</p> : <>
@@ -170,6 +174,10 @@ function ProtectionSummary({ items }: { items: ProtectionCount[] }) {
         </tr>)}</tbody>
       </table>
     </>}
+    <details className="protection-details" onToggle={(event) => setDetails(event.currentTarget.open)}>
+      <summary>Source override activity</summary>
+      {details && <Suspense fallback={<p className="sub" role="status">Loading override activity…</p>}><OverrideActivity /></Suspense>}
+    </details>
   </article>;
 }
 

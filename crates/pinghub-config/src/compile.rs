@@ -8,6 +8,7 @@ use pinghub_match::{self, Expr};
 
 use crate::model::*;
 use crate::parse_duration;
+use crate::source_policy::{ConcurrentOverride, OverrideRegistry, RateOverride, SourceOverrides};
 use crate::validate::{parse_listen, parse_upstream, UpstreamTarget};
 
 #[derive(Debug, Clone)]
@@ -23,6 +24,8 @@ pub struct CompiledSnapshot {
     pub entry_points: HashMap<String, CompiledEntry>,
     /// Listener names grouped by port. A specific address comes before a wildcard on the same port.
     pub listeners: HashMap<u16, Arc<[Arc<str>]>>,
+    pub rate_overrides: BTreeMap<String, SourceOverrides<RateOverride>>,
+    override_registry: Arc<OverrideRegistry>,
 }
 
 #[derive(Debug, Clone)]
@@ -34,6 +37,7 @@ pub struct CompiledEntry {
     pub redirect_to: Option<CompiledRedirect>,
     pub max_body_bytes: Option<u64>,
     pub connection_limits: crate::ListenerConnectionLimits,
+    pub concurrency_overrides: SourceOverrides<ConcurrentOverride>,
     /// Present when the listener copies raw bytes instead of speaking HTTP.
     pub tcp_target: Option<std::net::SocketAddr>,
     /// Networks allowed to send a PROXY header. Empty means the header is not accepted.
@@ -74,6 +78,7 @@ pub struct CompiledRouter {
     pub retry_statuses: Arc<[u16]>,
     /// A header middleware replaces request headers.
     pub rewrites_request_headers: bool,
+    pub has_rate_overrides: bool,
     /// A header middleware adds response headers.
     pub writes_response_headers: bool,
 }
@@ -149,6 +154,24 @@ fn tls_slot(url: &str, tls: &crate::UpstreamTls) -> String {
 
 /// `config` must already have passed [`crate::validate`].
 pub fn compile(config: &Config, version: u64) -> CompiledSnapshot {
+    compile_with_registry(config, version, Arc::new(OverrideRegistry::default()))
+}
+
+/// Preserve live override budgets across Apply and history restore.
+pub fn compile_next(config: &Config, version: u64, previous: &CompiledSnapshot) -> CompiledSnapshot {
+    compile_with_registry(config, version, Arc::clone(&previous.override_registry))
+}
+
+fn compile_with_registry(config: &Config, version: u64, override_registry: Arc<OverrideRegistry>) -> CompiledSnapshot {
+    let rate_overrides: BTreeMap<_, _> = config.http.middlewares.iter().filter_map(|(name, middleware)| {
+        let Middleware::RateLimit { rate_limit } = middleware else { return None };
+        if rate_limit.source_overrides.is_empty() {
+            return None;
+        }
+        let mut rules = rate_limit.source_overrides.clone();
+        rules.seal(&override_registry, &format!("rate:{name}"));
+        Some((name.clone(), rules))
+    }).collect();
     let entry_points = config
         .entry_points
         .iter()
@@ -168,6 +191,14 @@ pub fn compile(config: &Config, version: u64) -> CompiledSnapshot {
                 .tcp
                 .as_ref()
                 .map(|tcp| parse_listen(&tcp.target).expect("validated tcp target"));
+            let mut connection_limits = entry.connection_limits.clone();
+            if !connection_limits.source_overrides.is_empty() {
+                connection_limits.source_overrides.seal(&override_registry, &format!("connection:{name}"));
+            }
+            let mut concurrency_overrides = entry.http.concurrency_overrides.clone();
+            if !concurrency_overrides.is_empty() {
+                concurrency_overrides.seal(&override_registry, &format!("request:{name}"));
+            }
             (
                 name.clone(),
                 CompiledEntry {
@@ -177,7 +208,8 @@ pub fn compile(config: &Config, version: u64) -> CompiledSnapshot {
                     tls: entry.http.tls.is_some(),
                     redirect_to,
                     max_body_bytes: (!entry.http.disable_body_limit).then_some(entry.http.max_body_bytes),
-                    connection_limits: entry.connection_limits,
+                    connection_limits,
+                    concurrency_overrides,
                     tcp_target,
                     proxy_protocol: entry
                         .proxy_protocol
@@ -287,7 +319,7 @@ pub fn compile(config: &Config, version: u64) -> CompiledSnapshot {
             .unwrap_or_else(|| pinghub_match::specificity(&expr))
             - index as i64;
         let mut middlewares = expand_chain(&router.middlewares, &config.http.middlewares);
-        seal_allow_lists(&mut middlewares);
+        seal_source_policies(&mut middlewares, &rate_overrides);
         let retries = middlewares.iter().rev().find_map(|(_, item)| match item {
             Middleware::Retry { retry } => Some(retry.attempts),
             _ => None,
@@ -304,6 +336,9 @@ pub fn compile(config: &Config, version: u64) -> CompiledSnapshot {
         let rewrites_request_headers = rewrites_request_headers(&middlewares);
         let writes_response_headers = writes_response_headers(&middlewares);
         let retry_statuses = compiled_retry_statuses(&middlewares);
+        let has_rate_overrides = middlewares.iter().any(|(_, middleware)| {
+            matches!(middleware, Middleware::RateLimit { rate_limit } if !rate_limit.source_overrides.is_empty())
+        });
         routers.push(CompiledRouter {
             name: Arc::<str>::from(name.as_str()),
             entry_points,
@@ -316,6 +351,7 @@ pub fn compile(config: &Config, version: u64) -> CompiledSnapshot {
                 .map(|item| Arc::clone(&item.name))
                 .unwrap_or_else(|| Arc::from(router.service.as_str())),
             middlewares,
+            has_rate_overrides,
             cert_resolver: router
                 .tls
                 .as_ref()
@@ -342,6 +378,8 @@ pub fn compile(config: &Config, version: u64) -> CompiledSnapshot {
         entry_points,
         listeners,
         trusted_proxies: config.trusted_proxies.iter().map(|raw| trusted_net(raw)).collect(),
+        rate_overrides,
+        override_registry,
     }
 }
 
@@ -444,11 +482,18 @@ fn header_plan(middlewares: &[(String, Middleware)], services: &HashMap<String, 
     (all, Arc::from(names))
 }
 
-fn seal_allow_lists(middlewares: &mut [(String, Middleware)]) {
-    for (_, item) in middlewares {
+fn seal_source_policies(
+    middlewares: &mut [(String, Middleware)], rate_overrides: &BTreeMap<String, SourceOverrides<RateOverride>>,
+) {
+    for (name, item) in middlewares {
         match item {
             Middleware::IpAllowList { ip_allow_list } => ip_allow_list.seal(),
             Middleware::IpDenyList { ip_deny_list } => ip_deny_list.seal(),
+            Middleware::RateLimit { rate_limit } => {
+                if let Some(rules) = rate_overrides.get(name) {
+                    rate_limit.source_overrides = rules.clone();
+                }
+            }
             _ => {}
         }
     }

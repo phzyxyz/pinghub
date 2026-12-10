@@ -138,6 +138,71 @@ Attach `rateLimit`, `inFlightReq`, `ipAllowList`, `ipDenyList`, or `maxBody` mid
 
 **Insights → Traffic protection** shows process totals since restart and the busiest listener and route scopes. Connection capacity events can also indicate a pause in acceptance while slots are occupied. Prometheus exposes the totals as `pinghub_protection_events_total{reason="…"}`. The controls protect resources at the proxy and upstream. Ask the network provider to filter floods that saturate the server's link.
 
+### Source limit overrides
+
+Use **Entrypoints → Traffic protection** to change the connection or concurrent request limit for named IPv4 and IPv6 addresses and CIDRs. Use **Middlewares → Rate limit** to change request rate and burst on the routes that attach a named middleware. The editor defaults new rules to **Observe**. Use **Check a sample address** to confirm the address Pinghub would use and which rule matches before saving. Then check **Insights → Traffic protection → Source override activity** before changing the rule to **Enforce**.
+
+| Scope | Replaces | Still applies |
+| --- | --- | --- |
+| TCP connections | Inherited process or listener per-IP count at the selected listener | Listener total, transport total, and the override's finite shared total |
+| Concurrent HTTP requests | Process per-IP request limit on the selected entrypoint | Process request total, HTTP/3 request total, route concurrency, and the override's finite shared total |
+| HTTP rate limit | Rate and burst for the selected middleware | Finite shared rate and burst, plus any other middleware in the chain |
+
+Set a finite per-IP limit for routine use. Use `off` only when the shared cap alone fits the workload. These overrides leave IP allow and deny rules, auth, mutual TLS, body limits, and upstream timeouts in effect. Keep a route's budgets independent by attaching a distinct rate-limit middleware to it. A shared middleware shares one budget across its routes. Counts and rate buckets are local to each Pinghub process.
+
+| Situation | Scope and address to use |
+| --- | --- |
+| Health checks or diagnostics | Use a dedicated private entrypoint or a narrowly routed health endpoint. Match the socket peer of the known probe and keep a small shared limit. An exception on a busy public listener cannot reserve a slot. |
+| Bulk jobs, CI and deployments | Match a runner's static IPv4 or IPv6 egress on the upload or job route. Use a finite burst and expiration for a release or backfill. Retain request-body limits and service authentication. |
+| Shared office, VPN or carrier NAT | Measure the observed capacity first. A larger finite cap on the known egress address treats all callers there as one shared group. Identify tenants at the application layer when they need independent budgets. [Cloudflare's notes on NAT and rate limits](https://developers.cloudflare.com/waf/rate-limiting-rules/parameters/#with-the-same-characteristics) |
+| Reverse proxy, CDN or gateway | Use the forwarded client address for HTTP policy. Trust only the proxy networks that control the forwarding chain. A peer override for an edge proxy covers all traffic arriving from that proxy, so keep a shared cap. Restrict origin access to the proxy networks. [Envoy's trust model for forwarded headers](https://www.envoyproxy.io/docs/envoy/latest/configuration/http/http_conn_man/headers#the-trusted-client-address) |
+| L4 load balancer | Use the PROXY client only on a listener configured for PROXY and limited to the selected balancer's network. Use the socket peer for probes delivered without client data. [PROXY protocol specification](https://www.haproxy.org/download/3.0/doc/proxy-protocol.txt) · [AWS Network Load Balancer behavior](https://docs.aws.amazon.com/elasticloadbalancing/latest/network/edit-target-group-attributes.html) |
+| Containers and Kubernetes | Preview the address visible at Pinghub. SNAT can collapse separate workloads onto one peer. Kubernetes source preservation depends on service topology and external traffic policy. [Kubernetes source IP behavior](https://kubernetes.io/docs/tutorials/services/source-ip/) |
+| Webhooks and vendors | Prefer authenticated signatures and stable, documented egress ranges. Scope any exception to the receiver route and use a finite budget even when a provider rotates its addresses. |
+| Database tunnel, WebSocket, SSE or gRPC streaming | Adjust connection or concurrent-request limits for long-lived sessions. A request burst allowance does little for sockets or streams that stay open for minutes. |
+
+With multiple matching rules, Pinghub prefers a verified forwarded client, then a verified PROXY client, then the socket peer. For each address source, the most specific CIDR wins. Duplicate canonical ranges within an address source are rejected. IPv4-mapped IPv6 addresses match their canonical IPv4 form. Disabled and expired rules are ignored. An enabled Observe rule is evaluated separately from enforcement. Its counters show estimated changes at that policy checkpoint. A request that was rejected by a different check may still be rejected when the override is enforced.
+
+A PROXY `UNKNOWN` or `LOCAL` preface provides no client identity. TLS byte tunnels support socket peers. HTTP forwarding requires a trusted sender and one unambiguous `X-Forwarded-For` value. Pinghub walks the trusted suffix right to left and uses the first untrusted address. When a request has no verified source for the rule, its ordinary limits apply. HTTP/3 connection limits keep their ordinary policy. HTTP/3 requests use the verified peer from the original path, with no elevated match on a changed IP. [QUIC path validation](https://www.rfc-editor.org/rfc/rfc9000.html#section-8.2)
+
+For TCP connections with a peer-based override behind PROXY, the rule's per-IP counter groups traffic by the load balancer's socket IP. For forwarded HTTP clients, a rule can instead count the verified client. Open sessions keep their holds during Apply and restore. The shared rule budget starts accounting when work first matches the rule. Older work remains counted against the existing listener and process budgets. Rule counters reflect requests and connections at this checkpoint; a later route or upstream may still refuse them. Observe comparisons are estimates because denied work has no lifetime to measure. Under saturation, the global pools still protect the process. Coordinate with the network provider or edge mitigation service for floods that saturate the network link. Fleet-wide quotas need separate coordination. [Envoy global rate-limit architecture](https://www.envoyproxy.io/docs/envoy/latest/intro/arch_overview/other_features/global_rate_limiting)
+
+An excerpt for an HTTP entrypoint and an attached rate middleware:
+
+```yaml
+entryPoints:
+  websecure:
+    address: 0.0.0.0:8443
+    connectionLimits:
+      total: 1000
+      sourceOverrides:
+        - name: office-egress
+          source: peer
+          sourceRange: [192.0.2.12, "2001:db8:12::/64"]
+          mode: observe
+          reason: Shared office VPN
+          limits: { perIp: 120, total: 240 }
+    http:
+      tls: {}
+      concurrencyOverrides:
+        - name: job-runner
+          sourceRange: [198.51.100.15/32]
+          limits: { perIp: 300, total: 450 }
+http:
+  middlewares:
+    job-rate:
+      rateLimit:
+        average: 20
+        burst: 30
+        sourceOverrides:
+          - name: job-runner
+            sourceRange: [198.51.100.15/32]
+            mode: observe
+            limits: { average: 60, burst: 90, totalAverage: 80, totalBurst: 100 }
+```
+
+Set `expiresAtUnix` in seconds or use the local-time picker. Each scope supports up to 64 rules and 256 ranges. The authenticated endpoints `POST /api/protection/preview` and `GET /api/protection/overrides` provide match explanations and paginated live counters. Counters contain no client IP labels. Config History records the operator and changed scopes, retains the corresponding YAML, and restores previous rules through the usual Apply pipeline. Use the YAML export to carry overrides to another Pinghub instance. The Nginx-shaped editor preserves overrides on matching listeners and rate middlewares when applying edits.
+
 ## Workload metrics
 
 Add mappings to the active YAML when the process and route use different names or when a route serves gRPC or a stream.

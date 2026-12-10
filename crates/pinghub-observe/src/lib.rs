@@ -251,10 +251,11 @@ pub enum ProtectionEvent {
     IpPolicy,
     RequestBody,
     LoginLockout,
+    SourceOverrideCapacity,
 }
 
 impl ProtectionEvent {
-    const ALL: [Self; 14] = [
+    const ALL: [Self; 15] = [
         Self::TcpCapacity,
         Self::QuicCapacity,
         Self::QuicRequests,
@@ -269,6 +270,7 @@ impl ProtectionEvent {
         Self::IpPolicy,
         Self::RequestBody,
         Self::LoginLockout,
+        Self::SourceOverrideCapacity,
     ];
 
     fn as_str(self) -> &'static str {
@@ -287,6 +289,7 @@ impl ProtectionEvent {
             Self::IpPolicy => "ip_policy",
             Self::RequestBody => "request_body",
             Self::LoginLockout => "login_lockout",
+            Self::SourceOverrideCapacity => "source_override_capacity",
         }
     }
 }

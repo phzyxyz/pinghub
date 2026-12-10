@@ -4,14 +4,20 @@ mod compile;
 mod history;
 mod model;
 mod nginx;
+mod source_policy;
 mod validate;
 
 pub use compile::{
-    compile, CompiledEntry, CompiledHealth, CompiledRedirect, CompiledRouter, CompiledServer,
+    compile, compile_next, CompiledEntry, CompiledHealth, CompiledRedirect, CompiledRouter, CompiledServer,
     CompiledService, CompiledSnapshot,
 };
-pub use history::{write_atomic, HistoryItem, HistoryStore};
+pub use history::{write_atomic, HistoryAudit, HistoryItem, HistoryStore};
 pub use model::*;
+pub use source_policy::{
+    AddressSource, CompiledOverride, CompiledOverrides, ConcurrentOverride, OverrideBucket,
+    OverrideCapacity, OverrideHold, OverrideMode, OverrideRuntime, OverrideSelection, OverrideStats,
+    RateOverride, SourceAddresses, SourceOverride, SourceOverrides,
+};
 pub use nginx::{from_nginx, from_nginx_import, nginx_certificate_references, partial_nginx_import, to_nginx};
 pub use pinghub_match::{Expr, ParseError};
 pub use validate::{load_yaml, parse_listen, parse_status_ranges, parse_trace_endpoint, parse_upstream, validate, UpstreamTarget, ValidationError};

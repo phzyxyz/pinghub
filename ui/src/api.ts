@@ -11,6 +11,66 @@ export interface TrafficProtection {
   loginLockout?: { enabled: boolean; failedAttempts: number; lockSeconds: number };
 }
 
+export type AddressSource = "peer" | "proxyClient" | "forwardedClient";
+export type OverrideMode = "enforce" | "observe" | "disabled";
+export type OverrideScope = "connection" | "request" | "rate";
+
+export interface SourceOverride {
+  name: string;
+  source: AddressSource;
+  mode: OverrideMode;
+  sourceRange: string[];
+  expiresAtUnix?: number;
+  reason?: string;
+  limits: { perIp: TrafficLimit; total: number } | {
+    average: TrafficLimit; burst?: number; totalAverage: number; totalBurst?: number;
+  };
+}
+
+export interface OverrideDraft {
+  scope: OverrideScope;
+  rules: SourceOverride[];
+  trustedPeers?: string[];
+  tunnel?: boolean;
+}
+
+interface OverrideMatch {
+  name: string;
+  source: AddressSource;
+  address: string;
+  limits: SourceOverride["limits"];
+}
+
+export interface OverridePreview {
+  blocked: boolean;
+  enforce: OverrideMatch | null;
+  observe: OverrideMatch | null;
+  addresses: Record<AddressSource, string | null>;
+}
+
+export interface OverrideStats {
+  scope: OverrideScope;
+  scopeName: string;
+  name: string;
+  source: AddressSource;
+  mode: OverrideMode;
+  expired: boolean;
+  stats: {
+    active: number;
+    admitted: number;
+    limited: number;
+    observed: number;
+    wouldAdmit: number;
+    wouldLimit: number;
+  };
+}
+
+export interface OverrideStatsPage {
+  items: OverrideStats[];
+  total: number;
+  nextOffset: number | null;
+}
+
 export interface ProtectionCount {
   scope?: string;
   reason: string;
@@ -19,7 +79,7 @@ export interface ProtectionCount {
 
 export interface EntryPoint {
   address: string;
-  connectionLimits?: { total?: TrafficLimit; perIp?: TrafficLimit };
+  connectionLimits?: { total?: TrafficLimit; perIp?: TrafficLimit; sourceOverrides?: SourceOverride[] };
   http: {
     redirections?: {
       entryPoint?: { to: string; scheme: string; permanent: boolean } | null;
@@ -27,6 +87,7 @@ export interface EntryPoint {
     tls?: { clientCaPem?: string } | null;
     maxBodyBytes: number;
     disableBodyLimit?: boolean;
+    concurrencyOverrides?: SourceOverride[];
   };
   tcp?: { target: string } | null;
   proxyProtocol?: { trusted: string[] } | null;
@@ -123,6 +184,7 @@ export interface ConfigDiff {
 export interface HistoryItem {
   id: number;
   savedAtUnix: number;
+  audit?: { actor: string; sourceScopes: string[] };
 }
 
 export interface AccessEvent {
@@ -173,6 +235,10 @@ export const api = {
   applyNginx: (nginx: string) => send<ConfigView>("/api/config/nginx/apply", { method: "POST", body: JSON.stringify({ nginx }) }),
   explain: (body: { method: string; host: string; path: string; entryPoint?: string }) =>
     send<ExplainView>("/api/explain", { method: "POST", body: JSON.stringify(body) }),
+  previewOverrides: (body: { draft: OverrideDraft; peer?: string; proxyClient?: string; forwardedFor?: string }) =>
+    send<OverridePreview>("/api/protection/preview", { method: "POST", body: JSON.stringify(body) }),
+  overrideStats: (offset = 0, signal?: AbortSignal) =>
+    send<OverrideStatsPage>(`/api/protection/overrides?offset=${offset}`, { signal }),
   history: () => send<HistoryItem[]>("/api/history"),
   restore: (id: number) => send<ConfigView>(`/api/history/${id}/restore`, { method: "POST" }),
   putRouter: (name: string, body: Router) => send<ConfigView>(`/api/routers/${encodeURIComponent(name)}`, { method: "PUT", body: JSON.stringify(body) }),

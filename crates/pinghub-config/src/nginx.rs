@@ -14,6 +14,13 @@ use crate::{
 
 pub fn to_nginx(config: &Config) -> String {
     let mut out = String::from("# Pinghub proxy, written as nginx.\n# Apply stores this as the live snapshot. The other pages edit that same snapshot.\n\n");
+    if config.entry_points.values().any(|entry| {
+        !entry.connection_limits.source_overrides.is_empty() || !entry.http.concurrency_overrides.is_empty()
+    }) || config.http.middlewares.values().any(|item| {
+        matches!(item, Middleware::RateLimit { rate_limit } if !rate_limit.source_overrides.is_empty())
+    }) {
+        out.push_str("# Manage source limit overrides in the YAML view. This export omits their definitions.\n\n");
+    }
     out.push_str(&format!("pinghub_admin {};\n\n", q(&config.admin.address)));
     for proxy in &config.trusted_proxies {
         out.push_str(&format!("set_real_ip_from {};\n", q(proxy)));
@@ -711,7 +718,7 @@ fn ensure_entry(config: &mut Config, listen: &Listen) -> Result<String, String> 
         address: listen.address.clone(),
         tcp: None,
         proxy_protocol: None,
-        http: EntryPointHttp { redirections: None, tls: if listen.ssl { Some(EntrypointTls::default()) } else { None }, max_body_bytes: 32 * 1024 * 1024, disable_body_limit: false },
+        http: EntryPointHttp { redirections: None, tls: if listen.ssl { Some(EntrypointTls::default()) } else { None }, max_body_bytes: 32 * 1024 * 1024, disable_body_limit: false, concurrency_overrides: Default::default() },
     });
     Ok(name)
 }
@@ -1014,7 +1021,7 @@ fn parse_middleware_block(name: &str, body: &[Node]) -> Result<(Middleware, Vec<
                 let average = args.first().ok_or("limit_req needs a rate")?.parse().map_err(|_| "limit_req rate must be a number".to_string())?;
                 let burst = args.iter().find_map(|arg| arg.strip_prefix("burst=")).map(|value| value.parse().map_err(|_| "burst must be a number".to_string())).transpose()?.unwrap_or(0);
                 let status = args.iter().find_map(|arg| arg.strip_prefix("status=")).map(|value| value.parse().map_err(|_| "status must be a number".to_string())).transpose()?.unwrap_or(429);
-                pieces.push(Middleware::RateLimit { rate_limit: RateLimit { average, burst, status } });
+                pieces.push(Middleware::RateLimit { rate_limit: RateLimit { average, burst, status, source_overrides: Default::default() } });
             }
             "limit_conn" => pieces.push(Middleware::InFlightReq { in_flight_req: InFlightReq { amount: one(args, "limit_conn")?.parse().map_err(|_| "limit_conn must be a number".to_string())? } }),
             "client_max_body_size" => pieces.push(Middleware::MaxBody { max_body: MaxBody { bytes: parse_size(&one(args, "client_max_body_size")?)? } }),

@@ -16,7 +16,7 @@ use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use pinghub_acme::{ca_pem, import_provided, reconcile, CertStore, ChallengeStore, PROVIDED_ISSUER};
 use pinghub_config::{
-    compile, load_yaml, redact, Config, EntryPoint, HistoryStore, Middleware, Router as RouteSpec, Service,
+    load_yaml, redact, Config, EntryPoint, HistoryStore, Middleware, Router as RouteSpec, Service,
     ValidationError,
 };
 use pinghub_middleware::ChainEnv;
@@ -35,6 +35,7 @@ mod migration;
 mod migration_control;
 mod migration_import;
 mod proc;
+mod protection;
 mod workload;
 mod workload_exporter;
 use sha2::Digest;
@@ -255,7 +256,7 @@ fn router(state: Arc<Admin>) -> Router {
         .route("/api/ca", get(local_ca))
         .route("/api/logs", get(log_stream))
         .route("/metrics", get(metrics));
-    let app = proc::routes(app);
+    let app = protection::routes(proc::routes(app));
     let app = if state.cicd.is_active() { directories::routes(cicd::routes(app)) } else { app };
     host::routes(deployment::routes(migration::routes(workload::routes(app))))
         .fallback(assets)
@@ -492,9 +493,19 @@ fn preserve_traffic_protection(next: &mut Config, current: &Config) {
     next.observe.max_in_flight_per_client = current.observe.max_in_flight_per_client;
     for entry in next.entry_points.values_mut() {
         if let Some(previous) = current.entry_points.values().find(|item| item.address == entry.address) {
-            entry.connection_limits = previous.connection_limits;
+            entry.connection_limits = previous.connection_limits.clone();
             entry.http.disable_body_limit = previous.http.disable_body_limit;
+            entry.http.concurrency_overrides = previous.http.concurrency_overrides.clone();
             entry.http.max_body_bytes = previous.http.max_body_bytes;
+        }
+    }
+    for (name, middleware) in &mut next.http.middlewares {
+        if let (
+            Middleware::RateLimit { rate_limit },
+            Some(Middleware::RateLimit { rate_limit: previous }),
+        ) = (middleware, current.http.middlewares.get(name))
+        {
+            rate_limit.source_overrides = previous.source_overrides.clone();
         }
     }
 }
@@ -796,7 +807,10 @@ async fn commit_locked(state: &Arc<Admin>, config: Config) -> Response {
         Err(CheckError::Yaml(error)) => return (StatusCode::UNPROCESSABLE_ENTITY, Json(msg(error))).into_response(),
         Err(CheckError::Invalid(errors)) => return errors_response(errors),
     };
-    let compiled = compile(&config, version);
+    let previous = state.snapshot.load();
+    let audit = protection::audit(&previous.config, &config, &state.user);
+    let compiled = pinghub_config::compile_next(&config, version, &previous);
+    drop(previous);
     let install = match &state.stage_listeners {
         Some(stage) => match stage(&compiled) {
             Ok(install) => Some(install),
@@ -805,7 +819,7 @@ async fn commit_locked(state: &Arc<Admin>, config: Config) -> Response {
         None => None,
     };
     let history = state.history.clone();
-    let saved = match tokio::task::spawn_blocking(move || history.record(&yaml, &config)).await {
+    let saved = match tokio::task::spawn_blocking(move || history.record_with_audit(&yaml, audit)).await {
         Ok(saved) => saved,
         Err(_) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(msg("config compile was interrupted"))).into_response(),
     };
@@ -1185,7 +1199,7 @@ mod tests {
         let root = std::env::temp_dir().join(format!("pinghub-admin-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
-        let snapshot = Arc::new(arc_swap::ArcSwap::from_pointee(compile(&Config::default(), 1)));
+        let snapshot = Arc::new(arc_swap::ArcSwap::from_pointee(pinghub_config::compile(&Config::default(), 1)));
         let (traces, _) = TraceHub::open();
         let admin = Arc::new(Admin::new(
             snapshot,
@@ -1222,7 +1236,7 @@ mod tests {
         let root = std::env::temp_dir().join(format!("pinghub-admin-retain-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
-        let snapshot = Arc::new(arc_swap::ArcSwap::from_pointee(compile(&Config::default(), 1)));
+        let snapshot = Arc::new(arc_swap::ArcSwap::from_pointee(pinghub_config::compile(&Config::default(), 1)));
         let (traces, _) = TraceHub::open();
         let metrics = Arc::new(Metrics::new());
         metrics.record_io("app", 200, 1, 0, 0);

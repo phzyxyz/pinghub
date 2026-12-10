@@ -7,13 +7,13 @@ use std::collections::{HashMap, VecDeque};
 use std::hash::{BuildHasher, Hasher};
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::Engine;
 use pinghub_config::{
     ApiKeyMw, BasicAuth, ErrorsMw, HeadersMw, IpAllowList, IpDenyList, MaintenanceMw, Middleware, MirrorMw, RateLimit,
-    RedirectRegex, ResponseCache,
+    CompiledOverride, OverrideBucket, RateOverride, RedirectRegex, ResponseCache, SourceAddresses, TrafficLimit,
 };
 use subtle::ConstantTimeEq;
 
@@ -199,6 +199,16 @@ pub fn apply_from(
     request: &mut RequestMut,
     env: &ChainEnv,
 ) -> ChainOutcome {
+    apply_from_with_sources(middlewares, start, request, env, None)
+}
+
+pub fn apply_from_with_sources(
+    middlewares: &[(String, Middleware)],
+    start: usize,
+    request: &mut RequestMut,
+    env: &ChainEnv,
+    sources: Option<SourceAddresses>,
+) -> ChainOutcome {
     let mut effects = Effects::default();
     for (index, (name, middleware)) in middlewares.iter().enumerate().skip(start) {
         if let Middleware::ForwardAuth { forward_auth } = middleware {
@@ -209,7 +219,7 @@ pub fn apply_from(
                 headers: forward_auth.auth_response_headers.clone(),
             };
         }
-        if let Some(reply) = step(middleware, name, request, env, &mut effects) {
+        if let Some(reply) = step(middleware, name, request, env, sources, &mut effects) {
             return ChainOutcome::Respond(reply);
         }
     }
@@ -224,7 +234,7 @@ pub fn apply_expanded(
     let mut effects = Effects::default();
     for (index, middleware) in middlewares.iter().enumerate() {
         let key = format!("{index}:{}", middleware.kind_name());
-        if let Some(reply) = step(middleware, &key, request, env, &mut effects) {
+        if let Some(reply) = step(middleware, &key, request, env, None, &mut effects) {
             return ChainOutcome::Respond(reply);
         }
     }
@@ -236,9 +246,10 @@ fn step(
     key: &str,
     request: &mut RequestMut,
     env: &ChainEnv,
+    sources: Option<SourceAddresses>,
     effects: &mut Effects,
 ) -> Option<Reply> {
-    match apply_one(middleware, key, request, env) {
+    match apply_one(middleware, key, request, env, sources) {
         Step::Continue { compress, held, headers, cache, error_page, mirrors, rate } => {
             effects.compress = effects.compress || compress;
             if held {
@@ -296,7 +307,10 @@ fn go() -> Step {
     }
 }
 
-fn apply_one(middleware: &Middleware, key: &str, request: &mut RequestMut, env: &ChainEnv) -> Step {
+fn apply_one(
+    middleware: &Middleware, key: &str, request: &mut RequestMut, env: &ChainEnv,
+    sources: Option<SourceAddresses>,
+) -> Step {
     match middleware {
         Middleware::StripPrefix { strip_prefix } => {
             for prefix in &strip_prefix.prefixes {
@@ -406,7 +420,7 @@ fn apply_one(middleware: &Middleware, key: &str, request: &mut RequestMut, env: 
             }
         }
         Middleware::RateLimit { rate_limit } => {
-            let decision = env.rates.decide(key, request.client_ip, rate_limit);
+            let decision = env.rates.decide_with_sources(key, request.client_ip, rate_limit, sources);
             let stamp = rate_stamp(&decision);
             if decision.allowed {
                 Step::Continue {
@@ -1301,6 +1315,12 @@ impl InflightStore {
 const RATE_CAP: usize = 4096;
 
 pub struct RateStore {
+    ordinary: RateBuckets,
+    enforced: OnceLock<RateBuckets>,
+    observed: OnceLock<RateBuckets>,
+}
+
+struct RateBuckets {
     shards: [Mutex<HashMap<String, Bucket, KeyBuild>>; SHARDS],
     used: AtomicUsize,
     cap: usize,
@@ -1312,10 +1332,7 @@ impl Default for RateStore {
     }
 }
 
-struct Bucket {
-    tokens: f64,
-    updated: Instant,
-}
+type Bucket = OverrideBucket;
 
 pub struct RateDecision {
     pub allowed: bool,
@@ -1326,11 +1343,7 @@ pub struct RateDecision {
 
 impl RateStore {
     fn with_cap(cap: usize) -> Self {
-        Self {
-            shards: std::array::from_fn(|_| Mutex::new(HashMap::with_hasher(KeyBuild))),
-            used: AtomicUsize::new(0),
-            cap,
-        }
+        Self { ordinary: RateBuckets::new(cap), enforced: OnceLock::new(), observed: OnceLock::new() }
     }
 
     pub fn allow(&self, key: &str, ip: IpAddr, limit: &RateLimit) -> bool {
@@ -1338,18 +1351,82 @@ impl RateStore {
     }
 
     pub fn decide(&self, key: &str, ip: IpAddr, limit: &RateLimit) -> RateDecision {
-        let mut stack = StackKey::new();
-        if write!(stack, "{key}|{ip}").is_ok() {
-            self.decide_key(stack.as_str(), limit)
+        let average = limit.average.max(1);
+        let burst = if limit.burst == 0 { average } else { limit.burst };
+        self.ordinary.decide(format_args!("{key}|{ip}"), average, burst, Instant::now())
+    }
+
+    fn decide_with_sources(
+        &self, key: &str, ip: IpAddr, limit: &RateLimit, sources: Option<SourceAddresses>,
+    ) -> RateDecision {
+        let Some((sources, policy)) = sources.zip(limit.source_overrides.compiled()) else {
+            return self.decide(key, ip, limit);
+        };
+        let selected = policy.select(sources);
+        let actual = if let Some((rule, address)) = selected.enforce {
+            let buckets = self.enforced.get_or_init(|| RateBuckets::new(RATE_CAP));
+            let decision = buckets.decide_override(key, rule, address);
+            rule.runtime.record(decision.allowed);
+            decision
         } else {
-            self.decide_key(&format!("{key}|{ip}"), limit)
+            self.decide(key, ip, limit)
+        };
+        if let Some((rule, address)) = selected.observe {
+            let buckets = self.observed.get_or_init(|| RateBuckets::new(RATE_CAP));
+            let proposed = buckets.decide_override(key, rule, address);
+            rule.runtime.observe(actual.allowed, proposed.allowed);
+        }
+        actual
+    }
+}
+
+impl RateBuckets {
+    fn new(cap: usize) -> Self {
+        Self {
+            shards: std::array::from_fn(|_| Mutex::new(HashMap::with_hasher(KeyBuild))),
+            used: AtomicUsize::new(0),
+            cap,
         }
     }
 
-    fn decide_key(&self, map_key: &str, limit: &RateLimit) -> RateDecision {
-        let burst = if limit.burst == 0 { limit.average.max(1) } else { limit.burst };
-        let rate = limit.average.max(1) as f64;
+    fn decide_override(&self, key: &str, rule: &CompiledOverride<RateOverride>, address: IpAddr) -> RateDecision {
+        let average = rule.limits.total_average.get();
+        let burst = rule.limits.total_burst.map_or(average, std::num::NonZeroU32::get);
+        let mut group = rule.runtime.rate.lock().unwrap_or_else(|error| error.into_inner());
         let now = Instant::now();
+        let bucket = group.get_or_insert(Bucket { tokens: burst as f64, updated: now });
+        let total = take_token(bucket, now, average as f64, burst as f64, average);
+        if !total.allowed {
+            return total;
+        }
+        let TrafficLimit::Count(average) = rule.limits.average else {
+            return total;
+        };
+        let average = average.get();
+        let ip = self.decide(
+            format_args!("{key}|{}|{address}", rule.name),
+            average,
+            rule.limits.burst.map_or(average, std::num::NonZeroU32::get),
+            now,
+        );
+        if !ip.allowed {
+            // This request used no shared capacity because its per-IP budget denied it.
+            bucket.tokens = (bucket.tokens + 1.0).min(burst as f64);
+            return ip;
+        }
+        if ip.remaining <= total.remaining { ip } else { total }
+    }
+
+    fn decide(&self, key: std::fmt::Arguments<'_>, average: u32, burst: u32, now: Instant) -> RateDecision {
+        let mut stack = StackKey::new();
+        if stack.write_fmt(key).is_ok() {
+            self.decide_key(stack.as_str(), average, burst, now)
+        } else {
+            self.decide_key(&key.to_string(), average, burst, now)
+        }
+    }
+
+    fn decide_key(&self, map_key: &str, average: u32, burst: u32, now: Instant) -> RateDecision {
         loop {
             let mut buckets = self.shards[shard_index(map_key)].lock().unwrap_or_else(|poison| poison.into_inner());
             if !buckets.contains_key(map_key) {
@@ -1358,14 +1435,14 @@ impl RateStore {
                     self.used.fetch_sub(1, Ordering::AcqRel);
                     drop(buckets);
                     if !self.evict_oldest() {
-                        return RateDecision { allowed: false, limit: limit.average.max(1), remaining: 0, reset_secs: 1 };
+                        return RateDecision { allowed: false, limit: average, remaining: 0, reset_secs: 1 };
                     }
                     continue;
                 }
                 buckets.insert(map_key.to_string(), Bucket { tokens: burst as f64, updated: now });
             }
             let bucket = buckets.get_mut(map_key).expect("rate bucket");
-            return take_token(bucket, now, rate, burst as f64, limit.average.max(1));
+            return take_token(bucket, now, average as f64, burst as f64, average);
         }
     }
 
@@ -2016,9 +2093,45 @@ mod tests {
     }
 
     #[test]
+    fn an_override_charges_the_shared_rate_only_for_admitted_requests() {
+        let config = pinghub_config::load_yaml(r#"
+entryPoints:
+  web:
+    address: 127.0.0.1:8080
+http:
+  middlewares:
+    upload:
+      rateLimit:
+        average: 1
+        burst: 1
+        sourceOverrides:
+          - name: runners
+            sourceRange: [192.0.2.0/24]
+            limits: { average: 1, burst: 1, totalAverage: 1, totalBurst: 2 }
+"#).unwrap();
+        let compiled = pinghub_config::compile(&config, 1);
+        let pinghub_config::Middleware::RateLimit { rate_limit } = &config.http.middlewares["upload"] else {
+            panic!("expected rate middleware");
+        };
+        let mut rate_limit = rate_limit.clone();
+        rate_limit.source_overrides = compiled.rate_overrides["upload"].clone();
+        let store = RateStore::default();
+        let decide = |ip: &str| {
+            let ip = ip.parse().unwrap();
+            store.decide_with_sources("upload", ip, &rate_limit, Some(SourceAddresses { peer: Some(ip), ..Default::default() })).allowed
+        };
+        assert!(decide("192.0.2.1"));
+        assert!(!decide("192.0.2.1"));
+        assert!(decide("192.0.2.2"));
+        assert!(!decide("192.0.2.3"));
+        assert!(decide("198.51.100.1"));
+        assert!(!decide("198.51.100.1"));
+    }
+
+    #[test]
     fn a_full_rate_table_refuses_a_new_address() {
         let store = RateStore::with_cap(1);
-        let limit = pinghub_config::RateLimit { average: 1, burst: 1, status: 429 };
+        let limit = pinghub_config::RateLimit { average: 1, burst: 1, status: 429, source_overrides: Default::default() };
         let first = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 1));
         let second = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 2));
         assert!(store.allow("app", first, &limit));
@@ -2053,20 +2166,20 @@ mod tests {
     #[test]
     fn a_full_rate_table_forgets_an_idle_client() {
         let store = RateStore::with_cap(2);
-        let limit = pinghub_config::RateLimit { average: 1, burst: 1, status: 429 };
+        let limit = pinghub_config::RateLimit { average: 1, burst: 1, status: 429, source_overrides: Default::default() };
         let first = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 1));
         let second = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 2));
         let third = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 3));
         assert!(store.allow("app", first, &limit));
         assert!(store.allow("app", second, &limit));
         assert!(store.allow("app", third, &limit));
-        assert_eq!(store.used.load(Ordering::Relaxed), 2);
+        assert_eq!(store.ordinary.used.load(Ordering::Relaxed), 2);
     }
 
     #[test]
     fn rate_limits_for_many_clients_run_together() {
         let store = Arc::new(RateStore::with_cap(64));
-        let limit = pinghub_config::RateLimit { average: 10, burst: 10, status: 429 };
+        let limit = pinghub_config::RateLimit { average: 10, burst: 10, status: 429, source_overrides: Default::default() };
         let mut threads = Vec::new();
         for index in 0..16u8 {
             let store = Arc::clone(&store);
@@ -2107,7 +2220,7 @@ mod tests {
         assert!(matches!(apply_expanded(&[deny], &mut req, &env), ChainOutcome::Continue(_)));
 
         let limit = Middleware::RateLimit {
-            rate_limit: pinghub_config::RateLimit { average: 1, burst: 1, status: 429 },
+            rate_limit: pinghub_config::RateLimit { average: 1, burst: 1, status: 429, source_overrides: Default::default() },
         };
         let mut req = request();
         match apply_expanded(&[limit.clone()], &mut req, &env) {
@@ -2127,7 +2240,7 @@ mod tests {
             other => panic!("expected 429, got {other:?}"),
         }
         let busy = Middleware::RateLimit {
-            rate_limit: pinghub_config::RateLimit { average: 1, burst: 0, status: 503 },
+            rate_limit: pinghub_config::RateLimit { average: 1, burst: 0, status: 503, source_overrides: Default::default() },
         };
         let mut crowded = request();
         let _ = apply_expanded(&[busy.clone()], &mut crowded, &env);

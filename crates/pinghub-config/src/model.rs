@@ -2,6 +2,7 @@ use std::sync::Arc;
 
 use ipnet::IpNet;
 use serde::{Deserialize, Serialize};
+use crate::{ConcurrentOverride, RateOverride, SourceOverrides};
 use std::collections::BTreeMap;
 use std::num::{NonZeroU32, NonZeroU64};
 
@@ -49,6 +50,7 @@ impl Default for Config {
                     tls: None,
                     max_body_bytes: 32 * 1024 * 1024,
                     disable_body_limit: false,
+                    concurrency_overrides: Default::default(),
                 },
             },
         );
@@ -64,6 +66,7 @@ impl Default for Config {
                     tls: Some(EntrypointTls::default()),
                     max_body_bytes: 32 * 1024 * 1024,
                     disable_body_limit: false,
+                    concurrency_overrides: Default::default(),
                 },
             },
         );
@@ -225,13 +228,15 @@ impl Default for LoginLockout {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 pub struct ListenerConnectionLimits {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub total: Option<TrafficLimit>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub per_ip: Option<TrafficLimit>,
+    #[serde(skip_serializing_if = "SourceOverrides::is_empty")]
+    pub source_overrides: SourceOverrides<ConcurrentOverride>,
 }
 
 impl ListenerConnectionLimits {
@@ -281,6 +286,8 @@ pub struct EntryPointHttp {
     pub max_body_bytes: u64,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub disable_body_limit: bool,
+    #[serde(default, skip_serializing_if = "SourceOverrides::is_empty")]
+    pub concurrency_overrides: SourceOverrides<ConcurrentOverride>,
 }
 
 impl Default for EntryPointHttp {
@@ -290,6 +297,7 @@ impl Default for EntryPointHttp {
             tls: None,
             max_body_bytes: default_body(),
             disable_body_limit: false,
+            concurrency_overrides: Default::default(),
         }
     }
 }
@@ -902,6 +910,8 @@ pub struct RateLimit {
     /// Status returned when the client is over the limit. Nginx calls this `limit_req_status`.
     #[serde(default = "default_limit_status")]
     pub status: u16,
+    #[serde(default, skip_serializing_if = "SourceOverrides::is_empty")]
+    pub source_overrides: SourceOverrides<RateOverride>,
 }
 
 fn default_limit_status() -> u16 {

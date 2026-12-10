@@ -16,6 +16,15 @@ const KEEP: usize = 20;
 pub struct HistoryItem {
     pub id: u64,
     pub saved_at_unix: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audit: Option<HistoryAudit>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HistoryAudit {
+    pub actor: String,
+    pub source_scopes: Vec<String>,
 }
 
 pub struct HistoryStore {
@@ -50,17 +59,23 @@ impl HistoryStore {
     }
 
     pub fn record(&self, yaml: &str, _config: &Config) -> std::io::Result<HistoryItem> {
+        self.record_with_audit(yaml, None)
+    }
+
+    pub fn record_with_audit(&self, yaml: &str, audit: Option<HistoryAudit>) -> std::io::Result<HistoryItem> {
         let id = self.next_id()?;
         let saved_at_unix = now_unix();
-        let item = HistoryItem { id, saved_at_unix };
+        let item = HistoryItem { id, saved_at_unix, audit };
         let history_file = self.history_dir().join(format!("{id:06}.json"));
         ensure_parent(&history_file)?;
         ensure_parent(&self.config_path())?;
-        let payload = serde_json::json!({
-            "id": id,
-            "savedAtUnix": saved_at_unix,
-            "yaml": yaml,
-        });
+        #[derive(Serialize)]
+        struct Saved<'a> {
+            #[serde(flatten)]
+            item: &'a HistoryItem,
+            yaml: &'a str,
+        }
+        let payload = Saved { item: &item, yaml };
         write_atomic(&history_file, &serde_json::to_vec_pretty(&payload)?)?;
         if let Err(error) = write_atomic(&self.config_path(), yaml.as_bytes()) {
             let _ = fs::remove_file(history_file);
@@ -85,11 +100,10 @@ impl HistoryStore {
             };
             let Ok(id) = stem.parse::<u64>() else { continue };
             let text = fs::read_to_string(entry.path())?;
-            let saved_at_unix = serde_json::from_str::<serde_json::Value>(&text)
-                .ok()
-                .and_then(|value| value.get("savedAtUnix").and_then(|item| item.as_u64()))
-                .unwrap_or(0);
-            items.push(HistoryItem { id, saved_at_unix });
+            let mut item = serde_json::from_str::<HistoryItem>(&text)
+                .unwrap_or(HistoryItem { id, saved_at_unix: 0, audit: None });
+            item.id = id;
+            items.push(item);
         }
         items.sort_by_key(|item| item.id);
         Ok(items)

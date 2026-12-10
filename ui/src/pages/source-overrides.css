@@ -1,0 +1,71 @@
+.override-panel {
+  margin-block: 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  min-width: 0;
+}
+
+.override-panel > summary, .override-preview > summary {
+  cursor: pointer;
+  padding: 8px 12px;
+  font-weight: 650;
+}
+
+.override-count, .override-status {
+  display: inline-block;
+  width: fit-content;
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  padding: 2px 6px;
+  color: var(--muted);
+  font-size: .78rem;
+}
+
+.override-count { margin-inline-start: 8px; font-variant-numeric: tabular-nums; }
+.override-status[data-mode="enforce"] { color: var(--copper); }
+
+.override-body { padding: 0 12px 12px; }
+.override-body > .hint { margin-block: 2px 10px; }
+.override-list {
+  list-style: none;
+  margin: 0 0 8px;
+  padding: 0;
+  max-block-size: min(45vh, 340px);
+  overflow: auto;
+}
+.override-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto auto;
+  align-items: center;
+  gap: 8px;
+  border-block-start: 1px solid var(--line);
+  padding: 6px 0;
+  min-width: 0;
+}
+
+.override-rule { min-width: 0; overflow-wrap: anywhere; }
+.override-rule .sub { display: block; font-size: .8rem; }
+.override-editor { border-block: 1px solid var(--line); padding-block: 8px; }
+.override-editor h3 { margin: 0 0 4px; font-size: .95rem; overflow-wrap: anywhere; }
+.override-editor input, .override-editor select, .override-editor textarea, .override-preview input, .override-preview select { width: 100%; min-width: 0; }
+.override-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 155px), 1fr));
+  gap: 0 8px;
+}
+.override-addresses { grid-column: 1 / -1; }
+.override-addresses textarea { resize: vertical; }
+.override-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; margin-block-start: 6px; }
+.override-preview { margin-block-start: 8px; }
+.override-preview > summary { padding-inline: 0; }
+.override-result { display: grid; gap: 3px; padding: 8px; margin-block-start: 6px; border-inline-start: 2px solid var(--copper); }
+.override-result span { color: var(--muted); font-size: .82rem; }
+.override-error { white-space: pre-line; overflow-wrap: anywhere; }
+.override-activity { margin-block-start: 8px; }
+.override-activity-row { grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr); }
+.override-counters { display: flex; flex-wrap: wrap; gap: 4px 10px; color: var(--muted); font-size: .82rem; font-variant-numeric: tabular-nums; }
+
+@media (max-width: 700px) {
+  .override-activity-row { grid-template-columns: minmax(0, 1fr) auto; }
+  .override-counters { grid-column: 1 / -1; }
+}

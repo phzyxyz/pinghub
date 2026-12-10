@@ -13,6 +13,7 @@ import {
   type PingConfig,
   type Router,
   type Service,
+  type SourceOverride,
 } from "./api";
 import { FilesPage } from "./pages/Files";
 import { ImagesPage } from "./pages/Images";
@@ -299,6 +300,8 @@ function Topology({ config }: { config?: PingConfig }) {
   );
 }
 
+const SourceOverrides = lazy(() => import("./pages/SourceOverrides"));
+
 function Entrypoints({ view, setView }: { view: ConfigView | null; setView: (view: ConfigView) => void }) {
   const names = Object.keys(view?.config.entryPoints ?? {});
   const [selected, setSelected] = useState(names[0] ?? "");
@@ -341,7 +344,9 @@ function Entrypoints({ view, setView }: { view: ConfigView | null; setView: (vie
           <label><span>Scheme</span><input value={draft.http.redirections.entryPoint.scheme} onChange={(event) => setDraft({ ...draft, http: { ...draft.http, redirections: { entryPoint: { ...draft.http.redirections!.entryPoint!, scheme: event.target.value } } } })} /></label>
         </div>
       )}
-      <ListenerProtection entry={draft} onChange={setDraft} />
+      <ListenerProtection key={selected} entry={draft} onChange={setDraft} policy={{
+        ...view.config.trafficProtection, defaultInFlightPerClient: view.config.observe?.maxInFlightPerClient,
+      }} />
       <div className="row">
         <button className="btn" onClick={save}>Save</button>
         {selected && <button className="btn danger" onClick={() => { if (window.confirm(`Delete entrypoint ${selected}?`)) api.deleteEntrypoint(selected).then((next) => { setView(next); setSelected(Object.keys(next.config.entryPoints)[0] ?? ""); }).catch((reason: Error) => setError(reason.message)); }}>Delete</button>}
@@ -650,7 +655,8 @@ function Middlewares({ view, setView }: { view: ConfigView | null; setView: (vie
               </select>
             </label>
           </div>
-          <MiddlewareFields draft={draft} setDraft={setDraft} names={Object.keys(config.http.middlewares)} current={selected} />
+          <MiddlewareFields key={selected || kind} draft={draft} setDraft={setDraft} names={Object.keys(config.http.middlewares)}
+            current={selected} entryPoints={config.entryPoints} />
           <div className="row">
             <button className="btn" onClick={() => api.putMiddleware(name, draft).then((next) => { setView(next); setSelected(name); }).catch((reason: Error) => setError(reason.message))}>Save</button>
             {selected && <button className="btn danger" onClick={() => {
@@ -665,7 +671,13 @@ function Middlewares({ view, setView }: { view: ConfigView | null; setView: (vie
   );
 }
 
-function MiddlewareFields({ draft, setDraft, names, current }: { draft: Middleware; setDraft: (next: Middleware) => void; names: string[]; current: string }) {
+function MiddlewareFields({ draft, setDraft, names, current, entryPoints }: {
+  draft: Middleware;
+  setDraft: (next: Middleware) => void;
+  names: string[];
+  current: string;
+  entryPoints: PingConfig["entryPoints"];
+}) {
   const kind = Object.keys(draft)[0];
   const body = (draft[kind] ?? {}) as Record<string, unknown>;
   const set = (next: Record<string, unknown>) => setDraft({ [kind]: next });
@@ -682,7 +694,20 @@ function MiddlewareFields({ draft, setDraft, names, current }: { draft: Middlewa
   if (kind === "errors") return <div className="form-grid"><label><span>Statuses</span><textarea value={((body.status as string[]) ?? []).join("\n")} onChange={(event) => set({ ...body, status: event.target.value.split("\n").map((item) => item.trim()).filter(Boolean) })} /></label><label><span>Page</span><textarea value={String(body.body ?? "")} onChange={(event) => set({ ...body, body: event.target.value })} /></label><p className="hint">The status in the logs stays the origin status. The page is not stored by caches. {"{status}"} is replaced. Put this step before the ones that answer.</p></div>;
   if (kind === "mirror") return <div className="form-grid"><label><span>Address</span><input value={String(body.address ?? "")} onChange={(event) => set({ ...body, address: event.target.value })} /></label><label><span>Percent</span><input type="number" value={Number(body.percent ?? 100)} onChange={(event) => set({ ...body, percent: Number(event.target.value) })} /></label><label className="check"><input type="checkbox" checked={!!body.includeBody} onChange={(event) => set({ ...body, includeBody: event.target.checked })} /> Include a body when the request has none</label><p className="hint">The client still sees the primary response. The copy opens its own connection. A request that already has a body is not copied.</p></div>;
   if (kind === "ipAllowList" || kind === "ipDenyList") return <label><span>Source ranges</span><textarea value={((body.sourceRange as string[]) ?? []).join("\n")} onChange={(event) => set({ sourceRange: event.target.value.split("\n").map((item) => item.trim()).filter(Boolean) })} /></label>;
-  if (kind === "rateLimit") return <div className="form-grid"><label><span>Average / s</span><input type="number" value={Number(body.average ?? 0)} onChange={(event) => set({ ...body, average: Number(event.target.value) })} /></label><label><span>Burst</span><input type="number" value={Number(body.burst ?? 0)} onChange={(event) => set({ ...body, burst: Number(event.target.value) })} /></label><label><span>Rejection status</span><input type="number" min="400" max="599" value={Number(body.status ?? 429)} onChange={(event) => set({ ...body, status: Number(event.target.value) })} /></label><p className="hint">Limited requests carry Retry-After.</p></div>;
+  if (kind === "rateLimit") return <>
+    <div className="form-grid">
+      <label><span>Average / s</span><input type="number" value={Number(body.average ?? 0)} onChange={(event) => set({ ...body, average: Number(event.target.value) })} /></label>
+      <label><span>Burst</span><input type="number" value={Number(body.burst ?? 0)} onChange={(event) => set({ ...body, burst: Number(event.target.value) })} /></label>
+      <label><span>Rejection status</span><input type="number" min="400" max="599" value={Number(body.status ?? 429)} onChange={(event) => set({ ...body, status: Number(event.target.value) })} /></label>
+    </div>
+    <Suspense fallback={<p className="sub" role="status">Loading source overrides…</p>}>
+      <SourceOverrides scope="rate" rules={body.sourceOverrides as SourceOverride[] | undefined}
+        perIp={Number(body.average) || 1}
+        previewEntryPoints={Object.entries(entryPoints).filter(([, item]) => !item.tcp)
+          .map(([name, item]) => ({ name, trusted: item.proxyProtocol?.trusted ?? [] }))}
+        onChange={(sourceOverrides) => set({ ...body, sourceOverrides })} />
+    </Suspense>
+  </>;
   if (kind === "maxBody") return <label><span>Maximum request bytes</span><input type="number" min="1" value={Number(body.bytes ?? 0)} onChange={(event) => set({ bytes: Number(event.target.value) })} /></label>;
   if (kind === "inFlightReq") return <label><span>Amount</span><input type="number" value={Number(body.amount ?? 1)} onChange={(event) => set({ amount: Number(event.target.value) })} /></label>;
   if (kind === "retry") return <label><span>Attempts</span><input type="number" value={Number(body.attempts ?? 1)} onChange={(event) => set({ attempts: Number(event.target.value) })} /></label>;
@@ -919,7 +944,9 @@ function ConfigPage({ view, setView }: { view: ConfigView | null; setView: (view
             {history.slice().reverse().map((item) => (
               <tr key={item.id}>
                 <td className="mono">#{item.id}</td>
-                <td>{item.savedAtUnix ? new Date(item.savedAtUnix * 1000).toLocaleString() : ""}</td>
+                <td>{item.savedAtUnix ? new Date(item.savedAtUnix * 1000).toLocaleString() : ""}
+                  {item.audit && <div className="sub" title={item.audit.sourceScopes.join(", ")}>Source overrides edited by {item.audit.actor}</div>}
+                </td>
                 <td><button className="btn ghost" onClick={() => api.restore(item.id).then((next) => { setView(next); setNote(`Restored #${item.id}.`); }).catch((reason: Error) => setError(reason.message))}>Restore</button></td>
               </tr>
             ))}

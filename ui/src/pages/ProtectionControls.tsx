@@ -1,5 +1,7 @@
-import { useEffect, useState } from "react";
+import { lazy, Suspense, useEffect, useState } from "react";
 import { api, type ConfigView, type EntryPoint, type TrafficLimit, type TrafficProtection } from "../api";
+
+const SourceOverrides = lazy(() => import("./SourceOverrides"));
 
 const LOGIN_DEFAULTS = { enabled: true, failedAttempts: 5, lockSeconds: 300 };
 
@@ -31,11 +33,16 @@ function LimitField({ label, value, defaultLabel, defaultValue, onChange }: {
   </fieldset>;
 }
 
-export function ListenerProtection({ entry, onChange }: { entry: EntryPoint; onChange: (entry: EntryPoint) => void }) {
+export function ListenerProtection({ entry, policy, onChange }: {
+  entry: EntryPoint;
+  policy: TrafficProtection & { defaultInFlightPerClient?: number };
+  onChange: (entry: EntryPoint) => void;
+}) {
+  const [open, setOpen] = useState(false);
   const limits = entry.connectionLimits ?? {};
-  const setLimit = (key: keyof typeof limits, value?: TrafficLimit) => onChange({ ...entry, connectionLimits: { ...limits, [key]: value } });
+  const setLimit = (key: "total" | "perIp", value?: TrafficLimit) => onChange({ ...entry, connectionLimits: { ...limits, [key]: value } });
   const setHttp = (http: EntryPoint["http"]) => onChange({ ...entry, http });
-  return <details className="protection-details">
+  return <details className="protection-details" onToggle={(event) => setOpen(event.currentTarget.open)}>
     <summary>Traffic protection</summary>
     <div className="form-grid">
       <LimitField label="Total connections on this listener" value={limits.total} defaultLabel="Transport limit only" defaultValue={4096}
@@ -43,6 +50,16 @@ export function ListenerProtection({ entry, onChange }: { entry: EntryPoint; onC
       <LimitField label="Connections per IP on this listener" value={limits.perIp} defaultLabel="Inherit process policy" defaultValue={64}
         onChange={(value) => setLimit("perIp", value)} />
     </div>
+    {open && <Suspense fallback={<p className="sub" role="status">Loading source overrides…</p>}>
+      <SourceOverrides scope="connection" rules={limits.sourceOverrides}
+        perIp={Number(limits.perIp ?? policy.connectionsPerIp) || 64}
+        trustedPeers={entry.proxyProtocol?.trusted} tunnel={!!entry.tcp}
+        onChange={(sourceOverrides) => onChange({ ...entry, connectionLimits: { ...limits, sourceOverrides } })} />
+      {(!entry.tcp || !!entry.http.concurrencyOverrides?.length) && <SourceOverrides scope="request"
+        rules={entry.http.concurrencyOverrides} perIp={Number(policy.inFlightRequestsPerIp) || policy.defaultInFlightPerClient || 256}
+        trustedPeers={entry.proxyProtocol?.trusted}
+        onChange={(concurrencyOverrides) => setHttp({ ...entry.http, concurrencyOverrides })} />}
+    </Suspense>}
     {!entry.tcp && <div className="form-grid">
       <label className="check">
         <input type="checkbox" checked={!entry.http.disableBodyLimit}

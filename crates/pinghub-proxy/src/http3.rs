@@ -171,12 +171,12 @@ fn spawn_quic(
 ) -> bool {
     let holds = if let Some(admission) = admission {
         let policy = admission.policy(ConnectionProtocol::Quic, QUIC_CONNECTIONS);
-        let Some(slot) = admission.claim_total(policy) else {
+        let Some(slot) = admission.claim_total(&policy) else {
             admission.record(pinghub_observe::ProtectionEvent::ListenerCapacity);
             incoming.refuse();
             return false;
         };
-        match admission.claim_client(incoming.remote_address().ip(), policy) {
+        match admission.claim_client(incoming.remote_address().ip(), &policy) {
             Ok(client) => Some((slot, client)),
             Err(event) => {
                 admission.record(event);
@@ -257,7 +257,7 @@ async fn accept_connection(
 ) -> Result<(), String> {
     let connection = incoming.await.map_err(|error| error.to_string())?;
     let remote = connection.remote_address();
-    let mut h3 = h3::server::Connection::new(h3_quinn::Connection::new(connection))
+    let mut h3 = h3::server::Connection::new(h3_quinn::Connection::new(connection.clone()))
         .await
         .map_err(|error| error.to_string())?;
     loop {
@@ -278,10 +278,12 @@ async fn accept_connection(
         };
         let proxy = proxy.clone();
         let shutdown = shutdown.clone();
+        let connection = connection.clone();
         tokio::spawn(async move {
             let _slot = slot;
             let Ok((request, stream)) = resolver.resolve_request().await else { return };
-            if let Err(error) = answer_stream(request, stream, remote, local, proxy, shutdown).await {
+            let migrated = connection.remote_address().ip() != remote.ip();
+            if let Err(error) = answer_stream(request, stream, remote, local, migrated, proxy, shutdown).await {
                 tracing::debug!(%error, "http3 request failed");
             }
         });
@@ -294,6 +296,7 @@ async fn answer_stream<T>(
     mut stream: h3::server::RequestStream<T, Bytes>,
     remote: SocketAddr,
     local: SocketAddr,
+    migrated: bool,
     proxy: Arc<HttpProxy<Hub>>,
     shutdown: watch::Receiver<bool>,
 ) -> Result<(), String>
@@ -307,6 +310,10 @@ where
         tokio::spawn(async move {
             let mut transport = Transport::from(VirtualSocketStream::new(Box::new(Bridge(server))));
             set_digest(&mut transport, remote, local);
+            if migrated {
+                // Quinn can expose a candidate path before its address has been validated.
+                crate::front::set_source_addresses(&mut transport, pinghub_config::SourceAddresses::default());
+            }
             let io: pingora::protocols::Stream = Box::new(transport);
             let mut reuse = ServerApp::process_new(&proxy, io, &shutdown).await;
             while let Some(io) = reuse {
@@ -868,6 +875,10 @@ entryPoints:
     address: "{listen_addr}"
     http:
       tls: {{}}
+      concurrencyOverrides:
+        - name: local-request
+          sourceRange: [127.0.0.1]
+          limits: {{ perIp: 2, total: 3 }}
 certificatesResolvers:
   local:
     acme:
@@ -890,6 +901,8 @@ http:
         );
         let config = pinghub_config::load_yaml(&yaml).unwrap_or_else(|errors| panic!("{errors:?}"));
         let snapshot = Arc::new(ArcSwap::from_pointee(pinghub_config::compile(&config, 1)));
+        let policy = snapshot.load().entry_points["websecure"]
+            .concurrency_overrides.compiled().unwrap().clone();
         let hub = Hub::new(
             snapshot.clone(),
             Arc::new(PeerTable::new()),
@@ -950,6 +963,7 @@ http:
         let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(saw.as_deref(), Some("h3-ok"));
+        assert_eq!(policy.rules[0].runtime.stats().admitted, 1);
     }
 
     #[tokio::test]
