@@ -89,7 +89,9 @@ Exclude credentials, private configuration, and local build output with `.docker
 
 ### Enable a host engine
 
-Set `PINGHUB_DEPLOYMENT_ENGINE` to `docker` or `podman` and install its Compose provider and init helper. Minimal Podman installations may require `catatonit`. In a containerized installation, explicitly provide the engine client and access to the host's engine. Give that access only to a trusted Pinghub instance because the engine can manage the host's containers. For an app network with no published application ports, join Pinghub to an approved external network and set `PINGHUB_DEPLOYMENT_NETWORK` to its name. Private services keep their own network.
+Set `PINGHUB_DEPLOYMENT_ENGINE` to `docker` or `podman` and install its Compose provider and init helper. In a containerized installation, explicitly provide the engine client and access to the host's engine. Give that access only to a trusted Pinghub instance because the engine can manage the host's containers. For an app network with no published application ports, join Pinghub to an approved external network and set `PINGHUB_DEPLOYMENT_NETWORK` to its name. Private services keep their own network.
+
+For a minimal Ubuntu installation with rootless Podman, include `catatonit`, `passt` for Pasta networking, `aardvark-dns` for service-name resolution, and `nftables` when Netavark uses the nftables firewall backend. [Podman networking](https://docs.podman.io/en/stable/markdown/podman-network.1.html)
 
 Managed catalog deployments resolve version tags to immutable image digests. Applications using engine-assigned loopback ports or the shared engine network start on a separate revision endpoint. Pinghub switches the route after readiness and then stops the previous revision. A fixed loopback port keeps the existing endpoint and updates in place.
 
