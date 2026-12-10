@@ -162,7 +162,8 @@ body { background: linear-gradient(151deg, var(--panel-2), var(--bg) 45rem); }
   border-color: #42626a; color: var(--screen-ink); background: #233b3d;
 }
 .traffic-readouts { display: flex; justify-content: space-between; gap: 8px 16px; align-items: flex-end; flex-wrap: wrap; margin: 15px 0 18px; }
-.traffic-indicators { display: flex; gap: 15px; }
+.rate-caption { display: block; margin-top: 6px; color: var(--screen-muted); font-size: .7rem; }
+.traffic-indicators { display: flex; flex-wrap: wrap; gap: 8px 15px; }
 .traffic-indicators > div { display: flex; flex-direction: column; gap: 4px; }
 .traffic-indicators b, .transfer-strip b { font: 620 1rem var(--mono); color: var(--screen-ink); }
 .traffic-indicators b small { color: var(--screen-muted); font-size: .67rem; }

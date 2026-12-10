@@ -270,9 +270,15 @@ function formatCount(value: number) {
 }
 
 export function formatBytes(bytes: number) {
-  if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
+  const { amount, unit } = formatByteAmount(bytes);
+  return amount + " " + unit;
+}
+
+export function formatByteAmount(bytes: number) {
+  if (!Number.isFinite(bytes) || bytes <= 0) return { amount: "0", unit: "B" };
   const units = ["B", "KiB", "MiB", "GiB", "TiB"];
   const unit = Math.min(units.length - 1, Math.max(0, Math.floor(Math.log(bytes) / Math.log(1024))));
   const value = bytes / 1024 ** unit;
-  return value.toLocaleString(undefined, { maximumFractionDigits: unit === 0 || value >= 100 ? 0 : 1 }) + " " + units[unit];
+  const amount = value.toLocaleString(undefined, { maximumFractionDigits: unit === 0 || value >= 100 ? 0 : 1 });
+  return { amount, unit: units[unit] };
 }

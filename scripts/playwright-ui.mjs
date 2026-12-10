@@ -10,6 +10,7 @@ const playwright = createRequire(new URL("../ui/package.json", import.meta.url))
 const { chromium, firefox, webkit } = playwright;
 
 const BASE = process.env.PINGHUB_URL || "http://127.0.0.1:9080";
+const PROXY = process.env.PINGHUB_PROXY_URL || "http://127.0.0.1:8080";
 const PASSWORD = process.env.PINGHUB_ADMIN_PASSWORD || "pinghub-demo";
 const failures = [];
 const shots = process.env.PINGHUB_BROWSER_ARTIFACTS || join(tmpdir(), "pinghub-playwright");
@@ -61,6 +62,16 @@ async function login(page, password = PASSWORD) {
   await page.locator("input[autocomplete=username]").fill("admin");
   await page.locator("input[type=password]").fill(password);
   await page.getByRole("button", { name: "Enter" }).click();
+}
+
+function themeSwitch(page) {
+  return page.getByRole("button", { name: /^Switch to (light|dark) theme$/ });
+}
+
+async function setTheme(page, theme) {
+  await themeSwitch(page).waitFor();
+  if (await page.locator("html").getAttribute("data-theme") !== theme) await themeSwitch(page).click();
+  await page.locator(`html[data-theme="${theme}"]`).waitFor({ state: "attached" });
 }
 
 async function contrastOf(page) {
@@ -137,13 +148,13 @@ async function deep(browserType, name) {
 
   await check(`${name} heading contrast in both themes`, async () => {
     await page.goto(`${BASE}/#/overview`);
-    await page.getByRole("button", { name: "Dark" }).click();
+    await setTheme(page, "aurora");
     const aurora = await contrastOf(page);
     if ((await page.locator("html").getAttribute("data-theme")) !== "aurora") {
       throw new Error("aurora theme did not stick");
     }
     if (aurora.ratio < 4.5) throw new Error(`aurora contrast ${aurora.ratio}`);
-    await page.getByRole("button", { name: "Light" }).click();
+    await setTheme(page, "clean");
     const clean = await contrastOf(page);
     const theme = await page.locator("html").getAttribute("data-theme");
     if (theme !== "clean") throw new Error(`theme is ${theme}`);
@@ -192,8 +203,8 @@ async function deep(browserType, name) {
 
   await check(name + " keeps all sections readable in both themes and at narrow widths", async () => {
     try {
-      for (const theme of ["Dark", "Light"]) {
-        await page.getByRole("button", { name: theme, exact: true }).click();
+      for (const theme of ["aurora", "clean"]) {
+        await setTheme(page, theme);
         for (const [width, height] of [[1920, 1080], [1440, 900], [1024, 768], [768, 1024], [667, 375], [375, 812], [320, 740]]) {
           await page.setViewportSize({ width, height });
           for (const [route, title] of PAGES) {
@@ -209,19 +220,33 @@ async function deep(browserType, name) {
     }
   });
 
-  await check(name + " switches traffic charts and inspects samples by keyboard", async () => {
-    await page.goto(BASE + "/#/overview");
-    await page.getByRole("heading", { name: "Edge traffic", exact: true }).waitFor();
-    await page.waitForResponse((response) => new URL(response.url()).pathname === "/api/overview");
-    await page.getByRole("button", { name: "Transfer", exact: true }).click();
-    await page.getByText("Bytes / second", { exact: true }).waitFor();
-    const graph = page.getByRole("group", { name: /traffic history chart/i });
-    await graph.focus();
-    await graph.press("Home");
-    await page.locator(".scope-context output").getByText(/in.*out/).waitFor();
-    await graph.press("Escape");
-    await page.getByRole("button", { name: "Requests", exact: true }).click();
-    await page.getByText("Requests / second", { exact: true }).waitFor();
+  await check(name + " shows transfer speed and inspects samples by keyboard", async () => {
+    const now = Math.floor(Date.now() / 1000);
+    const sample = { t: now - 1, s2xx: 1, s3xx: 0, s4xx: 0, s5xx: 0, bytesIn: 1024, bytesOut: 2048 };
+    const overviewFixture = (route) => route.fulfill({ json: {
+      rps: 42, p95Ms: 12, errorRatio: 0,
+      bytesIn: 60 * 1048576, bytesOut: 120 * 1048576,
+      series: [sample, { ...sample, t: now }], routers: [], upstreams: [],
+    } });
+    await page.route("**/api/overview", overviewFixture);
+    try {
+      await page.goto(BASE + "/#/overview");
+      const readouts = page.locator(".traffic-readouts");
+      await readouts.getByText(/42\.0\s*req\/s/).waitFor();
+      await page.getByRole("button", { name: "Transfer", exact: true }).click();
+      await page.getByText("Bytes / second", { exact: true }).waitFor();
+      await readouts.getByText(/^3\s*MiB\/s$/).waitFor();
+      for (const value of ["1 MiB/s", "2 MiB/s"]) await readouts.getByText(value, { exact: true }).waitFor();
+      const graph = page.getByRole("group", { name: /traffic history chart/i });
+      await graph.focus();
+      await graph.press("Home");
+      await page.locator(".scope-context output").getByText(/1 KiB\/s in.*2 KiB\/s out/).waitFor();
+      await graph.press("Escape");
+      await page.getByRole("button", { name: "Requests", exact: true }).click();
+      await readouts.getByText(/42\.0\s*req\/s/).waitFor();
+    } finally {
+      await page.unroute("**/api/overview", overviewFixture);
+    }
   });
 
   await check(name + " keeps open desktop views usable while the window is resized", async () => {
@@ -547,7 +572,7 @@ async function deep(browserType, name) {
   });
 
   await check(`${name} a proxied request shows up in the log`, async () => {
-    await page.request.get("http://127.0.0.1:8080/", { maxRedirects: 0 }).catch(() => undefined);
+    await page.request.get(PROXY + "/", { maxRedirects: 0 }).catch(() => undefined);
     await page.goto(`${BASE}/#/logs`);
     await page.getByRole("heading", { name: "Logs" }).waitFor();
     await page.locator(".log").waitFor();
@@ -589,8 +614,12 @@ async function smoke(browserType, name) {
       await page.goto(`${BASE}/#/${route}`, { waitUntil: "domcontentloaded" });
       await page.getByRole("heading", { name: title, level: 1 }).waitFor();
     }
-    await page.getByRole("button", { name: "Light" }).click();
-    await page.getByRole("button", { name: "Dark" }).click();
+    await setTheme(page, "clean");
+    await themeSwitch(page).focus();
+    await themeSwitch(page).press("Space");
+    await page.getByRole("button", { name: "Switch to light theme" }).waitFor();
+    await page.reload();
+    await page.getByRole("button", { name: "Switch to light theme" }).waitFor();
     const theme = await page.locator("html").getAttribute("data-theme");
     if (theme !== "aurora") throw new Error(theme || "no theme");
   });

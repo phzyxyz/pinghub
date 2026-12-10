@@ -1,6 +1,6 @@
 import { useId, useState, type CSSProperties, type KeyboardEvent, type PointerEvent } from "react";
 import { api, type Overview } from "../api";
-import { curve, formatBytes } from "../charts";
+import { curve, formatByteAmount, formatBytes } from "../charts";
 import { useLive } from "../live";
 
 type Point = Overview["series"][number];
@@ -28,6 +28,16 @@ export function SystemPage() {
 
   // The current second is still accumulating and would show a false dip at the edge.
   const points = data?.series.slice(-91, -1) ?? [];
+  const transfer = mode === "transfer";
+  const ingressRate = (data?.bytesIn ?? 0) / 60;
+  const egressRate = (data?.bytesOut ?? 0) / 60;
+  let headline = { amount: "—", unit: "" };
+  if (data && transfer) {
+    const { amount, unit } = formatByteAmount(ingressRate + egressRate);
+    headline = { amount, unit: unit + "/s" };
+  } else if (data) {
+    headline = { amount: data.rps.toFixed(1), unit: "req/s" };
+  }
   const cpu = data?.system?.cpuPercent;
   const memory = data?.system?.memoryTotal ? 100 * data.system.memoryUsed / data.system.memoryTotal : undefined;
   const certificates = data?.certificates ?? [];
@@ -81,10 +91,18 @@ export function SystemPage() {
           </div>
         </header>
         <div className="traffic-readouts">
-          <div className="meter-number">{data ? data.rps.toFixed(1) : "—"}<span>req/s</span></div>
+          <div>
+            <div className="meter-number">{headline.amount}{headline.unit && <span>{headline.unit}</span>}</div>
+            {transfer && <span className="rate-caption">Total · 60-second average</span>}
+          </div>
           <div className="traffic-indicators">
-            <div><b>{data ? data.p95Ms : "—"}<small> ms</small></b><span>p95 latency</span></div>
-            <div><b>{data ? (data.errorRatio * 100).toFixed(1) : "—"}<small> %</small></b><span>Error rate</span></div>
+            {transfer ? <>
+              <div><b>{data ? formatBytes(ingressRate) + "/s" : "—"}</b><span>Ingress rate</span></div>
+              <div><b>{data ? formatBytes(egressRate) + "/s" : "—"}</b><span>Egress rate</span></div>
+            </> : <>
+              <div><b>{data ? data.p95Ms : "—"}<small> ms</small></b><span>p95 latency</span></div>
+              <div><b>{data ? (data.errorRatio * 100).toFixed(1) : "—"}<small> %</small></b><span>Error rate</span></div>
+            </>}
           </div>
         </div>
         <TrafficScope key={mode} mode={mode} points={points} />
@@ -155,7 +173,7 @@ function TrafficScope({ mode, points }: { mode: ScopeMode; points: Point[] }) {
   const format = (value: number) => mode === "requests" ? value.toLocaleString(undefined, { maximumFractionDigits: 0 }) : formatBytes(value);
   const time = sample ? new Date(sample.t * 1000).toLocaleTimeString(undefined, { hour12: false }) : "";
   const reading = sample ? mode === "requests" ? format(count(sample)) + " requests"
-    : format(sample.bytesIn) + " in · " + format(sample.bytesOut) + " out" : "";
+    : formatBytes(sample.bytesIn) + "/s in · " + formatBytes(sample.bytesOut) + "/s out" : "";
 
   function move(event: PointerEvent<HTMLDivElement>) {
     if (!points.length) return;

@@ -509,7 +509,6 @@ details.fold summary { cursor: pointer; color: var(--muted); }
 }
 .console-nav a:hover, .console-tools a:hover { background: var(--panel); color: var(--ink); }
 .console-controls { gap: 11px; }
-.theme-tools { display: inline-flex; gap: 3px; padding-right: 5px; border-inline-end: 1px solid var(--line); }
 .console-controls .tool-button { --control-size: 36px; }
 .console-tools {
   position: relative;

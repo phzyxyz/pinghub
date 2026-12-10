@@ -220,17 +220,15 @@ function BrandGlyph() {
 
 function ThemeSwitch() {
   const [theme, setTheme] = useState(document.documentElement.dataset.theme === "aurora" ? "aurora" : "clean");
-  const pick = (next: "clean" | "aurora") => {
-    document.documentElement.dataset.theme = next;
-    localStorage.setItem("pinghub-theme", next);
-    setTheme(next);
-  };
-  return (
-    <div className="theme-tools" role="group" aria-label="Color theme">
-      <IconButton icon="sun" label="Light" aria-pressed={theme === "clean"} onClick={() => pick("clean")} />
-      <IconButton icon="moon" label="Dark" aria-pressed={theme === "aurora"} onClick={() => pick("aurora")} />
-    </div>
-  );
+  const dark = theme === "aurora";
+  const next = dark ? "clean" : "aurora";
+  return <IconButton icon={dark ? "sun" : "moon"}
+    label={dark ? "Switch to light theme" : "Switch to dark theme"}
+    onClick={() => {
+      document.documentElement.dataset.theme = next;
+      localStorage.setItem("pinghub-theme", next);
+      setTheme(next);
+    }} />;
 }
 
 function Login({ onIn }: { onIn: (user: string, enabled: boolean) => void }) {
