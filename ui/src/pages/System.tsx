@@ -7,6 +7,7 @@ type Point = Overview["series"][number];
 type ScopeMode = "requests" | "transfer";
 const TICKS = Array.from({ length: 32 }, (_, index) => index);
 const count = (point: Point) => point.s2xx + point.s3xx + point.s4xx + point.s5xx;
+const axisCount = new Intl.NumberFormat(undefined, { notation: "compact", maximumFractionDigits: 1 });
 
 export function SystemPage() {
   const [data, setData] = useState<Overview>();
@@ -93,7 +94,7 @@ export function SystemPage() {
         <div className="traffic-readouts">
           <div>
             <div className="meter-number">{headline.amount}{headline.unit && <span>{headline.unit}</span>}</div>
-            {transfer && <span className="rate-caption">Total · 60-second average</span>}
+            <span className="rate-caption">{transfer ? "Total · 60-second average" : "60-second average"}</span>
           </div>
           <div className="traffic-indicators">
             {transfer ? <>
@@ -170,9 +171,9 @@ function TrafficScope({ mode, points }: { mode: ScopeMode; points: Point[] }) {
   const trace = (values: number[]) => curve(values.map((value, index) => ({ x: x(index), y: y(value) })));
   const line = trace(series);
   const area = series.length > 1 ? line + " L" + right + " " + bottom + " L" + left + " " + bottom + "Z" : "";
-  const format = (value: number) => mode === "requests" ? value.toLocaleString(undefined, { maximumFractionDigits: 0 }) : formatBytes(value);
+  const formatTick = mode === "requests" ? (value: number) => axisCount.format(value) : formatBytes;
   const time = sample ? new Date(sample.t * 1000).toLocaleTimeString(undefined, { hour12: false }) : "";
-  const reading = sample ? mode === "requests" ? format(count(sample)) + " requests"
+  const reading = sample ? mode === "requests" ? count(sample).toLocaleString() + " requests"
     : formatBytes(sample.bytesIn) + "/s in · " + formatBytes(sample.bytesOut) + "/s out" : "";
 
   function move(event: PointerEvent<HTMLDivElement>) {
@@ -202,7 +203,7 @@ function TrafficScope({ mode, points }: { mode: ScopeMode; points: Point[] }) {
       <output aria-live="polite">{showSample && sample ? time + " · " + reading : !points.length ? "Waiting for samples" : series.some(Boolean) || alternate.some(Boolean) ? "Live" : "No traffic"}</output>
     </div>
     <div className="scope-layout">
-      <div className="scope-scale" aria-hidden="true">{[1, .75, .5, .25, 0].map((part) => <span key={part}>{format(peak * part)}</span>)}</div>
+      <div className="scope-scale" aria-hidden="true">{[1, .75, .5, .25, 0].map((part) => <span key={part}>{formatTick(peak * part)}</span>)}</div>
       <div className="scope-window" tabIndex={0} role="group" aria-label="Traffic history chart. Use arrow keys to inspect samples."
         onKeyDown={onKey} onPointerMove={(event) => { if (event.pointerType !== "touch") move(event); }}
         onPointerDown={(event) => { if (event.pointerType === "touch") move(event); }}

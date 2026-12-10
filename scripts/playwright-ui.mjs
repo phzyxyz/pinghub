@@ -238,6 +238,23 @@ async function deep(browserType, name) {
       await readouts.getByText(/^3\s*MiB\/s$/).waitFor();
       for (const value of ["1 MiB/s", "2 MiB/s"]) await readouts.getByText(value, { exact: true }).waitFor();
       const graph = page.getByRole("group", { name: /traffic history chart/i });
+      const transfer = page.getByRole("button", { name: "Transfer", exact: true });
+      const requests = page.getByRole("button", { name: "Requests", exact: true });
+      const bounds = () => page.evaluate(() =>
+        [".scope-window", ".traffic-panel", ".upstream-ledger"].map((selector) => {
+          const { x, y, width, height } = document.querySelector(selector).getBoundingClientRect();
+          return [x, y, width, height];
+        }).flat());
+      for (const [width, height] of [[1440, 900], [900, 900], [850, 430], [390, 844]]) {
+        await page.setViewportSize({ width, height });
+        await requests.click();
+        const before = await bounds();
+        await transfer.click();
+        const after = await bounds();
+        if (before.some((value, index) => Math.abs(value - after[index]) > .5)) {
+          throw new Error(`The traffic chart moved at ${width}×${height}`);
+        }
+      }
       await graph.focus();
       await graph.press("Home");
       await page.locator(".scope-context output").getByText(/1 KiB\/s in.*2 KiB\/s out/).waitFor();
@@ -245,6 +262,7 @@ async function deep(browserType, name) {
       await page.getByRole("button", { name: "Requests", exact: true }).click();
       await readouts.getByText(/42\.0\s*req\/s/).waitFor();
     } finally {
+      await page.setViewportSize({ width: 1440, height: 900 });
       await page.unroute("**/api/overview", overviewFixture);
     }
   });

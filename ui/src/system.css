@@ -145,6 +145,7 @@ body { background: linear-gradient(151deg, var(--panel-2), var(--bg) 45rem); }
 .memory-track > div { width: var(--level); height: 100%; background: linear-gradient(90deg, var(--copper-2), var(--info) 83%); transition: width 520ms cubic-bezier(.2,.7,.18,1); }
 .memory-marker { position: absolute; height: 130%; width: 2px; left: var(--level); top: -15%; background: var(--ink); transition: left 520ms cubic-bezier(.2,.7,.18,1); }
 .traffic-panel {
+  container: edge-traffic / inline-size;
   --instrument-accent: var(--aurora-cyan);
   color: var(--screen-ink); background: var(--screen);
   border-color: var(--screen-edge); padding: 18px 20px 14px;
@@ -161,9 +162,20 @@ body { background: linear-gradient(151deg, var(--panel-2), var(--bg) 45rem); }
 .scope-toggle button[aria-pressed="true"] {
   border-color: #42626a; color: var(--screen-ink); background: #233b3d;
 }
-.traffic-readouts { display: flex; justify-content: space-between; gap: 8px 16px; align-items: flex-end; flex-wrap: wrap; margin: 15px 0 18px; }
+.traffic-readouts {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 14rem;
+  align-items: end;
+  gap: 8px 16px;
+  margin: 15px 0 18px;
+}
+.traffic-readouts .meter-number { font-size: clamp(2.35rem, 8cqi, 4.35rem); }
 .rate-caption { display: block; margin-top: 6px; color: var(--screen-muted); font-size: .7rem; }
-.traffic-indicators { display: flex; flex-wrap: wrap; gap: 8px 15px; }
+.traffic-indicators { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+@container edge-traffic (max-width: 28rem) {
+  .traffic-readouts { grid-template-columns: minmax(0, 1fr); }
+  .traffic-indicators { grid-template-columns: repeat(2, minmax(0, 7rem)); }
+}
 .traffic-indicators > div { display: flex; flex-direction: column; gap: 4px; }
 .traffic-indicators b, .transfer-strip b { font: 620 1rem var(--mono); color: var(--screen-ink); }
 .traffic-indicators b small { color: var(--screen-muted); font-size: .67rem; }
@@ -174,10 +186,17 @@ body { background: linear-gradient(151deg, var(--panel-2), var(--bg) 45rem); }
   font: .72rem var(--mono); color: var(--screen-muted); margin: 0 0 6px;
 }
 .scope-context output { color: var(--aurora-cyan); }
-.scope-layout { display: grid; grid-template-columns: minmax(32px, auto) minmax(0, 1fr); column-gap: 7px; row-gap: 6px; }
+.scope-layout {
+  --scale-width: 9ch;
+  --scale-gap: 7px;
+  display: grid;
+  grid-template-columns: var(--scale-width) minmax(0, 1fr);
+  grid-template-rows: clamp(135px, calc((100cqi - var(--scale-width) - var(--scale-gap)) / 3.37), 245px) auto;
+  gap: 6px var(--scale-gap);
+  font: .7rem var(--mono);
+}
 .scope-window {
-  width: 100%; min-width: 0; aspect-ratio: 3.37;
-  min-height: 135px; max-height: 245px; position: relative;
+  min-width: 0; position: relative;
   background: linear-gradient(155deg, #152230, #0c141d 70%);
   outline-offset: 3px;
   touch-action: pan-y;
@@ -257,7 +276,6 @@ main .code, main .log, main .mono, main pre { overflow-wrap: anywhere; }
   .console-nav a { flex: 0 0 auto; white-space: nowrap; padding-inline: 4px; font-size: .78rem; }
   .main { padding-inline: 12px; }
   .meter-number { font-size: 2.35rem; }
-  .traffic-indicators { gap: 8px; }
   .upstream-ledger table { table-layout: fixed; }
   .upstream-ledger th, .upstream-ledger td { padding: 6px 3px; font-size: .74rem; overflow-wrap: anywhere; }
   .upstream-ledger th:nth-child(1) { width: 21%; }
