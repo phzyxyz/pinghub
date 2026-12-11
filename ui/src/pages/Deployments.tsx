@@ -149,7 +149,7 @@ export function DeploymentsPage() {
         </label>}
       {!recipe.private && <label><span>Route hostname</span><input value={spec.hostname || ""} onChange={(e) => update({ hostname: e.target.value })} placeholder="app.example.com" /></label>}
       {!connection && recipe.private && <p className="sub">
-        {localAI ? "Private network · Qwen2.5 0.5B · 491 MB model download · 2 GiB RAM limit · CPU only" : "Private network and persistent storage"}
+        {localAI ? "Private network · Qwen2.5 0.5B · 491 MB model download · CPU only" : "Private network and persistent storage"}
       </p>}
       {(!connection || !recipe.private) && <details className="job-advanced">
         <summary>Advanced settings</summary>
@@ -168,6 +168,12 @@ export function DeploymentsPage() {
         </div>}
         {!connection && ["mern", "mean"].includes(recipe.id) && <label className="job-check"><input type="checkbox" checked={!!spec.connectMongo} onChange={(e) => update({ connectMongo: e.target.checked })} /> Connect to MongoDB through the host secret</label>}
       </details>}
+      {!connection && <p className="sub">
+        {engineLabel(spec.engine)} · {spec.memoryMib || recipe.memory} MiB · {spec.cpus || (localAI ? 2 : 1)} CPU
+        {recipe.private ? " · No published ports. Rollback preserves the volume and does not undo data changes."
+          : " · " + (spec.hostPort ? "Loopback port " + spec.hostPort : "Private backend") + (spec.hostname ? " · Routed after readiness" : "")}
+        {spec.engine !== managed && " · Export only. No managed provider selected for this engine."}
+      </p>}
       <div className="job-actions">
         <button className="btn" disabled={busy}>
           {busy ? "Submitting…" : startNow ? (connection ? "Connect service" : "Deploy") : "Review deployment"}

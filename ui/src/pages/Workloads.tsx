@@ -31,6 +31,7 @@ const ALL = Object.keys(LABELS) as Profile[];
 
 export function WorkloadsPage() {
   const [offset, setOffset] = useState(0);
+  const [updated, setUpdated] = useState("");
   const [total, setTotal] = useState(0);
   const [rows, setRows] = useState<Workload[]>([]);
   const [filter, setFilter] = useState<Profile | "">("");
@@ -43,7 +44,8 @@ export function WorkloadsPage() {
     try {
       if (current) {
         const next = await send<Detail>("/api/workloads/" + encodeURIComponent(current.id), { signal });
-        if (!signal.aborted) setDetail(next);
+        if (signal.aborted) return;
+        setDetail(next);
       } else {
         const page = await send<{rows: Workload[]; total: number}>("/api/workloads?offset=" + offset + "&profile=" + filter, { signal });
         if (signal.aborted) return;
@@ -51,6 +53,7 @@ export function WorkloadsPage() {
         setTotal(page.total);
         if (offset && !page.rows.length) setOffset(0);
       }
+      setUpdated(new Date().toLocaleTimeString());
       setError("");
     } catch (failure) {
       if (!signal.aborted) setError((failure as Error).message);
@@ -61,9 +64,9 @@ export function WorkloadsPage() {
   return <>
     <header className="top"><div>
       <h1>{current ? current.name : "Workloads"}</h1>
-      <p className="lede">{current ? current.group + " · " + LABELS[current.profile] : "Routes, processes, deployments, and tunnels"}</p>
-    </div>{current && <IconButton icon="back" label="All workloads" onClick={() => { setLogs(false); setCurrent(undefined); setDetail(undefined); }} />}</header>
-    {error && <p className="error" role="alert">{error}</p>}
+      <p className="lede">{current ? current.group + " · " + LABELS[current.profile] : "Routes, processes, deployments, and tunnels"}{!logs && updated && (error ? " · Last received " : " · Updated ") + updated}</p>
+    </div>{current && <IconButton icon="back" label="All workloads" onClick={() => { setLogs(false); setUpdated(""); setCurrent(undefined); setDetail(undefined); }} />}</header>
+    {error && !logs && <p className="error" role="alert">{error}{updated && " Showing the last received data."}</p>}
     {hasLogs && <div className="themes workload-views" role="group" aria-label="Workload view">
       <button type="button" className={logs ? "" : "on"} aria-pressed={!logs} onClick={() => setLogs(false)}>Overview</button>
       <button type="button" className={logs ? "on" : ""} aria-pressed={logs} onClick={() => setLogs(true)}>Logs</button>
@@ -83,7 +86,7 @@ export function WorkloadsPage() {
           <button className="btn ghost" disabled={offset + rows.length >= total} onClick={() => setOffset(offset + 200)}>Next</button>
         </div>}
         <ul className="job-list">{rows.filter((row) => !filter || row.profile === filter).map((row) =>
-          <li key={row.id}><button className="job-row" onClick={() => { setCurrent(row); setDetail(undefined); }}>
+          <li key={row.id}><button className="job-row" onClick={() => { setUpdated(""); setError(""); setCurrent(row); setDetail(undefined); }}>
             <span>{row.name}<small>{row.group} · {LABELS[row.profile]}</small></span>
             <span className="state-tag" data-state={row.state}>{row.state}</span>
           </button></li>

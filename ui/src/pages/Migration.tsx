@@ -154,6 +154,11 @@ export function MigrationPage() {
     </form> : selected ? <section className="job-layout">
       <article className="card">
         <div className="job-heading"><h2>{SOURCES[selected.kind]}</h2><span className="state-tag" data-state={selected.phase}>{PHASES[selected.phase]}</span></div>
+        {selected.phase === "recoveryRequired" && <div className="warn" role="alert">
+          <strong>Check traffic before retrying rollback</strong>
+          <p>{selected.steps.at(-1)?.message}</p>
+          <a href="#/diagnostics">Check active listeners</a>
+        </div>}
         <dl className="job-summary">
           {selected.unit && <><dt>Service</dt><dd className="mono">{selected.unit}</dd></>}
           {selected.configPath && <><dt>Configuration</dt><dd className="mono">{selected.configPath}</dd></>}

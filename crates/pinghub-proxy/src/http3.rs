@@ -861,8 +861,21 @@ mod tests {
         let upstream_addr = upstream.local_addr().unwrap();
         tokio::spawn(async move {
             let (mut socket, _) = upstream.accept().await.unwrap();
-            let mut buf = vec![0u8; 2048];
-            let _ = socket.read(&mut buf).await;
+            // HTTP/3 is bridged as a chunked HTTP/1 request. Closing with
+            // unread request bytes can reset the response on macOS.
+            let mut buf = [0u8; 4096];
+            let mut used = 0;
+            loop {
+                let n = socket.read(&mut buf[used..]).await.unwrap();
+                assert_ne!(n, 0, "incomplete HTTP request from the bridge");
+                used += n;
+                if let Some(pos) = buf[..used].windows(4).position(|w| w == b"\r\n\r\n") {
+                    let header = String::from_utf8_lossy(&buf[..pos]).to_ascii_lowercase();
+                    if !header.contains("transfer-encoding: chunked") || buf[pos+4..used].ends_with(b"0\r\n\r\n") {
+                        break;
+                    }
+                }
+            }
             let body = b"h3-ok";
             let head = format!("HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\ncontent-length: {}\r\nconnection: close\r\n\r\n", body.len());
             let _ = socket.write_all(head.as_bytes()).await;

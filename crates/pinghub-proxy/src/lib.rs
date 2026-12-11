@@ -969,6 +969,13 @@ impl ProxyHttp for Hub {
         ctx: &mut Self::CTX,
         client_reused: bool,
     ) -> Box<Error> {
+        // A client can leave after headers or cancel an in-flight request.
+        // Neither event says anything about the selected upstream's health.
+        if matches!(error.esource(), ErrorSource::Downstream) {
+            self.release_peer(ctx);
+            error.set_retry(false);
+            return error;
+        }
         let started = session.as_downstream().response_written().is_some();
         let replayable = !session.as_ref().retry_buffer_truncated();
         if upstream_io_error(error.etype()) {

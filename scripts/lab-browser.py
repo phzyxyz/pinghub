@@ -23,7 +23,10 @@ def exercise(suite):
                 listener.bind(("127.0.0.1", 0))
                 ports.append(listener.getsockname()[1])
             # --demo serves its own whoami. Never rely on someone else's service.
-            stack.enter_context(socket.socket()).bind(("127.0.0.1", 3000))
+            probe = stack.enter_context(socket.socket())
+            probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            probe.bind(("127.0.0.1", 3000))
+            probe.listen()
         edge, tls, admin, host = ports
         config = (ROOT / "config.example.yaml").read_text()
         for old, new in zip((8080, 8443, 9080), ports):

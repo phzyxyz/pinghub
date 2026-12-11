@@ -79,6 +79,8 @@ body { background: linear-gradient(151deg, var(--panel-2), var(--bg) 45rem); }
   padding: 5px 11px; font: 600 .73rem var(--mono); color: var(--faint);
   border: 1px solid var(--line); background: var(--panel-2);
 }
+.system-signal { flex-wrap: wrap; }
+.system-signal a { color: inherit; text-underline-offset: 3px; }
 .system-signal[data-tone="online"] { color: var(--ok); }
 .system-signal[data-tone="fault"] { color: var(--bad); }
 .signal-light {

@@ -51,7 +51,11 @@ export function SystemPage() {
     <header className="system-hero">
       <h1>System</h1>
       <div className="system-signal" data-tone={error || faultCount ? "fault" : data ? "online" : "idle"}>
-        <span className="signal-light" aria-hidden="true" />{status}
+        <span className="signal-light" aria-hidden="true" />
+        {faultCount && !error ? <>
+          {upstreamFaults > 0 && <a href="#/services">{upstreamFaults} degraded</a>}
+          {certificateFaults > 0 && <a href="#/certificates">{certificateFaults} certificate {certificateFaults === 1 ? "alert" : "alerts"}</a>}
+        </> : status}
       </div>
     </header>
     {error && <p className="error" role="alert">{error}</p>}

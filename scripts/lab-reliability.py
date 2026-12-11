@@ -25,6 +25,10 @@ PASSWORD = "pinghub-reliability-fixture"
 
 class Origin(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
+        if self.path == "/slow":
+            self.server.arrived.set()
+            self.server.release.wait(5)
+            return
         data = b"ok"
         if self.path == "/variant" and "gzip" in self.headers.get("Accept-Encoding", ""):
             data = gzip.compress(data)
@@ -186,6 +190,9 @@ class ReliabilityTest(unittest.TestCase):
         self.addCleanup(self.stack.close)
         path = Path(self.stack.enter_context(tempfile.TemporaryDirectory(prefix="pinghub-control-")))
         origin = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Origin)
+        origin.arrived = threading.Event()
+        origin.release = threading.Event()
+        self.origin = origin
         self.stack.callback(origin.server_close)
         threading.Thread(target=origin.serve_forever, daemon=True).start()
         self.stack.callback(origin.shutdown)
@@ -261,6 +268,19 @@ class ReliabilityTest(unittest.TestCase):
         f.stop(abrupt=True)
         f.start(self.log)
         self.assertTrue(any(row["name"] == "review.test" for row in f.request("certificates")[1]))
+
+    def test_disconnect_keeps_the_healthy_upstream_available(self):
+        f = self.fixture
+        try:
+            for _ in range(3):
+                self.origin.arrived.clear()
+                with socket.create_connection(("127.0.0.1", f.listener), timeout=2) as client:
+                    client.sendall(b"GET /slow HTTP/1.1\r\nHost: fixture.test\r\n\r\n")
+                    self.assertTrue(self.origin.arrived.wait(2))
+                time.sleep(.15)
+            self.assertEqual(f.proxied(), (200, b"ok"))
+        finally:
+            self.origin.release.set()
 
     def test_cache_generation_and_variants(self):
         f = self.fixture
