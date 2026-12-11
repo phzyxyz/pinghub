@@ -7,7 +7,7 @@ mod hub;
 mod junit;
 mod model;
 
-pub use hub::{ContextView, Hub, PipelineSummary, RunSummary, Status, StoredJob, StoredRun};
+pub use hub::{ContextView, ExecutionStatus, Hub, PipelineSummary, RunSummary, Status, StoredJob, StoredRun, RUNS_DISABLED};
 pub use model::{Pipeline, Source};
 
 #[cfg(test)]
@@ -186,6 +186,87 @@ mod tests {
         hub.drive().await;
         assert_eq!(hits.load(Ordering::Relaxed), 1);
         assert!(hub.get_run("r1").unwrap().promotion.unwrap().applied);
+    }
+
+    #[tokio::test]
+    async fn disabling_execution_drains_started_work_and_preserves_the_queue_on_restart() {
+        let dir = scratch();
+        let hub = Hub::configure(&dir, false).unwrap();
+        assert!(!hub.execution_status().enabled);
+        assert!(!dir.join("cicd").exists());
+        fs::write(dir.join("artifact.txt"), "preserved").unwrap();
+        hub.save_pipeline_yaml("gate", &format!(r#"
+source:
+  kind: path
+  path: '{}'
+concurrency: 1
+triggers:
+- manual
+- webhook:
+    secret: fixture-signing-key
+workflows:
+- name: main
+  jobs:
+  - name: review
+    kind: approval
+  - name: finish
+    requires: [review]
+    steps:
+    - run:
+        command: echo finished-while-off
+    - storeArtifacts:
+        path: artifact.txt
+"#, dir.display())).unwrap();
+        hub.save_pipeline_yaml("scheduled", &path_pipeline("echo scheduled")
+            .replace("- manual", "- schedule:\n    cron: '@hourly'")).unwrap();
+        assert_eq!(hub.enqueue("gate", None, None).unwrap_err(), RUNS_DISABLED);
+        hub.set_enabled(true).unwrap();
+        let active = hub.enqueue("gate", None, None).unwrap();
+        let queued = hub.enqueue("gate", None, None).unwrap();
+        hub.drive().await;
+        assert_eq!(hub.get_run(&active).unwrap().jobs[0].status, Status::Holding);
+        assert_eq!(hub.get_run(&queued).unwrap().status, Status::Queued);
+
+        let disabled = hub.set_enabled(false).unwrap();
+        assert!(!disabled.enabled);
+        assert_eq!((disabled.active_runs, disabled.queued_runs), (1, 1));
+        assert_eq!(hub.enqueue("gate", None, None).unwrap_err(), RUNS_DISABLED);
+        let payload = br#"{"ref":"refs/heads/main"}"#;
+        let signature = format!("sha256={}", sign(b"fixture-signing-key", payload));
+        assert_eq!(hub.webhook("gate", payload, &signature).unwrap_err(), RUNS_DISABLED);
+        assert_eq!(hub.schedule_at(local_at(2026, 10, 22, 4, 0)), 0);
+        hub.approve(&active, "review").unwrap();
+        hub.drive().await;
+        assert_eq!(hub.get_run(&active).unwrap().status, Status::Success);
+        assert_eq!(hub.get_run(&queued).unwrap().status, Status::Queued);
+        assert_eq!(hub.rerun(&active, false).unwrap_err(), RUNS_DISABLED);
+
+        drop(hub);
+        let hub = Hub::configure(&dir, true).unwrap();
+        assert!(!hub.execution_status().enabled);
+        assert_eq!(hub.get_run(&queued).unwrap().status, Status::Queued);
+        assert_eq!(hub.get_run(&active).unwrap().status, Status::Success);
+        assert!(hub.job_log(&active, "finish", 20).unwrap().contains("finished-while-off"));
+        assert_eq!(hub.artifact(&active, "finish", "artifact.txt").unwrap(), b"preserved");
+        hub.set_enabled(true).unwrap();
+        hub.drive().await;
+        assert_eq!(hub.get_run(&queued).unwrap().jobs[0].status, Status::Holding);
+        hub.set_enabled(false).unwrap();
+        hub.cancel(&queued).unwrap();
+        assert_eq!(hub.get_run(&queued).unwrap().status, Status::Canceled);
+        assert_eq!(hub.list_runs("gate").unwrap().len(), 2);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_failed_execution_setting_write_leaves_admission_unchanged() {
+        let dir = scratch();
+        let hub = Hub::configure(&dir, false).unwrap();
+        fs::create_dir_all(dir.join("cicd/enabled")).unwrap();
+        assert!(hub.set_enabled(true).is_err());
+        assert!(!hub.execution_status().enabled);
+        assert_eq!(hub.enqueue("missing", None, None).unwrap_err(), RUNS_DISABLED);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

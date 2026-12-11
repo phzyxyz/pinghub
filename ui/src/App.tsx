@@ -142,9 +142,9 @@ export function App() {
   if (authed === null) return <main className="login"><p className="sub">Opening the console…</p></main>;
   if (!authed) return <Login onIn={(name, enabled) => { setUser(name); setPipelines(enabled); setAuthed(true); }} />;
 
-  const active = route === "pipelines" && !pipelines ? "overview" : route;
+  const active = route;
   const groups = [
-    { name: "Runtime", items: [...RUN.filter(([id]) => !PRIMARY.has(id)), ...OPERATE] },
+    { name: "Runtime", items: [...RUN.filter(([id]) => !PRIMARY.has(id)), ...(!pipelines ? SHIP : []), ...OPERATE] },
     { name: "Hosting", items: DELIVER },
     { name: "Proxy", items: PROXY },
   ] as const;
@@ -202,7 +202,7 @@ export function App() {
         {active === "storage" && <StoragePage />}
         {active === "quotas" && <QuotasPage />}
         {active === "stacks" && <StacksPage />}
-        {active === "pipelines" && <PipelinesPage />}
+        {active === "pipelines" && <PipelinesPage onExecutionChange={setPipelines} />}
         {active === "topology" && <Topology config={view?.config} />}
         {active === "entrypoints" && <Entrypoints view={view} setView={setView} />}
         {active === "routers" && <Routers view={view} setView={setView} />}

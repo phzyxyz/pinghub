@@ -54,7 +54,7 @@ pub enum End {
 
 async fn perform(hub: &crate::Hub, launch: &Launch, step: &Step) -> Result<String, String> {
     match step {
-        Step::Checkout => checkout(launch).await,
+        Step::Checkout => checkout(hub, launch).await,
         Step::Run { name, command, cwd } => {
             let dir = if cwd.is_empty() {
                 launch.workspace.clone()
@@ -77,7 +77,7 @@ async fn perform(hub: &crate::Hub, launch: &Launch, step: &Step) -> Result<Strin
     }
 }
 
-async fn checkout(launch: &Launch) -> Result<String, String> {
+async fn checkout(hub: &crate::Hub, launch: &Launch) -> Result<String, String> {
     match &launch.source {
         crate::model::Source::Path { path } => {
             let workspace = PathBuf::from(path);
@@ -112,15 +112,8 @@ async fn checkout(launch: &Launch) -> Result<String, String> {
                 .arg(url)
                 .arg(&launch.workspace)
                 .stdout(log.try_clone().map_err(|error| error.to_string())?)
-                .stderr(log)
-                .kill_on_drop(true);
-            let status = command.status().await.map_err(|error| {
-                if error.kind() == std::io::ErrorKind::NotFound {
-                    "git is not installed".into()
-                } else {
-                    error.to_string()
-                }
-            })?;
+                .stderr(log);
+            let status = run_process(hub, launch, &mut command, "git clone").await?;
             if status.success() {
                 Ok(format!("checked out {branch}"))
             } else {
@@ -135,36 +128,52 @@ async fn run_shell(hub: &crate::Hub, launch: &Launch, dir: &Path, command: &str,
     let log = append_file(&launch.log_path)?;
     let stdout = log.try_clone().map_err(|error| error.to_string())?;
     let mut cmd = Command::new(shell());
-    cmd.arg(shell_flag()).arg(command).current_dir(dir).stdout(stdout).stderr(log).kill_on_drop(true);
+    cmd.arg(shell_flag()).arg(command).current_dir(dir).stdout(stdout).stderr(log);
     for (key, value) in &launch.env {
         cmd.env(key, value);
     }
     cmd.env("PINGHUB_PIPELINE", &launch.pipeline);
     cmd.env("PINGHUB_RUN", &launch.run_id);
     cmd.env("PINGHUB_JOB", &launch.job);
+    let status = run_process(hub, launch, &mut cmd, title).await?;
+    if status.success() {
+        Ok(format!("{title} finished"))
+    } else {
+        Err(format!("{title} exit {}", status.code().unwrap_or(-1)))
+    }
+}
+
+async fn run_process(
+    hub: &crate::Hub, launch: &Launch, command: &mut Command, title: &str,
+) -> Result<std::process::ExitStatus, String> {
+    command.kill_on_drop(true);
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
-        cmd.as_std_mut().process_group(0);
+        command.as_std_mut().process_group(0);
     }
-    let mut child = cmd.spawn().map_err(|error| error.to_string())?;
+    let mut child = command.spawn().map_err(|error| format!("Could not start {title}. {error}"))?;
     let pid = child.id();
     if let Some(pid) = pid {
-        hub.note_pid(&launch.run_id, &launch.job, pid);
+        if !hub.note_pid(&launch.run_id, &launch.job, pid) {
+            kill_tree(pid);
+            let _ = child.start_kill();
+            let _ = child.wait().await;
+            return Err("The run was canceled.".into());
+        }
     }
     let result = tokio::time::timeout(launch.timeout, child.wait()).await;
     hub.clear_pid(&launch.run_id, &launch.job);
     match result {
+        Ok(result) => result.map_err(|error| error.to_string()),
         Err(_) => {
             if let Some(pid) = pid {
                 kill_tree(pid);
             }
             let _ = child.start_kill();
+            let _ = child.wait().await;
             Err(format!("{title} timed out"))
         }
-        Ok(Err(error)) => Err(error.to_string()),
-        Ok(Ok(status)) if status.success() => Ok(format!("{title} finished")),
-        Ok(Ok(status)) => Err(format!("{title} exit {}", status.code().unwrap_or(-1))),
     }
 }
 

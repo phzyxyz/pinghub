@@ -199,7 +199,8 @@ class ReliabilityTest(unittest.TestCase):
 
     def test_disabled_pipeline_and_bounded_inspector(self):
         fixture = self.fixture
-        self.assertEqual(fixture.request("pipelines", auth=False)[0], 404)
+        self.assertEqual(fixture.request("pipelines", auth=False)[0], 401)
+        self.assertFalse(fixture.request("cicd")[1]["enabled"])
         self.assertEqual(fixture.request("session")[1]["cicdEnabled"], False)
         self.assertEqual(fixture.request("workloads/route%3Afixture/requests")[0], 404)
         active = fixture.config(fixture.listener, "observe:\n  requestInspector: true\n")

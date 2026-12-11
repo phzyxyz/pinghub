@@ -284,7 +284,7 @@ fn router(state: Arc<Admin>) -> Router {
         .route("/api/logs", get(log_stream))
         .route("/metrics", get(metrics));
     let app = docker_discovery::routes(protection::routes(proc::routes(app)));
-    let app = if state.cicd.is_active() { directories::routes(cicd::routes(app)) } else { app };
+    let app = directories::routes(cicd::routes(app));
     host::routes(deployment::routes(migration::routes(workload::routes(app))))
         .fallback(assets)
         .layer(DefaultBodyLimit::max(64 * 1024 * 1024))
@@ -299,12 +299,7 @@ async fn require_session(
     next: Next,
 ) -> Response {
     let path = request.uri().path().to_string();
-    if !state.cicd.is_active() && ["/api/pipelines", "/api/runs", "/api/contexts"]
-        .iter().any(|root| path == *root || path.strip_prefix(root).is_some_and(|tail| tail.starts_with('/')))
-    {
-        return (StatusCode::NOT_FOUND, Json(msg("pipelines are unavailable"))).into_response();
-    }
-    if path == "/api/login" || path == "/api/session" || (state.cicd.is_active() && cicd::is_public(&path)) || (!path.starts_with("/api") && path != "/metrics") {
+    if path == "/api/login" || path == "/api/session" || cicd::is_public(&path) || (!path.starts_with("/api") && path != "/metrics") {
         return next.run(request).await;
     }
     if path == "/metrics" && is_loopback(&state) {
@@ -340,7 +335,7 @@ async fn login(
     (
         StatusCode::OK,
         [(header::SET_COOKIE, cookie)],
-        Json(SessionView { authenticated: true, user: state.user.clone(), cicd_enabled: state.cicd.is_active() }),
+        Json(SessionView { authenticated: true, user: state.user.clone(), cicd_enabled: state.cicd.is_enabled() }),
     )
         .into_response()
 }
@@ -356,7 +351,7 @@ async fn logout(State(state): State<Arc<Admin>>, headers: HeaderMap) -> Response
 async fn session(State(state): State<Arc<Admin>>, headers: HeaderMap) -> Json<SessionView> {
     let authenticated = session_token(&state, &headers).is_some();
     Json(SessionView {
-        cicd_enabled: authenticated && state.cicd.is_active(),
+        cicd_enabled: authenticated && state.cicd.is_enabled(),
         authenticated,
         user: if authenticated { state.user.clone() } else { String::new() },
     })

@@ -91,17 +91,18 @@ fn boot() -> anyhow::Result<()> {
     let host = Host::open(&root, host_addr).map_err(|error| anyhow::anyhow!("hosting: {error}"))?;
     let supervisor = Supervisor::open(&root).map_err(|error| anyhow::anyhow!("projects: {error}"))?;
     supervisor.set_budget(host.book());
-    let cicd = match env::var("PINGHUB_CICD_ENABLED").as_deref() {
-        Ok("true") => CicdHub::open(&root).unwrap_or_else(|error| {
-            tracing::warn!(%error, "CI/CD is unavailable");
-            CicdHub::inactive()
-        }),
-        Ok("false") | Err(env::VarError::NotPresent) => CicdHub::inactive(),
+    let cicd_default = match env::var("PINGHUB_CICD_ENABLED").as_deref() {
+        Ok("true") => true,
+        Ok("false") | Err(env::VarError::NotPresent) => false,
         _ => {
             tracing::warn!("PINGHUB_CICD_ENABLED must be true or false");
-            CicdHub::inactive()
+            false
         }
     };
+    let cicd = CicdHub::configure(&root, cicd_default).unwrap_or_else(|error| {
+        tracing::warn!(%error, "CI/CD is unavailable");
+        CicdHub::inactive()
+    });
     let promote = supervisor.clone();
     cicd.set_promoter(Arc::new(move |project, service| promote_service(&promote, project, service)));
     let publish_resolver = resolver.clone();
@@ -122,7 +123,7 @@ fn boot() -> anyhow::Result<()> {
         supervisor.clone(),
         host.clone(),
     );
-    admin.cicd = cicd.clone();
+    admin.cicd = cicd;
     let reservations = listeners.clone();
     admin.stage_listeners = Some(Arc::new(move |next| reservations.stage(next)));
     #[cfg(any(unix, windows))]
@@ -211,9 +212,6 @@ fn boot() -> anyhow::Result<()> {
     server.add_service(background_service("traces", TraceTask { inbox: std::sync::Mutex::new(Some(trace_inbox)) }));
     server.add_service(background_service("admin", AdminTask { admin: admin.clone() }));
     server.add_service(background_service("supervisor", SupervisorTask { supervisor }));
-    if cicd.is_active() {
-        server.add_service(background_service("pipelines", PipelineTask { cicd }));
-    }
     let host_address = host.addr();
     server.add_service(background_service("host", HostTask { host }));
     if args.demo {
@@ -644,35 +642,16 @@ struct AdminTask {
 
 #[async_trait]
 impl BackgroundService for AdminTask {
-    async fn start(&self, mut shutdown: ShutdownWatch) {
+    async fn start(&self, shutdown: ShutdownWatch) {
         let keys = pinghub_admin::watch_access_keys(self.admin.clone(), shutdown.clone());
-        let serve = serve_admin(self.admin.clone(), async move {
-            let _ = shutdown.wait_for(|stopped| *stopped).await;
-        });
-        tokio::join!(keys, serve);
+        let serve = serve_admin(self.admin.clone(), wait_for_shutdown(shutdown.clone()));
+        let pipelines = self.admin.cicd.serve(wait_for_shutdown(shutdown));
+        tokio::join!(keys, serve, pipelines);
     }
 }
 
-struct PipelineTask {
-    cicd: CicdHub,
-}
-
-#[async_trait]
-impl BackgroundService for PipelineTask {
-    async fn start(&self, mut shutdown: ShutdownWatch) {
-        self.cicd
-            .serve(async move {
-                loop {
-                    if shutdown.changed().await.is_err() {
-                        break;
-                    }
-                    if *shutdown.borrow() {
-                        break;
-                    }
-                }
-            })
-            .await;
-    }
+async fn wait_for_shutdown(mut shutdown: ShutdownWatch) {
+    let _ = shutdown.wait_for(|stopped| *stopped).await;
 }
 
 struct SupervisorTask {

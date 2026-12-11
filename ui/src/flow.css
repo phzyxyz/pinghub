@@ -302,6 +302,44 @@
 .picker-here > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
 /* Pipeline list and detail. */
+.pipeline-execution {
+  display: flex;
+  flex-wrap: wrap-reverse;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 16px;
+  padding-block: 10px;
+}
+.pipeline-execution .hint { margin: 0; }
+.pipeline-execution-switch {
+  display: inline-flex;
+  align-items: center;
+  gap: 9px;
+  white-space: nowrap;
+}
+.pipeline-switch-track {
+  display: inline-flex;
+  align-items: center;
+  flex: 0 0 28px;
+  height: 16px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding-inline: 2px;
+  background: var(--panel-2);
+}
+.pipeline-switch-track::before {
+  content: "";
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: var(--muted);
+}
+.pipeline-execution-switch[aria-checked="true"] .pipeline-switch-track {
+  justify-content: flex-end;
+  border-color: color-mix(in srgb, var(--ok) 55%, var(--line));
+}
+.pipeline-execution-switch[aria-checked="true"] .pipeline-switch-track::before { background: var(--ok); }
+
 .pipeline-page .icon { flex-shrink: 0; }
 .pipeline-list { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 235px), 1fr)); gap: 10px; }
 .pipeline-card { min-width: 0; padding: 14px; }

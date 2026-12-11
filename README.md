@@ -62,7 +62,7 @@ Deployments offers Compose export and connection to existing services by default
 
 System and Workloads refresh while visible. Requests, traffic, and connections are attributed to routes. Link a managed process to its known routes with `observe.workloadRoutes`. Enable `observe.requestInspector` to keep up to 256 summaries from the last five minutes in memory.
 
-Set `PINGHUB_CICD_ENABLED=true` on the daemon and restart it to load Pipelines. `PINGHUB_CICD_RETENTION_DAYS` sets the age limit for completed run data.
+CI/CD execution starts off. Enable or pause it from Pipelines without restarting Pinghub. The console saves the choice. `PINGHUB_CICD_ENABLED=true` is the startup default until a choice is saved. `PINGHUB_CICD_RETENTION_DAYS` sets the age limit for completed run data. [CI/CD execution and recovery](docs/cicd-switch.md)
 
 ## Hosting
 

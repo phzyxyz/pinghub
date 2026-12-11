@@ -1,13 +1,18 @@
 import { useLive } from "../live";
-import { useEffect, useRef, useState } from "react";
-import { api, type ContextView, type PipelineDefinition, type PipelineRun, type PipelineSummary, type RunSummary } from "../api";
+import { useEffect, useId, useRef, useState } from "react";
+import { api, type ContextView, type PipelineDefinition, type PipelineExecution, type PipelineRun, type PipelineSummary, type RunSummary } from "../api";
 import { Icon, IconButton } from "../icons";
 import { PipelineEditor } from "./PipelineEditor";
 import { runLabel, WorkflowGraph } from "./WorkflowGraph";
 import "../flow.css";
 import { PipelineWizard } from "./PipelineWizard";
 
-export function PipelinesPage() {
+export function PipelinesPage({ onExecutionChange }: { onExecutionChange: (enabled: boolean) => void }) {
+  const [execution, setExecution] = useState<PipelineExecution>();
+  const [savingExecution, setSavingExecution] = useState(false);
+  const executionRevision = useRef(0);
+  const executionDetail = useId();
+  const canStart = execution?.enabled === true && !savingExecution;
   const [pipelines, setPipelines] = useState<PipelineSummary[]>([]);
   const [contexts, setContexts] = useState<ContextView[]>([]);
   const [creating, setCreating] = useState(false);
@@ -47,6 +52,14 @@ export function PipelinesPage() {
 
   useLive(async (signal) => {
     try {
+      const revision = executionRevision.current;
+      const current = await api.pipelineExecution(signal);
+      if (signal.aborted) return;
+      if (!savingExecution && revision === executionRevision.current) {
+        setExecution(current);
+        onExecutionChange(current.enabled);
+      }
+      if (!current.available) { setLoaded(true); return; }
       setPipelines(await api.pipelines(signal));
       setLoaded(true);
       if (runId) {
@@ -87,8 +100,25 @@ export function PipelinesPage() {
     setCreating(false);
   };
 
+  async function toggleExecution() {
+    if (!execution?.available || savingExecution) return;
+    executionRevision.current += 1;
+    setSavingExecution(true);
+    setError("");
+    try {
+      const next = await api.setPipelineExecution(!execution.enabled);
+      setExecution(next);
+      onExecutionChange(next.enabled);
+    } catch (reason) {
+      setError((reason as Error).message);
+    } finally {
+      executionRevision.current += 1;
+      setSavingExecution(false);
+    }
+  }
+
   async function startRun(name: string, workflow = "") {
-    if (pending) return;
+    if (pending || !canStart) return;
     setPending(name);
     setError("");
     try {
@@ -125,10 +155,26 @@ export function PipelinesPage() {
         <div>
           <h1>Pipelines</h1>
         </div>
-        {!creating && <button ref={addButton} className="btn" type="button" onClick={() => setCreating(true)}><Icon name="add" /> New pipeline</button>}
+        {!creating && <button ref={addButton} className="btn" type="button" disabled={!execution?.available} onClick={() => setCreating(true)}><Icon name="add" /> New pipeline</button>}
       </header>
       {error && <p className="error" role="alert">{error}</p>}
       <div className="cluster">
+        <section className="card pipeline-execution">
+          <div>
+            <p id={executionDetail} className="hint" aria-live="polite">
+              {savingExecution ? "Saving CI/CD setting…" : !execution ? "Loading CI/CD setting…" : !execution.available
+                ? "Pipeline storage is unavailable. Check the daemon logs."
+                : execution.enabled
+                  ? `${execution.activeRuns} active · ${execution.queuedRuns} queued`
+                  : `${execution.activeRuns} active · ${execution.queuedRuns} queued. Active runs can finish. Queued runs wait until enabled.`}
+            </p>
+          </div>
+          <button type="button" className="btn ghost pipeline-execution-switch" role="switch"
+            aria-checked={execution?.enabled ?? false} aria-describedby={executionDetail}
+            disabled={!execution?.available || savingExecution} onClick={() => void toggleExecution()}>
+            CI/CD execution <span className="pipeline-switch-track" aria-hidden="true" />
+          </button>
+        </section>
         {creating && (
           <PipelineWizard
             existing={pipelines.map((pipeline) => pipeline.name)}
@@ -150,7 +196,7 @@ export function PipelinesPage() {
               </header>
               <p className="pipeline-origin"><Icon name={pipeline.source === "git" ? "branch" : "folder"} /><code>{pipeline.detail}</code></p>
               <div className="actions">
-                <button className="btn" type="button" disabled={creating || !!pending} onClick={() => void startRun(pipeline.name)}><Icon name="play" />{pending === pipeline.name ? "Starting…" : "Run"}</button>
+                <button className="btn" type="button" disabled={creating || !!pending || !canStart} onClick={() => void startRun(pipeline.name)}><Icon name="play" />{pending === pipeline.name ? "Starting…" : "Run"}</button>
                 <IconButton icon="edit" label="Edit" disabled={creating} onClick={() => open(pipeline.name)} />
                 {pipeline.latest && <IconButton icon="history" label="Latest run" disabled={creating}
                   onClick={() => showRun(pipeline.name, pipeline.latest!.id)} />}
@@ -166,7 +212,7 @@ export function PipelinesPage() {
         </div>}
 
         {selected && !runId && !creating && <PipelineEditor key={selected} name={selected} onSaved={refresh}
-          onClose={() => open("")} onRun={(workflow) => void startRun(selected, workflow)} />}
+          onClose={() => open("")} canRun={canStart} onRun={(workflow) => void startRun(selected, workflow)} />}
 
         {!!runId && !creating && <article className="sheet pipeline-run">
           <header className="pipeline-editor-head">
@@ -183,11 +229,12 @@ export function PipelinesPage() {
           </select></label>}
           {!current ? <p className="sub" role="status">Loading run…</p> : <>
             <div className="actions">
-              {activeRun ? <button className="btn ghost" type="button" onClick={() => {
-                if (window.confirm(`Cancel run ${current.id}?`)) act(api.cancelRun(current.id).then(setRun));
-              }}>Cancel run</button> : <>
-                <button className="btn ghost" type="button" onClick={() => act(api.rerun(current.id, false).then((body) => showRun(selected, body.id)))}>Rerun</button>
-                {current.status !== "success" && <button className="btn ghost" type="button"
+              {activeRun ? <button className="btn ghost" type="button" disabled={current.promotion?.attempting}
+                onClick={() => {
+                  if (window.confirm(`Cancel run ${current.id}?`)) act(api.cancelRun(current.id).then(setRun));
+                }}>Cancel run</button> : <>
+                <button className="btn ghost" type="button" disabled={!canStart} onClick={() => act(api.rerun(current.id, false).then((body) => showRun(selected, body.id)))}>Rerun</button>
+                {current.status !== "success" && <button className="btn ghost" type="button" disabled={!canStart}
                   onClick={() => act(api.rerun(current.id, true).then((body) => showRun(selected, body.id)))}>Rerun from failed</button>}
               </>}
               {current.jobs.filter((item) => item.status === "holding").map((item) => (
@@ -207,12 +254,12 @@ export function PipelinesPage() {
               </div>}
             </div>}
             {current.promotion && <p className={current.promotion.error ? "error" : "hint"}>
-              {current.promotion.applied ? "Started" : "Promotion"} {current.promotion.project}/{current.promotion.service}
+              {current.promotion.applied ? "Started" : current.promotion.attempting ? "Promoting" : "Promotion"} {current.promotion.project}/{current.promotion.service}
               {current.promotion.error ? ` · ${current.promotion.error}` : ""}
             </p>}
           </>}
         </article>}
-        {!creating && <article className="sheet pipeline-contexts">
+        {!creating && execution?.available && <article className="sheet pipeline-contexts">
           <h2>Contexts</h2>
           <p className="hint">Share environment variables across pipelines. Leave masked values as <code>***</code> to keep them.</p>
           <form className="context-form" onSubmit={(event) => {

@@ -10,7 +10,8 @@ use chrono::{DateTime, Local};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
-use tokio::sync::Notify;
+use tokio::sync::{oneshot, Notify};
+use tokio::task::JoinSet;
 
 use crate::cron::{self, Cron};
 use crate::exec::{self, End, StepMark};
@@ -131,6 +132,7 @@ pub struct ContextView {
 type Promoter = Arc<dyn Fn(&str, &str) -> Result<(), String> + Send + Sync>;
 
 struct State {
+    enabled: bool,
     catalog: Catalog,
     runs: Vec<StoredRun>,
     next_id: u64,
@@ -138,7 +140,7 @@ struct State {
 }
 
 struct Inner {
-    active: bool,
+    available: bool,
     root: PathBuf,
     state: Mutex<State>,
     notify: Notify,
@@ -151,20 +153,77 @@ pub struct Hub {
     inner: Arc<Inner>,
 }
 
+pub const RUNS_DISABLED: &str = "CI/CD is off. Enable it to start new runs.";
+
+#[derive(Debug, Clone, Copy, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExecutionStatus {
+    pub available: bool,
+    pub enabled: bool,
+    pub active_runs: usize,
+    pub queued_runs: usize,
+}
+
+impl ExecutionStatus {
+    fn from_state(available: bool, state: &State) -> Self {
+        let mut result = Self { available, enabled: state.enabled, active_runs: 0, queued_runs: 0 };
+        for run in &state.runs {
+            match run.status {
+                Status::Running => result.active_runs += 1,
+                Status::Queued => result.queued_runs += 1,
+                _ => {}
+            }
+        }
+        result
+    }
+}
+
 impl Hub {
     pub fn inactive() -> Self {
-        Self::from_parts(PathBuf::new(), false, State { catalog: Catalog::default(), runs: Vec::new(), next_id: 1, schedule_mark: BTreeMap::new() })
+        Self::from_parts(PathBuf::new(), false, State {
+            enabled: false, catalog: Catalog::default(), runs: Vec::new(), next_id: 1, schedule_mark: BTreeMap::new(),
+        })
     }
 
-    pub fn is_active(&self) -> bool {
-        self.inner.active
+    pub fn is_enabled(&self) -> bool {
+        self.lock().is_ok_and(|state| state.enabled)
+    }
+
+    pub fn execution_status(&self) -> ExecutionStatus {
+        let state = self.inner.state.lock().unwrap_or_else(|error| error.into_inner());
+        ExecutionStatus::from_state(self.inner.available, &state)
+    }
+
+    pub fn set_enabled(&self, enabled: bool) -> Result<ExecutionStatus, String> {
+        let mut state = self.lock()?;
+        if state.enabled != enabled {
+            atomic_write(&self.inner.root.join("cicd/enabled"), if enabled { b"true\n" } else { b"false\n" })
+                .map_err(|error| format!("Could not save the CI/CD setting. {error}"))?;
+            state.enabled = enabled;
+            self.inner.notify.notify_one();
+        }
+        Ok(ExecutionStatus::from_state(true, &state))
+    }
+
+    pub fn configure(root: impl Into<PathBuf>, startup_default: bool) -> Result<Self, String> {
+        let root = root.into();
+        let enabled = match fs::read_to_string(root.join("cicd/enabled")) {
+            Ok(value) if value.trim() == "true" => true,
+            Ok(value) if value.trim() == "false" => false,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => startup_default,
+            _ => {
+                tracing::warn!("The saved CI/CD setting could not be read. Execution is off.");
+                false
+            }
+        };
+        Self::load(root, enabled)
     }
 
     pub fn open(root: impl Into<PathBuf>) -> Result<Self, String> {
-        let root = root.into();
-        for dir in ["cicd/runs", "cicd/logs", "cicd/caches", "cicd/artifacts", "cicd/workspaces"] {
-            fs::create_dir_all(root.join(dir)).map_err(|error| error.to_string())?;
-        }
+        Self::load(root.into(), true)
+    }
+
+    fn load(root: PathBuf, enabled: bool) -> Result<Self, String> {
         let catalog = load_catalog(&root)?;
         let mut runs = load_runs(&root);
         for run in &mut runs {
@@ -183,16 +242,18 @@ impl Hub {
         let next_id = runs.iter().filter_map(|run| run.id.strip_prefix('r')?.parse::<u64>().ok()).max().unwrap_or(0) + 1;
         let next_id = fs::read_to_string(root.join("cicd/next-run-id")).ok()
             .and_then(|value| value.trim().parse::<u64>().ok()).unwrap_or(1).max(next_id);
-        atomic_write(&root.join("cicd/next-run-id"), next_id.to_string().as_bytes())?;
-        prune_disk(&root, &mut runs);
+        if enabled {
+            atomic_write(&root.join("cicd/next-run-id"), next_id.to_string().as_bytes())?;
+            prune_disk(&root, &mut runs);
+        }
         let schedule_mark = load_schedule(&root);
-        Ok(Self::from_parts(root, true, State { catalog, runs, next_id, schedule_mark }))
+        Ok(Self::from_parts(root, true, State { enabled, catalog, runs, next_id, schedule_mark }))
     }
 
-    fn from_parts(root: PathBuf, active: bool, state: State) -> Self {
+    fn from_parts(root: PathBuf, available: bool, state: State) -> Self {
         Self {
             inner: Arc::new(Inner {
-                active,
+                available,
                 root,
                 state: Mutex::new(state),
                 notify: Notify::new(),
@@ -206,22 +267,77 @@ impl Hub {
         *self.inner.promoter.lock().expect("cicd promoter") = Some(promoter);
     }
 
+    /// Coordinate the pipeline worker without reserving a runner thread while idle.
     pub async fn serve(&self, shutdown: impl std::future::Future<Output = ()> + Send) {
-        if !self.inner.active {
+        if !self.inner.available {
             return;
         }
         tokio::pin!(shutdown);
         loop {
-            self.spawn_ready(Local::now());
+            if !self.needs_worker() {
+                tokio::select! {
+                    _ = &mut shutdown => return,
+                    _ = self.inner.notify.notified() => continue,
+                }
+            }
+            let (stop, signal) = oneshot::channel();
+            let hub = self.clone();
+            let mut worker = tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+                tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(hub.work(signal));
+                Ok(())
+            });
+            tokio::select! {
+                _ = &mut shutdown => {
+                    let _ = stop.send(());
+                    let _ = worker.await;
+                    return;
+                }
+                result = &mut worker => {
+                    if !matches!(result, Ok(Ok(()))) {
+                        tracing::error!(?result, "Pipeline worker failed");
+                        tokio::select! {
+                            _ = &mut shutdown => return,
+                            _ = tokio::time::sleep(Duration::from_secs(5)) => {}
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    async fn work(&self, mut shutdown: oneshot::Receiver<()>) {
+        let mut jobs = JoinSet::new();
+        loop {
+            if !matches!(shutdown.try_recv(), Err(oneshot::error::TryRecvError::Empty)) {
+                self.interrupt();
+                return;
+            }
+            for launch in self.prepare(Local::now()) {
+                let hub = self.clone();
+                jobs.spawn(async move { exec::execute(&hub, launch).await });
+            }
+            let enabled = self.is_enabled();
+            if jobs.is_empty() && !self.needs_worker() {
+                return;
+            }
             tokio::select! {
                 _ = &mut shutdown => {
                     self.interrupt();
-                    break;
+                    return;
                 }
                 _ = self.inner.notify.notified() => {}
-                _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+                Some(result) = jobs.join_next(), if !jobs.is_empty() => {
+                    if let Err(error) = result {
+                        tracing::error!(%error, "A pipeline job stopped unexpectedly");
+                    }
+                }
+                _ = tokio::time::sleep(Duration::from_secs(1)), if enabled => {}
             }
         }
+    }
+
+    fn needs_worker(&self) -> bool {
+        self.lock().is_ok_and(|state| state.enabled || state.runs.iter().any(|run| run.status == Status::Running))
     }
 
     pub async fn drive(&self) {
@@ -247,6 +363,9 @@ impl Hub {
 
     pub fn schedule_at(&self, when: DateTime<Local>) -> usize {
         let Ok(mut state) = self.lock() else { return 0 };
+        if !state.enabled {
+            return 0;
+        }
         let added = schedule_locked(&mut state, when);
         let _ = persist(&self.inner.root, &state);
         added
@@ -468,8 +587,13 @@ impl Hub {
         self.lock().ok().and_then(|state| state.runs.iter().find(|run| run.id == run_id).map(|run| matches!(run.status, Status::Canceled | Status::Interrupted))).unwrap_or(true)
     }
 
-    pub(crate) fn note_pid(&self, run_id: &str, job: &str, pid: u32) {
+    pub(crate) fn note_pid(&self, run_id: &str, job: &str, pid: u32) -> bool {
+        let Ok(state) = self.lock() else { return false };
+        if !state.runs.iter().any(|run| run.id == run_id && run.status == Status::Running) {
+            return false;
+        }
         self.inner.pids.lock().expect("cicd pids").insert((run_id.into(), job.into()), pid);
+        true
     }
 
     pub(crate) fn clear_pid(&self, run_id: &str, job: &str) {
@@ -577,37 +701,15 @@ impl Hub {
         self.inner.notify.notify_one();
     }
 
-    fn spawn_ready(&self, now: DateTime<Local>) {
-        for launch in self.prepare(now) {
-            let hub = self.clone();
-            tokio::spawn(async move { exec::execute(&hub, launch).await });
-        }
-    }
-
     fn prepare(&self, now: DateTime<Local>) -> Vec<Launch> {
-        if !self.inner.active {
+        let Ok(mut state) = self.lock() else { return Vec::new() };
+        if !state.enabled && !state.runs.iter().any(|run| run.status == Status::Running) {
             return Vec::new();
         }
-        let Ok(mut state) = self.lock() else { return Vec::new() };
         let before = snapshot(&state);
-        schedule_locked(&mut state, now);
-        let caps: BTreeMap<String, u32> = state.catalog.pipelines.iter().map(|(name, pipeline)| (name.clone(), pipeline.concurrency)).collect();
-        let mut running_count: BTreeMap<String, u32> = BTreeMap::new();
-        for run in &state.runs {
-            if run.status == Status::Running {
-                *running_count.entry(run.pipeline.clone()).or_default() += 1;
-            }
-        }
-        for run in &mut state.runs {
-            if run.status != Status::Queued {
-                continue;
-            }
-            let cap = caps.get(&run.pipeline).copied().unwrap_or(1);
-            let used = running_count.get(&run.pipeline).copied().unwrap_or(0);
-            if used < cap {
-                run.status = Status::Running;
-                *running_count.entry(run.pipeline.clone()).or_default() += 1;
-            }
+        if state.enabled {
+            schedule_locked(&mut state, now);
+            start_queued(&mut state);
         }
         let mut plans = Vec::new();
         for run in &mut state.runs {
@@ -685,8 +787,9 @@ impl Hub {
     fn interrupt(&self) {
         let Ok(mut state) = self.lock() else { return };
         let mut ids = Vec::new();
+        let enabled = state.enabled;
         for run in &mut state.runs {
-            if matches!(run.status, Status::Queued | Status::Running) {
+            if run.status == Status::Running || (enabled && run.status == Status::Queued) {
                 run.status = Status::Interrupted;
                 settle(run);
                 ids.push(run.id.clone());
@@ -719,10 +822,27 @@ impl Hub {
     }
 
     fn lock(&self) -> Result<std::sync::MutexGuard<'_, State>, String> {
-        if !self.inner.active {
+        if !self.inner.available {
             return Err("pipelines are not available".into());
         }
         Ok(self.inner.state.lock().unwrap_or_else(|error| error.into_inner()))
+    }
+}
+
+fn start_queued(state: &mut State) {
+    let mut running_count: BTreeMap<String, u32> = BTreeMap::new();
+    for run in &state.runs {
+        if run.status == Status::Running {
+            *running_count.entry(run.pipeline.clone()).or_default() += 1;
+        }
+    }
+    for run in state.runs.iter_mut().filter(|run| run.status == Status::Queued) {
+        let cap = state.catalog.pipelines.get(&run.pipeline).map_or(1, |pipeline| pipeline.concurrency);
+        let used = running_count.entry(run.pipeline.clone()).or_default();
+        if *used < cap {
+            run.status = Status::Running;
+            *used += 1;
+        }
     }
 }
 
@@ -748,6 +868,9 @@ fn schedule_locked(state: &mut State, now: DateTime<Local>) -> usize {
 }
 
 fn enqueue_locked(state: &mut State, name: &str, workflow: Option<&str>, branch: Option<&str>, from_run: Option<&str>) -> Result<String, String> {
+    if !state.enabled {
+        return Err(RUNS_DISABLED.into());
+    }
     let pipeline = state.catalog.pipelines.get(name).cloned().ok_or("pipeline not found")?;
     if !pipeline.context.is_empty() && !state.catalog.contexts.contains_key(&pipeline.context) {
         return Err(format!("context `{}` is missing", pipeline.context));
@@ -987,12 +1110,11 @@ fn persist(root: &Path, state: &State) -> Result<(), String> {
 
 fn load_catalog(root: &Path) -> Result<Catalog, String> {
     let path = root.join("pipelines.yaml");
-    if !path.exists() {
-        let catalog = Catalog::default();
-        save_catalog(root, &catalog)?;
-        return Ok(catalog);
-    }
-    let text = fs::read_to_string(&path).map_err(|error| error.to_string())?;
+    let text = match fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Catalog::default()),
+        Err(error) => return Err(error.to_string()),
+    };
     serde_yaml::from_str(&text).map_err(|error| format!("pipelines.yaml: {error}"))
 }
 

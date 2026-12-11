@@ -3,11 +3,12 @@ import { api, type PipelineDefinition, type PipelineStep } from "../api";
 import { Icon } from "../icons";
 import { stepDetails, WorkflowGraph } from "./WorkflowGraph";
 
-export function PipelineEditor({ name, onSaved, onClose, onRun }: {
+export function PipelineEditor({ name, onSaved, onClose, onRun, canRun }: {
   name: string;
   onSaved: () => void;
   onClose: () => void;
   onRun: (workflow: string) => void;
+  canRun: boolean;
 }) {
   const [definition, setDefinition] = useState<PipelineDefinition>();
   const [yaml, setYaml] = useState("");
@@ -161,7 +162,7 @@ export function PipelineEditor({ name, onSaved, onClose, onRun }: {
                   {definition.workflows.map((item) => <option key={item.name}>{item.name}</option>)}
                 </select></label>
               : <h3>{workflow.name}</h3>}
-            <button className="btn ghost" type="button" disabled={busy} onClick={() => onRun(workflow.name)}><Icon name="play" /> Run workflow</button>
+            <button className="btn ghost" type="button" disabled={busy || !canRun} onClick={() => onRun(workflow.name)}><Icon name="play" /> Run workflow</button>
           </div>
           <WorkflowGraph jobs={workflow.jobs} selected={job?.name}
             onSelect={(next) => { setJobName(next); setEditing(null); setError(""); setNotice(""); }} />

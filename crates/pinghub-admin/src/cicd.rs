@@ -10,7 +10,7 @@ use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use pinghub_cicd::Source;
+use pinghub_cicd::{Source, RUNS_DISABLED};
 use serde::Deserialize;
 use serde_json::json;
 
@@ -18,6 +18,7 @@ use crate::Admin;
 
 pub fn routes(router: Router<Arc<Admin>>) -> Router<Arc<Admin>> {
     router
+        .route("/api/cicd", get(execution).put(set_execution))
         .route("/api/pipelines", get(list).post(create))
         .route("/api/pipelines/{name}", get(yaml).put(save).delete(remove))
         .route("/api/pipelines/{name}/run", post(run_pipeline))
@@ -40,6 +41,25 @@ pub fn is_public(path: &str) -> bool {
     let name = parts.next().unwrap_or("");
     let tail = parts.next().unwrap_or("");
     parts.next().is_none() && !name.is_empty() && (tail == "webhook" || tail == "badge.svg")
+}
+
+async fn execution(State(state): State<Arc<Admin>>) -> impl IntoResponse {
+    Json(state.cicd.execution_status())
+}
+
+async fn set_execution(State(state): State<Arc<Admin>>, Json(body): Json<ExecutionBody>) -> Response {
+    let hub = state.cicd.clone();
+    match tokio::task::spawn_blocking(move || hub.set_enabled(body.enabled)).await {
+        Ok(Ok(status)) => Json(status).into_response(),
+        Ok(Err(error)) => (StatusCode::SERVICE_UNAVAILABLE, Json(json!({ "message": error }))).into_response(),
+        Err(_) => (StatusCode::SERVICE_UNAVAILABLE, Json(json!({ "message": "The CI/CD change was interrupted." }))).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ExecutionBody {
+    enabled: bool,
 }
 
 async fn list(State(state): State<Arc<Admin>>) -> impl IntoResponse {
@@ -202,7 +222,9 @@ fn none_if_empty(value: &str) -> Option<String> {
 }
 
 fn fail(error: String) -> Response {
-    let status = if error.contains("bad signature") {
+    let status = if error == RUNS_DISABLED {
+        StatusCode::CONFLICT
+    } else if error.contains("bad signature") {
         StatusCode::UNAUTHORIZED
     } else if error.contains("not found") {
         StatusCode::NOT_FOUND

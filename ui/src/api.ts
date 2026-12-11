@@ -386,6 +386,10 @@ export const api = {
     send(`/api/file-cdns/${encodeURIComponent(name)}/asset?path=${encodeURIComponent(path)}`, { method: "DELETE" }),
   signCdnFile: (name: string, path: string, seconds: number) =>
     send<{ url: string }>(`/api/file-cdns/${encodeURIComponent(name)}/sign`, { method: "POST", body: JSON.stringify({ path, seconds }) }),
+  pipelineExecution: (signal?: AbortSignal) => send<PipelineExecution>("/api/cicd", { signal }),
+  setPipelineExecution: (enabled: boolean) => send<PipelineExecution>("/api/cicd", {
+    method: "PUT", body: JSON.stringify({ enabled }),
+  }),
   pipelines: (signal?: AbortSignal) => send<PipelineSummary[]>("/api/pipelines", { signal }),
   pipelineYaml: (name: string, signal?: AbortSignal) => send<{ yaml: string; definition?: PipelineDefinition }>(`/api/pipelines/${encodeURIComponent(name)}`, { signal }),
   savePipelineYaml: (name: string, yaml: string) =>
@@ -444,6 +448,13 @@ export interface PipelineDefinition {
   workflows: { name: string; jobs: PipelineDefinitionJob[] }[];
 }
 
+export interface PipelineExecution {
+  available: boolean;
+  enabled: boolean;
+  activeRuns: number;
+  queuedRuns: number;
+}
+
 export interface PipelineSummary {
   name: string;
   description: string;
@@ -469,7 +480,7 @@ export interface PipelineRun {
   branch: string;
   createdUnix: number;
   jobs: PipelineJob[];
-  promotion?: { project: string; service: string; applied: boolean; error?: string };
+  promotion?: { project: string; service: string; applied: boolean; attempting?: boolean; error?: string };
 }
 
 export interface PipelineJob {
