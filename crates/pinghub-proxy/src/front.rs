@@ -2372,6 +2372,9 @@ http:
         let first_text = String::from_utf8_lossy(&first);
         assert!(first_text.contains("MISS"), "{first_text}");
         assert!(first_text.contains("hello hello"), "{first_text}");
+        // A gzip-capable client must fill its own variant before reusing it.
+        let fill = http_get(listen_addr, "Accept-Encoding: gzip\r\n").await;
+        assert!(String::from_utf8_lossy(&fill).contains("MISS"));
         let second = http_get(listen_addr, "Accept-Encoding: gzip\r\n").await;
         let second_text = String::from_utf8_lossy(&second);
         assert!(second_text.to_ascii_lowercase().contains("content-encoding: gzip"), "{second_text}");

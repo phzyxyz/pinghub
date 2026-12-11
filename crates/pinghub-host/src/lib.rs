@@ -763,7 +763,7 @@ impl Host {
             if file.size() > FILE_CAP {
                 continue;
             }
-            let rel = safe_rel(file.name())?;
+            let rel = safe_rel(&file.name().map_err(|e| e.to_string())?)?;
             let mut buf = Vec::new();
             file.take(FILE_CAP.saturating_add(1)).read_to_end(&mut buf).map_err(|error| error.to_string())?;
             if buf.len() as u64 > FILE_CAP {

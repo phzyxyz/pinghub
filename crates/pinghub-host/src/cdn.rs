@@ -406,7 +406,7 @@ impl Host {
         for index in 0..archive.len() {
             let mut file = archive.by_index(index).map_err(|e| e.to_string())?;
             if file.is_dir() { continue; }
-            let name = file.name().to_string();
+            let name = file.name().map_err(|e| e.to_string())?.into_owned();
             let lower = name.to_ascii_lowercase();
             if !(lower.ends_with(".png") || lower.ends_with(".jpg") || lower.ends_with(".jpeg") || lower.ends_with(".gif") || lower.ends_with(".webp")) {
                 continue;
@@ -652,7 +652,7 @@ impl Host {
         for index in 0..archive.len() {
             let mut file = archive.by_index(index).map_err(|e| e.to_string())?;
             if file.is_dir() { continue; }
-            let name = file.name().to_string();
+            let name = file.name().map_err(|e| e.to_string())?.into_owned();
             if file.size() > 64 * 1024 * 1024 { continue; }
             let Some(buf) = read_capped(&mut file, 64 * 1024 * 1024)? else { continue };
             if self.put_file_asset(cdn_name, &name, "", &buf).is_ok() { count += 1; }

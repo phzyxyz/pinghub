@@ -131,6 +131,10 @@ admin:
     if !wait_port(admin_port, Duration::from_secs(20)) {
         fail(format!("admin 127.0.0.1:{admin_port} did not open"));
     }
+    // The management socket is reserved before the data plane starts.
+    if !wait_port(http_port, Duration::from_secs(20)) {
+        fail(format!("HTTP 127.0.0.1:{http_port} did not open"));
+    }
     let (home, _) = exchange(&format!("127.0.0.1:{http_port}"), "GET / HTTP/1.1\r\nHost: localhost\r\nconnection: close\r\n\r\n", "ok", Duration::from_secs(3));
     if !home.contains("200") || !home.contains("ok") {
         fail(format!("plain http failed: {home:?}"));
