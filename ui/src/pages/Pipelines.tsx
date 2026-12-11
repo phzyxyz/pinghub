@@ -221,6 +221,10 @@ export function PipelinesPage({ onExecutionChange }: { onExecutionChange: (enabl
               <h2 ref={runHeading} tabIndex={-1}>{runId}</h2>
               {current && <span className={`chip ${needsApproval ? "holding" : current.status}`} data-status={current.status}>{needsApproval ? "Awaiting approval" : runLabel(current.status)}</span>}
               {current?.definition && <span className="hint">{current.sourceLabel} · Definition {current.definition.slice(0, 12)}</span>}
+              {current?.contextName && <span className="hint">Context {current.contextName}</span>}
+              {current?.targets?.map((target) => <span className="hint" key={target}>Deploy to {target}</span>)}
+              {current?.jobs.filter((gate) => gate.reviewedSource).map((gate) =>
+                <span className="hint" key={gate.name} title={gate.reviewedSource}>Source {gate.reviewedSource!.split(" ").map((id) => id.slice(0, 12)).join(" · ")}</span>)}
               {current?.branch && <span className="run-branch"><Icon name="branch" />{current.branch}</span>}
             </div>
             <button type="button" className="btn ghost" onClick={() => open(selected)}><Icon name="back" /> Workflow</button>

@@ -38,11 +38,12 @@ pub fn prepare(id: &str, directory: &Path) -> Result<Prepared, String> {
 
 /// Start moves a service off a port that is already taken and installs
 /// dependencies that are missing from the app directory.
-pub fn prepare_for_start(spec: &mut ServiceSpec) -> Result<(), String> {
+pub fn prepare_for_start(spec: &ServiceSpec) -> Result<(), String> {
     if !spec.cwd.trim().is_empty() {
         ensure_cwd(Path::new(spec.cwd.trim()))?;
     }
-    assign_open_port(spec);
+    // Port selection belongs to template preparation. A saved endpoint
+    // can still be bound by the instance this action is replacing.
     Ok(())
 }
 

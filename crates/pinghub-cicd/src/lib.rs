@@ -113,6 +113,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_approval_cannot_run_a_changed_workspace() {
+        let (dir, hub) = hub();
+        let source = dir.join("source");
+        fs::create_dir(&source).unwrap();
+        let file = source.join("input.txt");
+        fs::write(&file, "A").unwrap();
+        hub.save_pipeline_yaml("gate", &format!("source:\n  kind: path\n  path: '{}'\ntriggers:\n- manual\nworkflows:\n- name: main\n  jobs:\n  - name: hold\n    kind: approval\n  - name: after\n    requires: [hold]\n    steps:\n    - run:\n        command: echo changed > marker\n", source.display())).unwrap();
+        let id = hub.enqueue("gate", None, None).unwrap();
+        hub.drive().await;
+        assert_eq!(hub.get_run(&id).unwrap().jobs[0].reviewed_source.len(), 64);
+        fs::write(file, "B").unwrap();
+        hub.approve(&id, "hold").unwrap();
+        hub.drive().await;
+        assert_eq!(hub.get_run(&id).unwrap().status, Status::Failed);
+        assert!(!source.join("marker").exists());
+        let retry = hub.rerun(&id, true).unwrap();
+        hub.drive().await;
+        assert_eq!(hub.get_run(&retry).unwrap().jobs[0].status, Status::Holding);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
     async fn rerun_from_failed_skips_the_job_that_passed() {
         let (dir, hub) = hub();
         let fail = if cfg!(windows) { "exit /b 1" } else { "false" };

@@ -21,6 +21,9 @@ use crate::model::{
 };
 
 pub(crate) struct Launch {
+    pub approval: bool,
+    pub reviewed_inputs: Vec<String>,
+    pub state_dir: PathBuf,
     pub run_id: String,
     pub job: String,
     pub pipeline: String,
@@ -58,6 +61,10 @@ pub struct StoredRun {
     #[serde(default)]
     pub source_label: String,
     #[serde(default)]
+    pub context_name: String,
+    #[serde(default)]
+    pub targets: Vec<String>,
+    #[serde(default)]
     request_key: String,
     #[serde(default)]
     scheduled_minute: Option<String>,
@@ -75,6 +82,8 @@ pub struct StoredRun {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StoredJob {
+    #[serde(default)]
+    pub reviewed_source: String,
     pub name: String,
     pub status: Status,
     #[serde(default)]
@@ -568,6 +577,20 @@ impl Hub {
         self.stop(id, Status::Canceled)
     }
 
+    pub(crate) fn hold(&self, launch: &Launch, source: String) -> Result<(), String> {
+        let mut state = self.lock()?;
+        let run = state.runs.iter_mut().find(|r| r.id == launch.run_id && r.status == Status::Running)
+            .ok_or("The run has stopped.")?;
+        let mut next = run.clone();
+        let job = next.jobs.iter_mut().find(|j| j.name == launch.job && j.status == Status::Running)
+            .ok_or("The job has stopped.")?;
+        job.reviewed_source = source;
+        job.status = Status::Holding;
+        save_run(&self.inner.root, &next)?;
+        *run = next;
+        Ok(())
+    }
+
     pub fn approve(&self, id: &str, job: &str) -> Result<(), String> {
         let mut state = self.lock()?;
         let run = state.runs.iter_mut().find(|run| run.id == id).ok_or("run not found")?;
@@ -575,6 +598,9 @@ impl Hub {
             return Err("run has stopped".into());
         }
         let found = run.jobs.iter_mut().find(|item| item.name == job).ok_or("job not found")?;
+        if found.reviewed_source.is_empty() {
+            return Err("This approval has no verified source. Cancel and rerun it.".into());
+        }
         if found.kind != JobKind::Approval || found.status != Status::Holding {
             return Err("that job is not waiting for approval".into());
         }
@@ -669,19 +695,22 @@ impl Hub {
         self.inner.pids.lock().expect("cicd pids").remove(&(run_id.into(), job.into()));
     }
 
-    pub(crate) fn mark_step(&self, run_id: &str, job: &str, index: usize, mark: StepMark, detail: &str) {
-        let Ok(mut state) = self.lock() else { return };
-        let Some(run) = state.runs.iter_mut().find(|run| run.id == run_id) else { return };
-        let Some(job) = run.jobs.iter_mut().find(|item| item.name == job) else { return };
-        let Some(step) = job.steps.get_mut(index) else { return };
+    pub(crate) fn mark_step(&self, run_id: &str, job: &str, index: usize, mark: StepMark, detail: &str) -> Result<(), String> {
+        let mut state = self.lock()?;
+        let run = state.runs.iter_mut().find(|run| run.id == run_id && run.status == Status::Running)
+            .ok_or("Run has stopped.")?;
+        let mut next = run.clone();
+        let step = next.jobs.iter_mut().find(|item| item.name == job)
+            .and_then(|j| j.steps.get_mut(index)).ok_or("Missing job step.")?;
         step.status = match mark {
             StepMark::Running => Status::Running,
             StepMark::Success => Status::Success,
             StepMark::Failed => Status::Failed,
         };
         step.detail = detail.chars().take(400).collect();
-        let snapshot = run.clone();
-        let _ = save_run(&self.inner.root, &snapshot);
+        save_run(&self.inner.root, &next)?;
+        *run = next;
+        Ok(())
     }
 
     pub(crate) fn note_tests(&self, run_id: &str, job: &str, counts: Counts) {
@@ -698,13 +727,16 @@ impl Hub {
         }
     }
 
-    pub(crate) fn note_promotion(&self, run_id: &str, project: &str, service: &str) {
-        let Ok(mut state) = self.lock() else { return };
-        if let Some(run) = state.runs.iter_mut().find(|run| run.id == run_id) {
-            run.promotion = Some(StoredPromotion { project: project.into(), service: service.into(), applied: false, attempting: false, error: String::new() });
-            let snapshot = run.clone();
-            let _ = save_run(&self.inner.root, &snapshot);
-        }
+    pub(crate) fn note_promotion(&self, run_id: &str, project: &str, service: &str) -> Result<(), String> {
+        let mut state = self.lock()?;
+        let run = state.runs.iter_mut().find(|run| run.id == run_id && run.status == Status::Running)
+            .ok_or("Run has stopped.")?;
+        let mut next = run.clone();
+        if next.promotion.is_some() { return Err("Only one promotion per workflow is supported.".into()); }
+        next.promotion = Some(StoredPromotion { project: project.into(), service: service.into(), applied: false, attempting: false, error: String::new() });
+        save_run(&self.inner.root, &next)?;
+        *run = next;
+        Ok(())
     }
 
     pub(crate) fn finish_job(&self, launch: &Launch, end: End) {
@@ -803,10 +835,6 @@ impl Hub {
                     break;
                 }
                 let Some(job) = run.jobs.iter_mut().find(|job| job.name == name) else { continue };
-                if job.kind == JobKind::Approval {
-                    job.status = Status::Holding;
-                    continue;
-                }
                 job.status = Status::Running;
                 slots -= 1;
                 free -= 1;
@@ -992,7 +1020,8 @@ fn enqueue_locked(root: &Path, state: &mut State, name: &str, workflow: Option<&
             && chosen.jobs.iter().flat_map(|job| &job.steps).all(|step| !matches!(
                 step, Step::AttachWorkspace | Step::PersistToWorkspace { .. } | Step::StoreArtifacts { .. } | Step::Promote { .. }
             ));
-        let skipped = work_is_reusable && previous.as_ref().is_some_and(|earlier| {
+        // A rerun has its own approval and must not inherit a prior decision.
+        let skipped = work_is_reusable && !chosen.jobs.iter().any(|j| j.kind == JobKind::Approval) && previous.as_ref().is_some_and(|earlier| {
             earlier.jobs.iter().any(|item| item.name == job.name && item.status == Status::Success
                 && item.steps.iter().map(|stored| &stored.step).eq(job.steps.iter()))
                 && !ancestor_failed(&job.name, &chosen.jobs, &earlier.jobs)
@@ -1002,6 +1031,11 @@ fn enqueue_locked(root: &Path, state: &mut State, name: &str, workflow: Option<&
     }
     let run = StoredRun {
         id, definition, request_key, scheduled_minute,
+        context_name: pipeline.context.clone(),
+        targets: chosen.jobs.iter().flat_map(|j| &j.steps).filter_map(|step| match step {
+            Step::Promote { project, service } => Some(format!("{project}/{service}")),
+            _ => None,
+        }).collect(),
         source_label: match &pipeline.source {
             Source::Path { path } => format!("Local workspace · {path}"),
             Source::Git { .. } => format!("Git · {branch}"),
@@ -1025,6 +1059,7 @@ fn enqueue_locked(root: &Path, state: &mut State, name: &str, workflow: Option<&
 fn stored_job(job: &Job, status: Status) -> StoredJob {
     let step_status = if status == Status::Skipped { Status::Skipped } else { Status::Queued };
     StoredJob {
+        reviewed_source: String::new(),
         name: job.name.clone(),
         status,
         requires: job.requires.clone(),
@@ -1069,6 +1104,11 @@ fn build_launch(state: &State, root: &Path, run_id: &str, job_name: &str) -> Opt
         Source::Git { .. } => root.join("cicd/workspaces").join(run_id).join("src"),
     };
     Some(Launch {
+        approval: job.kind == JobKind::Approval,
+        state_dir: root.join("cicd"),
+        reviewed_inputs: run.jobs.iter()
+            .filter(|gate| gate.kind == JobKind::Approval && job.requires.contains(&gate.name))
+            .map(|gate| gate.reviewed_source.clone()).collect(),
         run_id: run.id.clone(),
         job: job.name.clone(),
         pipeline: run.pipeline.clone(),

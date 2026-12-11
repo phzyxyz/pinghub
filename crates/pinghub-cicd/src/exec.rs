@@ -13,6 +13,15 @@ use crate::hub::Launch;
 const ARTIFACT_CAP: u64 = 32 * 1024 * 1024;
 
 pub async fn execute(hub: &crate::Hub, launch: Launch) {
+    if launch.approval || !launch.reviewed_inputs.is_empty() {
+        let checked = check_review(hub, &launch).await;
+        if let Err(error) = checked {
+            let _ = append(&launch.log_path, &format!("{error}\n"));
+            hub.finish_job(&launch, End::Failed);
+            return;
+        }
+        if launch.approval { return; }
+    }
     let mut failed: Option<String> = None;
     for (index, step) in launch.steps.iter().enumerate() {
         if hub.job_should_stop(&launch.run_id) {
@@ -20,13 +29,23 @@ pub async fn execute(hub: &crate::Hub, launch: Launch) {
             return;
         }
         let label = step_label(step);
-        hub.mark_step(&launch.run_id, &launch.job, index, StepMark::Running, "");
+        if let Err(error) = hub.mark_step(&launch.run_id, &launch.job, index, StepMark::Running, "") {
+            tracing::error!(%error, "could not persist step start");
+            hub.finish_job(&launch, End::Failed);
+            return;
+        }
         let _ = append(&launch.log_path, &format!("--- {label} ---\n"));
         match perform(hub, &launch, step).await {
-            Ok(detail) => hub.mark_step(&launch.run_id, &launch.job, index, StepMark::Success, &detail),
+            Ok(detail) => if let Err(error) = hub.mark_step(&launch.run_id, &launch.job, index, StepMark::Success, &detail) {
+                tracing::error!(%error, "could not persist step result");
+                failed = Some(error);
+                break;
+            },
             Err(error) => {
                 let _ = append(&launch.log_path, &format!("{error}\n"));
-                hub.mark_step(&launch.run_id, &launch.job, index, StepMark::Failed, &error);
+                if let Err(reason) = hub.mark_step(&launch.run_id, &launch.job, index, StepMark::Failed, &error) {
+                    tracing::error!(%reason, "could not persist step failure");
+                }
                 failed = Some(error);
                 break;
             }
@@ -71,10 +90,99 @@ async fn perform(hub: &crate::Hub, launch: &Launch, step: &Step) -> Result<Strin
         Step::PersistToWorkspace { paths } => persist(launch, paths),
         Step::AttachWorkspace => attach(launch),
         Step::Promote { project, service } => {
-            hub.note_promotion(&launch.run_id, project, service);
+            hub.note_promotion(&launch.run_id, project, service)?;
             Ok(format!("will start {project}/{service} after the workflow succeeds"))
         }
     }
+}
+
+// Only hash when a gate opens and before a direct consumer starts. No directory
+// scans on the scheduler thread or while the catalog mutex is held.
+async fn check_review(hub: &crate::Hub, launch: &Launch) -> Result<(), String> {
+    if launch.approval && matches!(launch.source, crate::model::Source::Git { .. }) {
+        checkout(hub, launch).await?;
+    }
+    let mut revision = String::new();
+    if launch.workspace.join(".git").exists() || matches!(launch.source, crate::model::Source::Git { .. }) {
+        let mut git = Command::new("git");
+        git.current_dir(&launch.workspace).args(["rev-parse", "--verify", "HEAD"]).kill_on_drop(true);
+        let result = tokio::time::timeout(std::time::Duration::from_secs(5), git.output()).await
+            .map_err(|_| "Git revision lookup timed out.")?.map_err(|_| "Cannot inspect the Git revision.")?;
+        let sha = String::from_utf8_lossy(&result.stdout).trim().to_owned();
+        if !result.status.success() || !matches!(sha.len(), 40 | 64) || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err("No verified Git revision. Check out the source and rerun.".into());
+        }
+        revision = format!("{sha} ");
+    }
+    let folder = launch.workspace.clone();
+    let state = launch.state_dir.clone();
+    let tree = tokio::task::spawn_blocking(move || workspace_digest(folder, state))
+        .await.map_err(|_| "Source review interrupted.")??;
+    let source = format!("{revision}{tree}");
+    if launch.reviewed_inputs.iter().any(|s| s != &source) {
+        return Err("Workspace changed after review. Inspect the source and rerun for a new approval.".into());
+    }
+    if launch.approval { hub.hold(launch, source)?; }
+    Ok(())
+}
+
+fn workspace_digest(folder: PathBuf, state: PathBuf) -> Result<String, String> {
+    use std::io::Read;
+    let failure = "Cannot verify workspace. Use an isolated, readable source directory.";
+    let root = fs::canonicalize(folder).map_err(|_| failure)?;
+    let state = fs::canonicalize(state).map_err(|_| failure)?;
+    let mut pending = vec![root.clone()];
+    let mut remaining = 128 * 1024 * 1024_u64;
+    let mut count = 0usize;
+    let mut digest = Sha256::new();
+    let mut buffer = [0u8; 32 * 1024];
+    while let Some(directory) = pending.pop() {
+        let mut paths = Vec::new();
+        for entry in fs::read_dir(directory).map_err(|_| failure)? {
+            let path = entry.map_err(|_| failure)?.path();
+            if path == state || path == root.join(".git") { continue; }
+            count += 1;
+            if count > 20_000 { return Err("Review exceeds 20,000 entries. Use a smaller source directory.".into()); }
+            paths.push(path);
+        }
+        paths.sort();
+        for path in paths {
+            let info = path.symlink_metadata().map_err(|_| failure)?;
+            let key = path.strip_prefix(&root).map_err(|_| failure)?.as_os_str().as_encoded_bytes();
+            digest.update((key.len() as u64).to_be_bytes());
+            digest.update(key);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                digest.update(info.permissions().mode().to_be_bytes());
+            }
+            if info.is_dir() {
+                digest.update([0]);
+                pending.push(path);
+            } else if info.is_file() {
+                digest.update([1]);
+                digest.update(info.len().to_be_bytes());
+                remaining = remaining.checked_sub(info.len()).ok_or("Review exceeds 128 MiB. Use a smaller source directory.")?;
+                let mut file = fs::File::open(path).map_err(|_| failure)?.take(info.len() + 1);
+                let mut total = 0u64;
+                loop {
+                    let n = file.read(&mut buffer).map_err(|_| failure)?;
+                    if n == 0 { break; }
+                    total += n as u64;
+                    digest.update(&buffer[..n]);
+                }
+                if total != info.len() { return Err("Source changed while reading.".into()); }
+            } else if info.is_symlink() && path.canonicalize().is_ok_and(|dest| dest.starts_with(&root)
+                && !dest.starts_with(&state) && !dest.starts_with(root.join(".git"))) {
+                digest.update([2]);
+                let target = fs::read_link(&path).map_err(|_| failure)?;
+                digest.update(Sha256::digest(target.as_os_str().as_encoded_bytes()));
+            } else {
+                return Err("Approval requires regular files and links confined to the source tree.".into());
+            }
+        }
+    }
+    Ok(format!("{:x}", digest.finalize()))
 }
 
 async fn checkout(hub: &crate::Hub, launch: &Launch) -> Result<String, String> {

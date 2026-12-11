@@ -480,6 +480,8 @@ export interface RunSummary {
 export interface PipelineRun {
   definition?: string;
   sourceLabel?: string;
+  contextName?: string;
+  targets?: string[];
   id: string;
   pipeline: string;
   workflow: string;
@@ -491,6 +493,7 @@ export interface PipelineRun {
 }
 
 export interface PipelineJob {
+  reviewedSource?: string;
   name: string;
   status: string;
   requires?: string[];
