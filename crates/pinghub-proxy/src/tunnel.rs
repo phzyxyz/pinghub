@@ -2,14 +2,16 @@
 //! then copies raw bytes to a loopback listener such as a local database.
 
 use std::collections::HashMap;
-use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::net::{IpAddr, SocketAddr};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use arc_swap::ArcSwap;
 use pinghub_config::CompiledSnapshot;
-use pinghub_observe::{Lane, Metrics, ProtectionEvent};
+use pinghub_observe::{ConnectEvent, Lane, Metrics, ProtectionEvent, SessionBytes};
 use pingora_rustls::{install_default_crypto_provider, ResolvesServerCert, ServerConfig, TlsAcceptor};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -158,20 +160,72 @@ fn sync_tunnels(
     }
 }
 
-struct TunnelLive {
-    metrics: Arc<Metrics>,
+pub(crate) struct TunnelLive<'a> {
+    metrics: &'a Metrics,
     id: u64,
-    inbound: Arc<AtomicU64>,
-    outbound: Arc<AtomicU64>,
+    lane: Lane,
+    bytes: Arc<SessionBytes>,
 }
 
-impl Drop for TunnelLive {
+impl<'a> TunnelLive<'a> {
+    pub(crate) fn open(metrics: &'a Metrics, lane: Lane, name: Arc<str>, peer: IpAddr) -> Self {
+        let id = metrics.open_connection(lane, name, peer, 0, 0);
+        let bytes = metrics.session_bytes(id).expect("a tunnel has a live row");
+        Self { metrics, id, lane, bytes }
+    }
+
+    pub(crate) fn client<S>(&self, io: S) -> MeteredStream<'_, S> {
+        MeteredStream { io, bytes: &self.bytes, inbound: false }
+    }
+
+    pub(crate) fn upstream<S>(&self, io: S) -> MeteredStream<'_, S> {
+        MeteredStream { io, bytes: &self.bytes, inbound: true }
+    }
+}
+
+impl Drop for TunnelLive<'_> {
     fn drop(&mut self) {
-        self.metrics.close_connection(
-            self.id,
-            self.inbound.load(Ordering::Relaxed),
-            self.outbound.load(Ordering::Relaxed),
-        );
+        let (inbound, outbound) = self.bytes.counts();
+        self.metrics.close_connection(self.id, inbound, outbound);
+        if self.lane == Lane::Connect {
+            self.metrics.record_connect(ConnectEvent::Closed);
+        }
+    }
+}
+
+/// Count successful writes, including partial writes before an I/O error. Each
+/// direction has its own counter and does not touch the session table.
+pub(crate) struct MeteredStream<'a, S> {
+    io: S,
+    bytes: &'a SessionBytes,
+    inbound: bool,
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for MeteredStream<'_, S> {
+    fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut tokio::io::ReadBuf<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.io).poll_read(cx, buf)
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for MeteredStream<'_, S> {
+    fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, bytes: &[u8]) -> Poll<std::io::Result<usize>> {
+        let result = Pin::new(&mut self.io).poll_write(cx, bytes);
+        if let Poll::Ready(Ok(count)) = result {
+            if self.inbound {
+                self.bytes.add_inbound(count as u64);
+            } else {
+                self.bytes.add_outbound(count as u64);
+            }
+        }
+        result
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.io).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.io).poll_shutdown(cx)
     }
 }
 
@@ -281,14 +335,10 @@ async fn serve_shared(
                 tokio::spawn(async move {
                     let _slot = slot;
                     let _holds = holds;
-                    let id = metrics.open_connection(Lane::Tcp, name, peer.ip(), 0, 0);
-                    let inbound = Arc::new(AtomicU64::new(0));
-                    let outbound = Arc::new(AtomicU64::new(0));
-                    let live = TunnelLive { metrics: metrics.clone(), id, inbound: inbound.clone(), outbound: outbound.clone() };
-                    if let Err(error) = bridge(acceptor, socket, target, id, metrics, inbound, outbound, handshake).await {
+                    let live = TunnelLive::open(&metrics, Lane::Tcp, name, peer.ip());
+                    if let Err(error) = bridge(acceptor, socket, target, &live, handshake).await {
                         tracing::debug!(%error, %peer, "tcp tunnel closed");
                     }
-                    drop(live);
                 });
             }
         }
@@ -299,10 +349,7 @@ async fn bridge(
     acceptor: TlsAcceptor,
     socket: TcpStream,
     target: SocketAddr,
-    id: u64,
-    metrics: Arc<Metrics>,
-    inbound: Arc<AtomicU64>,
-    outbound: Arc<AtomicU64>,
+    live: &TunnelLive<'_>,
     handshake: Duration,
 ) -> std::io::Result<()> {
     let tls = match tokio::time::timeout(handshake, acceptor.accept(socket)).await {
@@ -312,28 +359,14 @@ async fn bridge(
     };
     let upstream = TcpStream::connect(target).await?;
     crate::front::prepare_socket(&upstream);
-    let (client_read, client_write) = tokio::io::split(tls);
-    let (upstream_read, upstream_write) = tokio::io::split(upstream);
-    let to_upstream = pipe(client_read, upstream_write, inbound.clone(), outbound.clone(), metrics.clone(), id, true);
-    let to_client = pipe(upstream_read, client_write, outbound, inbound, metrics, id, false);
-    tokio::join!(to_upstream, to_client);
+    let (client_read, client_write) = tokio::io::split(live.client(tls));
+    let (upstream_read, upstream_write) = tokio::io::split(live.upstream(upstream));
+    tokio::join!(pipe(client_read, upstream_write), pipe(upstream_read, client_write));
     Ok(())
 }
 
-async fn pipe<R, W>(
-    mut reader: R,
-    mut writer: W,
-    own: Arc<AtomicU64>,
-    other: Arc<AtomicU64>,
-    metrics: Arc<Metrics>,
-    id: u64,
-    inbound_is_own: bool,
-) where
-    R: AsyncRead + Unpin,
-    W: AsyncWrite + Unpin,
-{
+async fn pipe<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(mut reader: R, mut writer: W) {
     let mut buf = vec![0u8; 16 * 1024];
-    let mut noted = u64::MAX;
     loop {
         let n = match reader.read(&mut buf).await {
             Ok(0) | Err(_) => break,
@@ -341,17 +374,6 @@ async fn pipe<R, W>(
         };
         if writer.write_all(&buf[..n]).await.is_err() {
             break;
-        }
-        let total = own.fetch_add(n as u64, Ordering::Relaxed) + n as u64;
-        let other_total = other.load(Ordering::Relaxed);
-        let (bytes_in, bytes_out) = if inbound_is_own {
-            (total, other_total)
-        } else {
-            (other_total, total)
-        };
-        if crate::progress_mark(bytes_in, bytes_out) != noted {
-            noted = crate::progress_mark(bytes_in, bytes_out);
-            metrics.note_bytes(id, bytes_in, bytes_out);
         }
     }
     let _ = writer.shutdown().await;
@@ -374,11 +396,11 @@ mod tests {
     #[test]
     fn a_dropped_tunnel_closes_its_live_connection() {
         let metrics = Arc::new(Metrics::new());
-        let id = metrics.open_connection(Lane::Tcp, "db", "127.0.0.1".parse().unwrap(), 0, 0);
-        let inbound = Arc::new(AtomicU64::new(8));
-        let outbound = Arc::new(AtomicU64::new(3));
+        let live = TunnelLive::open(&metrics, Lane::Tcp, Arc::from("db"), "127.0.0.1".parse().unwrap());
+        live.bytes.add_inbound(8);
+        live.bytes.add_outbound(3);
         assert_eq!(metrics.connections().0.tcp, 1);
-        drop(TunnelLive { metrics: Arc::clone(&metrics), id, inbound, outbound });
+        drop(live);
         assert_eq!(metrics.connections().0.tcp, 0);
     }
 

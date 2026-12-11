@@ -322,6 +322,10 @@ impl ListenerAdmission {
         TrafficLimit::resolve(self.snapshot.load().config.traffic_protection.quic_requests, default)
     }
 
+    pub(crate) fn metrics(&self) -> Option<&Metrics> {
+        self.metrics.as_deref()
+    }
+
     pub(crate) fn record(&self, event: ProtectionEvent) {
         if let Some(metrics) = &self.metrics {
             metrics.record_scoped_protection(event, self.label.clone());

@@ -166,6 +166,10 @@ struct Cell {
     value: AtomicU64,
 }
 
+mod protocol;
+pub use protocol::{ConnectEvent, GrpcOutcome, HttpVersion, ProtocolCount, ProtocolView, RequestProtocol};
+use protocol::{ProtocolCounters, ProtocolTotals};
+
 struct AtomicBucket {
     s2: Cell,
     s3: Cell,
@@ -187,12 +191,13 @@ struct RouterSeries {
     errors: Vec<Cell>,
     out: Vec<Cell>,
     latency: LatencyRing,
+    protocols: ProtocolCounters,
 }
 
 impl RouterSeries {
     fn new() -> Self {
         let cells = || (0..SPARK).map(|_| Cell::new()).collect();
-        Self { cells: cells(), errors: cells(), out: cells(), latency: LatencyRing::with_capacity(32) }
+        Self { cells: cells(), errors: cells(), out: cells(), latency: LatencyRing::with_capacity(32), protocols: ProtocolCounters::default() }
     }
 
     fn note(&self, time: u64, status: u16, duration: u64, bytes_out: u64) {
@@ -217,6 +222,7 @@ struct Shard {
     latency: LatencyRing,
     routers: arc_swap::ArcSwap<HashMap<Arc<str>, Arc<RouterSeries>, NameBuild>>,
     failures: Mutex<VecDeque<StoredFailure>>,
+    protocols: ProtocolCounters,
 }
 
 pub struct Metrics {
@@ -232,6 +238,7 @@ pub struct Metrics {
     sessions: Mutex<HashMap<String, SessionTotals>>,
     protections: [AtomicU64; ProtectionEvent::ALL.len()],
     protection_scopes: Mutex<HashMap<(ProtectionEvent, Arc<str>), u64>>,
+    connect: [AtomicU64; ConnectEvent::ALL.len()],
 }
 
 /// Fixed labels keep protection telemetry independent of routes and client addresses.
@@ -310,6 +317,10 @@ pub struct RequestSummary {
     pub status: u16,
     pub duration_ms: u64,
     pub protocol: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub http_version: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub grpc_status: Option<&'static str>,
     pub bytes_in: u64,
     pub bytes_out: u64,
 }
@@ -321,6 +332,7 @@ pub enum Lane {
     Websocket,
     Grpc,
     Tcp,
+    Connect,
 }
 
 impl Lane {
@@ -331,6 +343,7 @@ impl Lane {
             Lane::Websocket => "websocket",
             Lane::Grpc => "grpc",
             Lane::Tcp => "tcp",
+            Lane::Connect => "connect",
         }
     }
 
@@ -348,6 +361,7 @@ pub struct LaneCounts {
     pub websocket: u32,
     pub grpc: u32,
     pub tcp: u32,
+    pub connect: u32,
 }
 
 #[derive(Clone, Serialize)]
@@ -358,6 +372,8 @@ pub struct LiveConnection {
     pub router: String,
     pub peer: String,
     pub age_ms: u64,
+    pub opened_at_ms: u64,
+    pub sampled_at_ms: u64,
     pub bytes_in: u64,
     pub bytes_out: u64,
 }
@@ -376,10 +392,28 @@ struct OpenConn {
     router: Arc<str>,
     peer: std::net::IpAddr,
     opened_ms: u64,
-    bytes_in: u64,
-    bytes_out: u64,
+    bytes: Arc<SessionBytes>,
 }
 
+#[derive(Default)]
+pub struct SessionBytes {
+    inbound: AtomicU64,
+    outbound: AtomicU64,
+}
+
+impl SessionBytes {
+    pub fn add_inbound(&self, count: u64) {
+        self.inbound.fetch_add(count, Ordering::Relaxed);
+    }
+
+    pub fn add_outbound(&self, count: u64) {
+        self.outbound.fetch_add(count, Ordering::Relaxed);
+    }
+
+    pub fn counts(&self) -> (u64, u64) {
+        (self.inbound.load(Ordering::Relaxed), self.outbound.load(Ordering::Relaxed))
+    }
+}
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -470,6 +504,8 @@ pub struct Insights {
     pub open: LaneCounts,
     pub connections: Vec<LiveConnection>,
     pub protections: Vec<ProtectionCount>,
+    pub protocols: ProtocolView,
+    pub connect: [ProtocolCount; ConnectEvent::ALL.len()],
 }
 
 impl Metrics {
@@ -486,6 +522,7 @@ impl Metrics {
             sessions: Mutex::new(HashMap::new()),
             protections: std::array::from_fn(|_| AtomicU64::new(0)),
             protection_scopes: Mutex::new(HashMap::new()),
+            connect: Default::default(),
         }
     }
 
@@ -585,8 +622,7 @@ impl Metrics {
             router,
             peer,
             opened_ms: now_millis(),
-            bytes_in,
-            bytes_out,
+            bytes: Arc::new(SessionBytes { inbound: AtomicU64::new(bytes_in), outbound: AtomicU64::new(bytes_out) }),
         });
         id
     }
@@ -632,10 +668,16 @@ impl Metrics {
         if id == 0 {
             return;
         }
-        if let Some(conn) = lock(self.conn_shard(id)).get_mut(&id) {
-            conn.bytes_in = bytes_in;
-            conn.bytes_out = bytes_out;
+        if let Some(conn) = lock(self.conn_shard(id)).get(&id) {
+            conn.bytes.inbound.store(bytes_in, Ordering::Relaxed);
+            conn.bytes.outbound.store(bytes_out, Ordering::Relaxed);
         }
+    }
+
+    /// Obtain the byte counters once at stream setup. Body processing then
+    /// updates them directly without taking the session registry lock.
+    pub fn session_bytes(&self, id: u64) -> Option<Arc<SessionBytes>> {
+        lock(self.conn_shard(id)).get(&id).map(|conn| conn.bytes.clone())
     }
 
     fn release_http(&self) {
@@ -654,7 +696,7 @@ impl Metrics {
 
     pub fn connection_view(&self, names: Option<&[&str]>, limit: usize) -> (LaneCounts, Vec<LiveConnection>) {
         let now = now_millis();
-        let mut counts = LaneCounts { http: 0, sse: 0, websocket: 0, grpc: 0, tcp: 0 };
+        let mut counts = LaneCounts { http: 0, sse: 0, websocket: 0, grpc: 0, tcp: 0, connect: 0 };
         let mut rows = Vec::new();
         for shard in &self.conn_shards {
             for (id, conn) in lock(shard).iter() {
@@ -667,18 +709,22 @@ impl Metrics {
                     Lane::Websocket => counts.websocket += 1,
                     Lane::Grpc => counts.grpc += 1,
                     Lane::Tcp => counts.tcp += 1,
+                    Lane::Connect => counts.connect += 1,
                 }
                 if rows.len() >= limit {
                     continue;
                 }
+                let (bytes_in, bytes_out) = conn.bytes.counts();
                 rows.push(LiveConnection {
                     id: *id,
                     lane: conn.lane.as_str().into(),
                     router: conn.router.to_string(),
                     peer: conn.peer.to_string(),
                     age_ms: now.saturating_sub(conn.opened_ms),
-                    bytes_in: conn.bytes_in,
-                    bytes_out: conn.bytes_out,
+                    opened_at_ms: conn.opened_ms,
+                    sampled_at_ms: now,
+                    bytes_in,
+                    bytes_out,
                 });
             }
         }
@@ -701,6 +747,13 @@ impl Metrics {
     /// Status, byte, and latency counters are atomics. A successful request
     /// does not take the shard mutex.
     pub fn record_shared(&self, router: &Arc<str>, status: u16, duration_ms: u64, bytes_in: u64, bytes_out: u64) {
+        self.record_request(router, status, duration_ms, bytes_in, bytes_out, RequestProtocol::default());
+    }
+
+    pub fn record_request(
+        &self, router: &Arc<str>, status: u16, duration_ms: u64, bytes_in: u64, bytes_out: u64,
+        protocol: RequestProtocol,
+    ) {
         let now = now_secs();
         let shard = &self.shards[self.tick.fetch_add(1, Ordering::Relaxed) % SHARDS];
         let bucket = &shard.buckets[(now as usize) % WINDOW];
@@ -728,7 +781,8 @@ impl Metrics {
             failures.push_back(StoredFailure { t: now, router: Arc::clone(router), status });
         }
         shard.latency.note(duration_ms);
-        shard.bump_router(router, now, status, duration_ms, bytes_out);
+        shard.protocols.record(protocol);
+        shard.bump_router(router, now, status, duration_ms, bytes_out, protocol);
     }
 
     pub fn set_upstream(&self, stat: UpstreamStat) {
@@ -785,6 +839,32 @@ impl Metrics {
         RouteMetrics { requests, errors, bytes_out: bytes, p95_ms }
     }
 
+    pub fn protocol_view(&self, names: Option<&[&str]>) -> ProtocolView {
+        let mut totals = ProtocolTotals::default();
+        for shard in &self.shards {
+            if let Some(names) = names {
+                let routes = shard.routers.load();
+                for route in names.iter().filter_map(|name| routes.get(*name)) {
+                    totals.add(&route.protocols);
+                }
+            } else {
+                totals.add(&shard.protocols);
+            }
+        }
+        totals.view()
+    }
+
+    pub fn record_connect(&self, event: ConnectEvent) {
+        self.connect[event as usize].fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn connect_view(&self) -> [ProtocolCount; ConnectEvent::ALL.len()] {
+        std::array::from_fn(|index| ProtocolCount {
+            label: ConnectEvent::ALL[index].as_str(),
+            count: self.connect[index].load(Ordering::Relaxed),
+        })
+    }
+
     pub fn overview(&self) -> Overview {
         self.fold(false).overview
     }
@@ -808,6 +888,8 @@ impl Metrics {
             open,
             connections,
             protections: self.protection_view(),
+            protocols: self.protocol_view(None),
+            connect: self.connect_view(),
         }
     }
 
@@ -943,8 +1025,22 @@ impl Metrics {
             ("websocket", open.websocket),
             ("grpc", open.grpc),
             ("tcp", open.tcp),
+            ("connect", open.connect),
         ] {
             out.push_str(&format!("pinghub_connections{{lane=\"{lane}\"}} {count}\n"));
+        }
+        let protocols = self.protocol_view(None);
+        out.push_str("# TYPE pinghub_http_version_requests_total counter\n");
+        for row in protocols.http {
+            out.push_str(&format!("pinghub_http_version_requests_total{{version=\"{}\"}} {}\n", row.label, row.count));
+        }
+        out.push_str("# TYPE pinghub_grpc_outcomes_total counter\n");
+        for row in protocols.grpc {
+            out.push_str(&format!("pinghub_grpc_outcomes_total{{status=\"{}\"}} {}\n", row.label, row.count));
+        }
+        out.push_str("# TYPE pinghub_connect_events_total counter\n");
+        for row in self.connect_view() {
+            out.push_str(&format!("pinghub_connect_events_total{{outcome=\"{}\"}} {}\n", row.label, row.count));
         }
         out.push_str("# TYPE pinghub_protection_events_total counter\n");
         for item in self.protection_counts() {
@@ -1096,13 +1192,15 @@ impl Shard {
             latency: LatencyRing::with_capacity(LATENCY_SLOTS),
             routers: arc_swap::ArcSwap::from_pointee(HashMap::with_hasher(NameBuild)),
             failures: Mutex::new(VecDeque::new()),
+            protocols: ProtocolCounters::default(),
         }
     }
 
-    fn bump_router(&self, router: &Arc<str>, now: u64, status: u16, duration: u64, bytes_out: u64) {
+    fn bump_router(&self, router: &Arc<str>, now: u64, status: u16, duration: u64, bytes_out: u64, protocol: RequestProtocol) {
         let map = self.routers.load();
         if let Some(series) = map.get(router.as_ref()) {
             series.note(now, status, duration, bytes_out);
+            series.protocols.record(protocol);
             return;
         }
         drop(map);
@@ -1117,6 +1215,7 @@ impl Shard {
         });
         if let Some(series) = self.routers.load().get(router.as_ref()) {
             series.note(now, status, duration, bytes_out);
+            series.protocols.record(protocol);
         }
     }
 }

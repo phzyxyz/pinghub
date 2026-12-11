@@ -1,6 +1,7 @@
 import { IconButton } from "../icons";
 import { useState } from "react";
-import { send } from "../api";
+import { send, type ProtocolView, type SessionRow } from "../api";
+import { ProtocolTelemetry, SessionTable } from "./ProtocolTelemetry";
 import { formatBytes } from "../charts";
 import { useLive } from "../live";
 
@@ -14,7 +15,8 @@ type Detail = {
   assetCache?: { hits: number; misses: number; bytesOut: number; files: number };
   connections: { sse: number; websocket: number; grpc: number; tcp: number };
   sessionTotals: { opened: number; closed: number; bytesIn: number; bytesOut: number };
-  sessions: { id: number; lane: string; ageMs: number; bytesIn: number; bytesOut: number }[];
+  sessions: SessionRow[];
+  protocols?: ProtocolView;
   processes: Process[];
   exported?: {
     connections?: number; operationsPerSecond?: number; requestsPerSecond?: number;
@@ -70,7 +72,7 @@ export function WorkloadsPage() {
   </>;
 }
 
-type RequestSummary = { atMs: number; route: string; status: number; durationMs: number; protocol: string; bytesOut: number };
+type RequestSummary = { atMs: number; route: string; status: number; durationMs: number; protocol: string; httpVersion?: string; grpcStatus?: string; bytesOut: number };
 
 function WorkloadDetail({ detail }: { detail: Detail }) {
   const [requests, setRequests] = useState<RequestSummary[]>();
@@ -123,18 +125,17 @@ function WorkloadDetail({ detail }: { detail: Detail }) {
       </table> : <p className="sub">No running processes.</p>}
       {workload.profile === "http" && <p className="sub">Request metrics are attributed to routes with a known upstream association.</p>}
     </article>}
+    {detail.protocols && workload.routes.length > 0 && workload.profile !== "tcp" && <ProtocolTelemetry protocols={detail.protocols} />}
     {(workload.profile === "tcp" || workload.profile === "grpc" || workload.profile === "stream" || active > 0) && <article className="card">
       <h2>Live sessions <span className="mono">{active}</span></h2>
-      {sessions.length ? <table><thead><tr><th>Protocol</th><th>Age</th><th>In</th><th>Out</th></tr></thead>
-        <tbody>{sessions.map((item) => <tr key={item.id}><td>{item.lane}</td><td>{Math.floor(item.ageMs / 1000)} s</td><td>{formatBytes(item.bytesIn)}</td><td>{formatBytes(item.bytesOut)}</td></tr>)}</tbody>
-      </table> : <p className="sub">No active sessions.</p>}
+      {sessions.length ? <SessionTable rows={sessions} /> : <p className="sub">No active sessions.</p>}
     </article>}
     {detail.inspector && <article className="card">
       <div className="job-heading"><h2>Recent requests</h2><IconButton icon={requests ? "refresh" : "log"} label={requests ? "Refresh requests" : "Inspect requests"} onClick={() => void inspect()} /></div>
       {requestError && <p className="error" role="alert">{requestError}</p>}
-      {requests && (requests.length ? <table><thead><tr><th>Time</th><th>Route</th><th>Protocol</th><th>Status</th><th>Duration</th><th>Out</th></tr></thead>
-        <tbody>{requests.map((event, index) => <tr key={event.atMs + "-" + index}><td>{new Date(event.atMs).toLocaleTimeString()}</td><td>{event.route}</td><td>{event.protocol}</td><td>{event.status}</td><td>{event.durationMs} ms</td><td>{formatBytes(event.bytesOut)}</td></tr>)}</tbody>
-      </table> : <p className="sub">No requests in the current five-minute window.</p>)}
+      {requests && (requests.length ? <div className="protocol-scroll" role="region" aria-label="Request samples" tabIndex={0}><table><thead><tr><th>Time</th><th>Route</th><th>Protocol</th><th>HTTP status</th><th>gRPC outcome</th><th>Duration</th><th>Out</th></tr></thead>
+        <tbody>{requests.map((event, index) => <tr key={event.atMs + "-" + index}><td>{new Date(event.atMs).toLocaleTimeString()}</td><td>{event.route}</td><td>{event.protocol}{event.httpVersion ? " · " + event.httpVersion : ""}</td><td>{event.status}</td><td>{event.grpcStatus ?? "—"}</td><td>{event.durationMs} ms</td><td>{formatBytes(event.bytesOut)}</td></tr>)}</tbody>
+      </table></div> : <p className="sub">No requests in the current five-minute window.</p>)}
     </article>}
   </div>;
 }

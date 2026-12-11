@@ -22,6 +22,16 @@ use crate::admit::{claim_count, ConnectionProtocol, Connections, CountHold, List
 use crate::{resolver_handle, CertResolver, Hub};
 
 const BRIDGE: usize = 64 * 1024;
+tokio::task_local! {
+    // The synthetic H1 stream is private to this driver. HTTP headers supplied
+    // by clients cannot opt into the downstream H3 classification.
+    static H3_BRIDGE: ();
+}
+
+pub(crate) fn is_bridge() -> bool {
+    H3_BRIDGE.try_with(|_| ()).is_ok()
+}
+
 const QUIC_CONNECTIONS: u32 = 4096;
 const QUIC_WAITERS: u32 = 32;
 const QUIC_WAIT: std::time::Duration = std::time::Duration::from_millis(100);
@@ -307,7 +317,7 @@ where
     let driver = {
         let shutdown = shutdown.clone();
         let proxy = proxy.clone();
-        tokio::spawn(async move {
+        tokio::spawn(H3_BRIDGE.scope((), async move {
             let mut transport = Transport::from(VirtualSocketStream::new(Box::new(Bridge(server))));
             set_digest(&mut transport, remote, local);
             if migrated {
@@ -319,7 +329,7 @@ where
             while let Some(io) = reuse {
                 reuse = ServerApp::process_new(&proxy, io, &shutdown).await;
             }
-        })
+        }))
     };
     let (mut reader, mut writer) = tokio::io::split(client);
     writer.write_all(http1_headers(&request).as_bytes()).await.map_err(|error| error.to_string())?;
@@ -903,12 +913,13 @@ http:
         let snapshot = Arc::new(ArcSwap::from_pointee(pinghub_config::compile(&config, 1)));
         let policy = snapshot.load().entry_points["websecure"]
             .concurrency_overrides.compiled().unwrap().clone();
+        let metrics = Arc::new(Metrics::new());
         let hub = Hub::new(
             snapshot.clone(),
             Arc::new(PeerTable::new()),
             Arc::new(pinghub_acme::ChallengeStore::new()),
             Arc::new(ChainEnv::new()),
-            Arc::new(Metrics::new()),
+            Arc::clone(&metrics),
             Arc::new(LogHub::open(std::path::Path::new("."))),
             pinghub_observe::TraceHub::open().0,
         );
@@ -964,6 +975,11 @@ http:
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(saw.as_deref(), Some("h3-ok"));
         assert_eq!(policy.rules[0].runtime.stats().admitted, 1);
+        for scope in [None, Some(&["app"][..])] {
+            let versions = metrics.protocol_view(scope).http;
+            assert_eq!(versions.iter().find(|row| row.label == "3").unwrap().count, 1);
+            assert_eq!(versions.iter().find(|row| row.label == "1.1").unwrap().count, 0);
+        }
     }
 
     #[tokio::test]

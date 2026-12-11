@@ -534,6 +534,28 @@ export interface LogLine {
   text: string;
 }
 
+export interface ProtocolCount {
+  label: string;
+  count: number;
+}
+
+export interface ProtocolView {
+  http: ProtocolCount[];
+  grpc: ProtocolCount[];
+}
+
+export interface SessionRow {
+  id: number;
+  lane: string;
+  router: string;
+  peer: string;
+  ageMs: number;
+  openedAtMs: number;
+  sampledAtMs: number;
+  bytesIn: number;
+  bytesOut: number;
+}
+
 export interface Insights {
   rps: number;
   p95Ms: number;
@@ -546,8 +568,10 @@ export interface Insights {
   history: { t: number; requests: number; errors: number; bytesIn: number; bytesOut: number }[];
   failures: { t: number; router: string; status: number }[];
   protections?: ProtectionCount[];
-  open?: { http: number; sse: number; websocket: number; grpc: number; tcp: number };
-  connections?: { id: number; lane: string; router: string; peer: string; ageMs: number; bytesIn: number; bytesOut: number }[];
+  open?: { http: number; sse: number; websocket: number; grpc: number; tcp: number; connect?: number };
+  protocols?: ProtocolView;
+  connect?: ProtocolCount[];
+  connections?: SessionRow[];
 }
 
 export interface SiteView {

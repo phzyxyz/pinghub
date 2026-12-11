@@ -13,7 +13,7 @@ use ipnet::IpNet;
 
 use arc_swap::ArcSwap;
 use pinghub_config::{CompiledSnapshot, SourceAddresses};
-use pinghub_observe::{Metrics, ProtectionEvent};
+use pinghub_observe::{ConnectEvent, Lane, Metrics, ProtectionEvent};
 use pingora::apps::ServerApp;
 use pingora::listeners::tls::TlsSettings;
 use pingora::protocols::l4::stream::Stream as Transport;
@@ -324,21 +324,39 @@ async fn peek_connect_authority(socket: &tokio::net::TcpStream) -> Option<String
     Some(parts.next()?.to_string())
 }
 
-async fn open_connect_tunnel(mut client: tokio::net::TcpStream, target: &str) -> std::io::Result<()> {
+async fn open_connect_tunnel(
+    mut client: TcpStream, target: &str, peer: IpAddr, metrics: Option<&Metrics>,
+) -> std::io::Result<()> {
+    let record = |event| {
+        if let Some(metrics) = metrics {
+            metrics.record_connect(event);
+        }
+    };
     if !take_http_headers(&mut client).await {
+        record(ConnectEvent::InvalidPreface);
         return Ok(());
     }
-    let mut upstream = match tokio::time::timeout(Duration::from_secs(3), tokio::net::TcpStream::connect(target)).await {
+    let mut upstream = match tokio::time::timeout(Duration::from_secs(3), TcpStream::connect(target)).await {
         Ok(Ok(stream)) => stream,
         _ => {
+            record(ConnectEvent::UpstreamFailed);
             let _ = client
                 .write_all(b"HTTP/1.1 502 Bad Gateway\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
                 .await;
             return Ok(());
         }
     };
-    client.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n").await?;
-    let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+    if let Err(error) = client.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n").await {
+        record(ConnectEvent::ClientDisconnected);
+        return Err(error);
+    }
+    if let Some(metrics) = metrics {
+        record(ConnectEvent::Established);
+        let live = crate::tunnel::TunnelLive::open(metrics, Lane::Connect, Arc::from("CONNECT"), peer);
+        let _ = tokio::io::copy_bidirectional(&mut live.client(client), &mut live.upstream(upstream)).await;
+    } else {
+        let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+    }
     Ok(())
 }
 
@@ -493,8 +511,13 @@ async fn serve_one(
                     if !tls {
                         if let Some(authority) = peek_connect_authority(&socket).await {
                             if let Some(target) = configured_connect(&snapshot.load(), &authority) {
-                                let _ = open_connect_tunnel(socket, &target).await;
+                                let peer = proxy_client.unwrap_or(peer).ip();
+                                let _ = open_connect_tunnel(socket, &target, peer, admission.metrics()).await;
                                 return;
+                            }
+                            // Pingora rejects unsupported CONNECT before calling Hub's request filter.
+                            if let Some(metrics) = admission.metrics() {
+                                metrics.record_connect(ConnectEvent::Rejected);
                             }
                         }
                     }
@@ -3089,24 +3112,30 @@ http:
             let mut buf = [0u8; 4];
             if socket.read_exact(&mut buf).await.is_ok() {
                 let _ = socket.write_all(&buf).await;
+                let _ = socket.read(&mut buf).await;
             }
         });
         let listen = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let listen_addr = listen.local_addr().unwrap();
         drop(listen);
         let snapshot = Arc::new(ArcSwap::from_pointee(compiled(&config_yaml(listen_addr, upstream_addr))));
+        let metrics = Arc::new(Metrics::new());
         let hub = Hub::new(
             snapshot.clone(),
             Arc::new(PeerTable::new()),
             Arc::new(ChallengeStore::new()),
             Arc::new(ChainEnv::new()),
-            Arc::new(Metrics::new()),
+            Arc::clone(&metrics),
             Arc::new(LogHub::open(std::path::Path::new("."))),
             pinghub_observe::TraceHub::open().0,
         );
         let proxy = Arc::new(http_proxy(&Arc::new(ServerConf::default()), hub));
         let (stop, shutdown) = watch::channel(false);
-        let task = tokio::spawn(serve_http(snapshot, proxy, Arc::new(CertResolver::new()), Arc::new(|_| {}), shutdown));
+        let (_apply, applied) = watch::channel(0);
+        let task = tokio::spawn(super::serve_http_with_metrics(
+            snapshot, proxy, Arc::new(CertResolver::new()), Arc::new(|_| {}),
+            Arc::new(super::ListenerShare::new()), applied, shutdown, Arc::clone(&metrics),
+        ));
         let request = format!("CONNECT {upstream_addr} HTTP/1.1\r\nHost: {upstream_addr}\r\n\r\n");
         let mut socket = None;
         for _ in 0..40 {
@@ -3127,6 +3156,28 @@ http:
         let mut echoed = [0u8; 4];
         tokio::time::timeout(Duration::from_secs(2), socket.read_exact(&mut echoed)).await.unwrap().unwrap();
         assert_eq!(&echoed, b"ping");
+        let (counts, rows) = metrics.connections();
+        assert_eq!(counts.connect, 1);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].lane, "connect");
+        assert_eq!((rows[0].bytes_in, rows[0].bytes_out), (4, 4));
+        socket.shutdown().await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while metrics.connections().0.connect > 0
+                || !metrics.prometheus().contains("pinghub_connect_events_total{outcome=\"closed\"} 1\n")
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await.unwrap();
+        let prometheus = metrics.prometheus();
+        for outcome in ["established", "closed"] {
+            assert!(prometheus.contains(&format!("pinghub_connect_events_total{{outcome=\"{outcome}\"}} 1\n")));
+        }
+        let mut rejected = TcpStream::connect(listen_addr).await.unwrap();
+        rejected.write_all(b"CONNECT localhost:1 HTTP/1.1\r\nHost: localhost:1\r\nConnection: close\r\n\r\n").await.unwrap();
+        let n = tokio::time::timeout(Duration::from_secs(2), rejected.read(&mut buf)).await.unwrap().unwrap();
+        assert!(String::from_utf8_lossy(&buf[..n]).contains("405"));
+        assert!(metrics.prometheus().contains("pinghub_connect_events_total{outcome=\"rejected\"} 1\n"));
         let _ = stop.send(true);
         let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
     }

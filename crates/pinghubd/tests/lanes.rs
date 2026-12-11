@@ -79,7 +79,7 @@ http:
       tls:
         certResolver: local
     rpc:
-      rule: Host(`localhost`) && Path(`/lab.Echo/Ping`)
+      rule: Host(`localhost`) && PathPrefix(`/lab.Echo/`)
       entryPoints: [grpc]
       service: rpc
       tls:
@@ -135,6 +135,8 @@ admin:
     if !home.contains("200") || !home.contains("ok") {
         fail(format!("plain http failed: {home:?}"));
     }
+    let (http10, _) = exchange(&format!("127.0.0.1:{http_port}"), "GET / HTTP/1.0\r\nHost: localhost\r\n\r\n", "ok", Duration::from_secs(3));
+    assert!(http10.contains("200") && http10.contains("ok"), "{http10}");
 
     let arrived = Arc::new((Mutex::new(Vec::new()), Condvar::new()));
     let release = Arc::new((Mutex::new(false), Condvar::new()));
@@ -148,7 +150,7 @@ admin:
         (
             "websocket",
             "GET /ws HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n".to_string(),
-            "101",
+            "ws-byte",
         ),
     ] {
         let address = format!("127.0.0.1:{http_port}");
@@ -215,6 +217,14 @@ admin:
             fail(format!("insights missed an open {lane} connection with age and bytes: {insights}"));
         }
     }
+    let payload = self::insights(admin_port);
+    let data: serde_json::Value = serde_json::from_str(payload.split_once("\r\n\r\n").unwrap().1).unwrap();
+    for (label, minimum) in [("1.0", 1), ("1.1", 1), ("2", 4)] {
+        assert!(protocol_count(&data["protocols"]["http"], label) >= minimum, "{payload}");
+    }
+    for label in ["OK", "UNAVAILABLE", "PERMISSION_DENIED", "missing"] {
+        assert_eq!(protocol_count(&data["protocols"]["grpc"], label), 1, "{payload}");
+    }
 
     let (slow, _) = exchange(
         &format!("127.0.0.1:{http_port}"),
@@ -243,7 +253,14 @@ fn lane_is_open(insights: &str, lane: &str) -> bool {
     let age = json_number(window, "ageMs");
     let bytes_in = json_number(window, "bytesIn").unwrap_or(0);
     let bytes_out = json_number(window, "bytesOut").unwrap_or(0);
-    age.is_some_and(|age| age > 0) && (lane == "websocket" || bytes_in + bytes_out > 0)
+    age.is_some_and(|age| age > 0) && bytes_in + bytes_out > 0
+}
+
+fn protocol_count(rows: &serde_json::Value, label: &str) -> u64 {
+    rows.as_array().unwrap().iter()
+        .find(|row| row["label"] == label)
+        .and_then(|row| row["count"].as_u64())
+        .unwrap_or(0)
 }
 
 fn json_number(window: &str, key: &str) -> Option<u64> {
@@ -286,7 +303,7 @@ fn exchange(address: &str, request: &str, marker: &str, limit: Duration) -> (Str
             Ok(n) => got.extend_from_slice(&buf[..n]),
             Err(_) => break,
         }
-        if String::from_utf8_lossy(&got).contains(marker) {
+        if !marker.is_empty() && String::from_utf8_lossy(&got).contains(marker) {
             break;
         }
     }
@@ -309,7 +326,7 @@ fn insights(admin_port: u16) -> String {
     let (body, _) = exchange(
         &format!("127.0.0.1:{admin_port}"),
         &format!("GET /api/insights HTTP/1.1\r\nHost: localhost\r\ncookie: pinghub_session={cookie}\r\nconnection: close\r\n\r\n"),
-        "connections",
+        "",
         Duration::from_secs(3),
     );
     body
@@ -400,18 +417,33 @@ fn serve_grpc(listener: TcpListener) {
                         let authority = request.uri().authority().map(|authority| authority.host());
                         let host = request.headers().get("host").and_then(|value| value.to_str().ok());
                         assert!(authority == Some("localhost") || host.is_some_and(|host| host.starts_with("localhost")));
-                        assert_eq!(request.uri().path(), "/lab.Echo/Ping");
+                        let path = request.uri().path().to_owned();
                         let mut body = request.into_body();
                         let mut received = Vec::new();
                         while let Some(Ok(chunk)) = body.data().await { received.extend_from_slice(&chunk); }
                         assert_eq!(received, FRAME);
-                        tokio::time::sleep(Duration::from_secs(2)).await;
-                        let response = http::Response::builder().status(200).header("content-type", "application/grpc").body(()).unwrap();
+                        let response = http::Response::builder().status(200).header("content-type", "application/grpc");
+                        if path == "/lab.Echo/Denied" {
+                            let response = response.header("grpc-status", "7").body(()).unwrap();
+                            responder.send_response(response, true).unwrap();
+                            return;
+                        }
+                        if path == "/lab.Echo/Missing" {
+                            responder.send_response(response.body(()).unwrap(), true).unwrap();
+                            return;
+                        }
+                        if path == "/lab.Echo/Ping" {
+                            tokio::time::sleep(Duration::from_secs(2)).await;
+                        }
+                        let response = response.body(()).unwrap();
                         let Ok(mut stream) = responder.send_response(response, false) else { return; };
                         stream.send_data(bytes::Bytes::from_static(FRAME), false).unwrap();
-                        tokio::time::sleep(Duration::from_secs(3)).await;
+                        if path == "/lab.Echo/Ping" {
+                            tokio::time::sleep(Duration::from_secs(3)).await;
+                        }
                         let mut trailers = http::HeaderMap::new();
-                        trailers.insert("grpc-status", http::HeaderValue::from_static("0"));
+                        let status = if path == "/lab.Echo/Ping" { "0" } else { "14" };
+                        trailers.insert("grpc-status", http::HeaderValue::from_static(status));
                         stream.send_trailers(trailers).unwrap();
                     });
                 }
@@ -464,7 +496,25 @@ async fn call_grpc(
         signal.notify_all();
     }
     assert!(body.data().await.is_none());
-    body.trailers().await.unwrap().is_some_and(|headers| headers.get("grpc-status").is_some_and(|status| status == "0"))
+    assert_eq!(body.trailers().await.unwrap().unwrap()["grpc-status"], "0");
+    for path in ["Unavailable", "Denied", "Missing"] {
+        sender = sender.ready().await.unwrap();
+        let request = http::Request::builder().method("POST").uri(format!("https://localhost:{port}/lab.Echo/{path}"))
+            .header("content-type", "application/grpc").header("te", "trailers").body(()).unwrap();
+        let (response, mut request_body) = sender.send_request(request, false).unwrap();
+        request_body.send_data(bytes::Bytes::from_static(FRAME), true).unwrap();
+        let response = response.await.unwrap();
+        assert_eq!(response.status(), 200);
+        if path == "Denied" {
+            assert_eq!(response.headers()["grpc-status"], "7");
+        }
+        let mut body = response.into_body();
+        while let Some(data) = body.data().await { data.unwrap(); }
+        if path == "Unavailable" {
+            assert_eq!(body.trailers().await.unwrap().unwrap()["grpc-status"], "14");
+        }
+    }
+    true
 }
 
 fn tunnel_copy(port: u16, storage: &PathBuf) -> Option<String> {

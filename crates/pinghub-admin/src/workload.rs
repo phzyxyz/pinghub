@@ -320,7 +320,7 @@ async fn detail(State(state): State<Arc<Admin>>, Path(id): Path<String>) -> Resp
     };
     let view = Arc::new(json!({
         "workload": row, "http": proxy, "processes": processes, "connections": connections,
-        "sessions": sessions, "sessionTotals": session_totals, "lastExit": exit, "database": database, "exported": exported, "assetCache": asset_cache,
+        "sessions": sessions, "sessionTotals": session_totals, "protocols": state.metrics.protocol_view(Some(&hosts)), "lastExit": exit, "database": database, "exported": exported, "assetCache": asset_cache,
         "inspector": state.metrics.inspector_enabled() && !hosts.is_empty() && row.profile != "tcp",
     }));
     if sampling.details.len() < MAX_ROWS {

@@ -1,0 +1,22 @@
+.protocol-metrics {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 13rem), 1fr));
+  gap: 12px 20px;
+}
+.protocol-counts { min-width: 0; }
+.protocol-counts h3 { margin: 0 0 6px; font-size: .89rem; }
+.protocol-counts dl { margin: 0; }
+.protocol-counts dl div {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 8px;
+  padding-block: 5px;
+  border-block-start: 1px solid var(--line);
+}
+.protocol-counts dt { color: var(--muted); overflow-wrap: anywhere; }
+.protocol-counts dd { margin: 0; font-variant-numeric: tabular-nums; }
+.protocol-scroll { max-width: 100%; overflow: auto; }
+.protocol-scroll th { white-space: nowrap; }
+.protocol-scroll:focus-visible { outline-offset: -2px; }
+.protocol-direction { white-space: nowrap; }
+.protocol-direction small { display: block; color: var(--muted); }

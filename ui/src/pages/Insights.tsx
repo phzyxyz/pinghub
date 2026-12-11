@@ -1,3 +1,4 @@
+import { ProtocolTelemetry, SessionTable } from "./ProtocolTelemetry";
 import { useLive } from "../live";
 import { lazy, Suspense, useMemo, useState } from "react";
 import { api, type Insights, type ProtectionCount } from "../api";
@@ -106,6 +107,7 @@ export function InsightsPage() {
           </article>
         </section>
         {data?.protections && <ProtectionSummary items={data.protections} />}
+        {data?.protocols && <ProtocolTelemetry protocols={data.protocols} connect={data.connect} />}
         <article className="card">
           <h2>Open connections</h2>
           <button className="btn ghost" aria-expanded={connections} onClick={() => setConnections(!connections)}>{connections ? "Hide session rows" : "Show session rows"}</button>
@@ -115,27 +117,10 @@ export function InsightsPage() {
             <span className="key info">websocket {data?.open?.websocket ?? 0}</span>
             <span className="key ok">grpc {data?.open?.grpc ?? 0}</span>
             <span className="key">tcp {data?.open?.tcp ?? 0}</span>
+            <span className="key">connect {data?.open?.connect ?? 0}</span>
           </p>
           {connections && (data?.connections ?? []).length === 0 && <p className="sub">No long-lived sessions are open.</p>}
-          {connections && (data?.connections ?? []).length > 0 && (
-            <table>
-              <thead>
-                <tr><th>Lane</th><th>Name</th><th>Peer</th><th>Age</th><th>In</th><th>Out</th></tr>
-              </thead>
-              <tbody>
-                {(data?.connections ?? []).map((row) => (
-                  <tr key={row.id}>
-                    <td>{row.lane}</td>
-                    <td>{row.router}</td>
-                    <td className="mono">{row.peer}</td>
-                    <td className="mono">{formatAge(row.ageMs)}</td>
-                    <td className="mono">{formatBytes(row.bytesIn)}</td>
-                    <td className="mono">{formatBytes(row.bytesOut)}</td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          )}
+          {connections && !!data?.connections?.length && <SessionTable rows={data.connections} showPeer />}
         </article>
       </div>
     </>
@@ -179,14 +164,6 @@ function ProtectionSummary({ items }: { items: ProtectionCount[] }) {
       {details && <Suspense fallback={<p className="sub" role="status">Loading override activity…</p>}><OverrideActivity /></Suspense>}
     </details>
   </article>;
-}
-
-function formatAge(ms: number) {
-  const seconds = Math.max(0, Math.round(ms / 1000));
-  if (seconds < 60) return `${seconds}s`;
-  const minutes = Math.floor(seconds / 60);
-  if (minutes < 60) return `${minutes}m ${seconds % 60}s`;
-  return `${Math.floor(minutes / 60)}h ${minutes % 60}m`;
 }
 
 function share(part: number, total: number) {

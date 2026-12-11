@@ -34,7 +34,10 @@ use pinghub_middleware::{
     apply_from_with_sources, apply_response_headers, cache_ttl, cached_reply, decorate_reply, hidden_response_headers, render_error, route_body_limit, status_matches, stripped_request_headers, CachePlan,
     CacheSlot, ChainEnv, ChainOutcome, Effects, MirrorPlan, RateStamp, Reply, RequestMut,
 };
-use pinghub_observe::{now_millis, AccessEvent, Lane, LogHub, Metrics, TraceHub};
+use pinghub_observe::{
+    now_millis, AccessEvent, GrpcOutcome, HttpVersion, Lane, LogHub, Metrics,
+    RequestProtocol, SessionBytes, TraceHub,
+};
 use pingora::protocols::{TcpKeepalive, ALPN};
 use pingora::proxy::{FailToProxy, ProxyHttp, Session};
 use pingora::upstreams::peer::HttpPeer;
@@ -91,6 +94,7 @@ fn tuned_h2() -> pingora::protocols::http::v2::server::H2Options {
 }
 
 struct LiveConn {
+    meter: Option<Arc<SessionBytes>>,
     metrics: Arc<pinghub_observe::Metrics>,
     id: u64,
     bytes_in: u64,
@@ -99,7 +103,9 @@ struct LiveConn {
 
 impl Drop for LiveConn {
     fn drop(&mut self) {
-        self.metrics.close_connection(self.id, self.bytes_in, self.bytes_out);
+        let (bytes_in, bytes_out) = self.meter.as_ref()
+            .map_or((self.bytes_in, self.bytes_out), |meter| meter.counts());
+        self.metrics.close_connection(self.id, bytes_in, bytes_out);
     }
 }
 
@@ -180,7 +186,7 @@ pub struct Ctx {
     upstream_url: Arc<str>,
     bytes_in: u64,
     bytes_out: u64,
-    noted_mark: u64,
+    protocol: RequestProtocol,
     body_limit: Option<u64>,
     response_limit: u64,
     response_seen: u64,
@@ -205,18 +211,6 @@ pub struct Ctx {
 }
 
 impl Hub {
-    fn note_progress(&self, ctx: &mut Ctx, end: bool) {
-        if ctx.conn_id == 0 || !should_publish_progress(ctx.noted_mark, ctx.bytes_in, ctx.bytes_out, end) {
-            return;
-        }
-        ctx.noted_mark = progress_mark(ctx.bytes_in, ctx.bytes_out);
-        if let Some(live) = ctx.live.as_mut() {
-            live.bytes_in = ctx.bytes_in;
-            live.bytes_out = ctx.bytes_out;
-        }
-        self.metrics.note_bytes(ctx.conn_id, ctx.bytes_in, ctx.bytes_out);
-    }
-
     fn end_cache_lead(&self, ctx: &mut Ctx) {
         ctx.cache_lead.take();
     }
@@ -406,7 +400,7 @@ impl ProxyHttp for Hub {
             upstream_url: shared_name(),
             bytes_in: 0,
             bytes_out: 0,
-            noted_mark: u64::MAX,
+            protocol: RequestProtocol::default(),
             body_limit: Some(32 * 1024 * 1024),
             response_limit: 0,
             response_seen: 0,
@@ -430,6 +424,14 @@ impl ProxyHttp for Hub {
     }
 
     async fn request_filter(&self, session: &mut Session, ctx: &mut Self::CTX) -> Result<bool> {
+        ctx.protocol.http = Some(match session.as_downstream().req_header().version {
+            http::Version::HTTP_10 => HttpVersion::Http10,
+            http::Version::HTTP_11 if http3::is_bridge() => HttpVersion::Http3,
+            http::Version::HTTP_11 => HttpVersion::Http11,
+            http::Version::HTTP_2 => HttpVersion::Http2,
+            http::Version::HTTP_3 => HttpVersion::Http3,
+            _ => HttpVersion::Other,
+        });
         if ctx.permit.is_none() {
             self.metrics.record_protection(pinghub_observe::ProtectionEvent::InFlightRequests);
             return answer_static(session, 503, &[("retry-after", "1"), ("cache-control", "no-store")], b"server is busy", &ctx.request_id)
@@ -472,6 +474,9 @@ impl ProxyHttp for Hub {
         let prepared = {
             let downstream = session.as_downstream().req_header();
             let scan = scan_request(downstream, header_limit);
+            if scan.content_type.is_some_and(is_native_grpc) {
+                ctx.protocol.grpc = Some(GrpcOutcome::MISSING);
+            }
             if scan.bytes.saturating_add(target_len) > HEADER_BUDGET || scan.count > HEADER_COUNT {
                 None
             } else {
@@ -795,15 +800,15 @@ impl ProxyHttp for Hub {
         ctx.conn_id = if ctx.lane == Lane::Http {
             self.metrics.open_connection(ctx.lane, "", ctx.client_ip, ctx.bytes_in, ctx.bytes_out)
         } else {
-            self.metrics.open_connection(ctx.lane, Arc::clone(&ctx.router), ctx.client_ip, ctx.bytes_in, ctx.bytes_out)
+            self.metrics.open_connection(ctx.lane, Arc::clone(&ctx.router), ctx.client_ip, 0, 0)
         };
         ctx.live = Some(LiveConn {
+            meter: (ctx.conn_id != 0).then(|| self.metrics.session_bytes(ctx.conn_id)).flatten(),
             metrics: Arc::clone(&self.metrics),
             id: ctx.conn_id,
             bytes_in: ctx.bytes_in,
             bytes_out: ctx.bytes_out,
         });
-        ctx.noted_mark = progress_mark(ctx.bytes_in, ctx.bytes_out);
         if expects_continue(session.as_downstream().req_header()) {
             session.as_downstream_mut().write_continue_response().await?;
         }
@@ -1265,6 +1270,9 @@ impl ProxyHttp for Hub {
             }
         }
         let mime = media_type(kind);
+        if is_native_grpc(mime) {
+            ctx.protocol.grpc = Some(grpc_outcome(&upstream.headers));
+        }
         let upgraded = if ctx.lane == Lane::Http && starts_with_ignore_ascii(mime, "text/event-stream") {
             Some(Lane::Sse)
         } else if ctx.lane == Lane::Http && starts_with_ignore_ascii(mime, "application/grpc") {
@@ -1275,10 +1283,11 @@ impl ProxyHttp for Hub {
         if let Some(lane) = upgraded {
             ctx.lane = lane;
             if ctx.conn_id == 0 {
-                let id = self.metrics.promote_http(lane, Arc::clone(&ctx.router), ctx.client_ip, ctx.bytes_in, ctx.bytes_out);
+                let id = self.metrics.promote_http(lane, Arc::clone(&ctx.router), ctx.client_ip, 0, 0);
                 ctx.conn_id = id;
                 if let Some(live) = ctx.live.as_mut() {
                     live.id = id;
+                    live.meter = self.metrics.session_bytes(id);
                 }
             } else {
                 self.metrics.set_lane(ctx.conn_id, lane);
@@ -1325,7 +1334,6 @@ impl ProxyHttp for Hub {
                 let _ = upstream.insert_header("alt-svc", value);
             }
         }
-        self.note_progress(ctx, false);
         if let Some(slot) = &ctx.slot {
             if let Some(location) = upstream.headers.get("location").and_then(|value| value.to_str().ok()) {
                 if let Some(rewritten) = rewrite_location(location, &slot.target.host, slot.target.port, shown_scheme(ctx), shown_host(ctx)) {
@@ -1347,10 +1355,13 @@ impl ProxyHttp for Hub {
         &self,
         _session: &mut Session,
         body: &mut Option<Bytes>,
-        end_of_stream: bool,
+        _end_of_stream: bool,
         ctx: &mut Self::CTX,
     ) -> Result<()> {
         if let Some(chunk) = body.as_ref() {
+            if let Some(meter) = ctx.live.as_ref().and_then(|live| live.meter.as_ref()) {
+                meter.add_inbound(chunk.len() as u64);
+            }
             if !ctx.sized_in {
                 ctx.bytes_in = ctx.bytes_in.saturating_add(chunk.len() as u64);
                 if ctx.body_limit.is_some_and(|limit| ctx.bytes_in > limit) {
@@ -1359,7 +1370,6 @@ impl ProxyHttp for Hub {
                 }
             }
         }
-        self.note_progress(ctx, end_of_stream);
         Ok(())
     }
 
@@ -1381,7 +1391,6 @@ impl ProxyHttp for Hub {
                 }
             }
         }
-        self.note_progress(ctx, end_of_stream);
         if ctx.error_replace {
             body.take();
             if !end_of_stream {
@@ -1439,12 +1448,38 @@ impl ProxyHttp for Hub {
             return Ok(None);
         }
         ctx.bytes_out = ctx.bytes_out.saturating_add(compressed.len() as u64);
-        self.note_progress(ctx, end_of_stream);
         *body = Some(Bytes::from(compressed));
         Ok(None)
     }
 
-    async fn logging(&self, session: &mut Session, _error: Option<&Error>, ctx: &mut Self::CTX) {
+    fn response_body_filter(
+        &self,
+        _session: &mut Session,
+        body: &mut Option<Bytes>,
+        _end_of_stream: bool,
+        ctx: &mut Self::CTX,
+    ) -> Result<Option<Duration>> {
+        if let Some((meter, chunk)) = ctx.live.as_ref()
+            .and_then(|live| live.meter.as_ref()).zip(body.as_ref())
+        {
+            meter.add_outbound(chunk.len() as u64);
+        }
+        Ok(None)
+    }
+
+    async fn response_trailer_filter(
+        &self,
+        _session: &mut Session,
+        trailers: &mut http::HeaderMap,
+        ctx: &mut Self::CTX,
+    ) -> Result<Option<Bytes>> {
+        if ctx.protocol.grpc.is_some() {
+            ctx.protocol.grpc = Some(grpc_outcome(trailers));
+        }
+        Ok(None)
+    }
+
+    async fn logging(&self, session: &mut Session, error: Option<&Error>, ctx: &mut Self::CTX) {
         self.end_cache_lead(ctx);
         if let Some(mut live) = ctx.live.take() {
             live.bytes_in = ctx.bytes_in;
@@ -1462,7 +1497,10 @@ impl ProxyHttp for Hub {
         let duration_ms = ctx.started.elapsed().as_millis() as u64;
         let shared_router = if ctx.router.is_empty() { dash_router() } else { Arc::clone(&ctx.router) };
         let router = shared_router.as_ref();
-        self.metrics.record_shared(&shared_router, status, duration_ms, ctx.bytes_in, ctx.bytes_out);
+        if error.is_some() && ctx.protocol.grpc.is_some() {
+            ctx.protocol.grpc = Some(GrpcOutcome::INTERRUPTED);
+        }
+        self.metrics.record_request(&shared_router, status, duration_ms, ctx.bytes_in, ctx.bytes_out, ctx.protocol);
         if self.metrics.inspector_enabled() {
             self.metrics.record_inspected(pinghub_observe::RequestSummary {
                 at_ms: now_millis(),
@@ -1470,6 +1508,8 @@ impl ProxyHttp for Hub {
                 status,
                 duration_ms,
                 protocol: ctx.lane.as_str(),
+                http_version: ctx.protocol.http.map(HttpVersion::as_str),
+                grpc_status: ctx.protocol.grpc.map(GrpcOutcome::as_str),
                 bytes_in: ctx.bytes_in,
                 bytes_out: ctx.bytes_out,
             });
@@ -2586,6 +2626,25 @@ fn scan_request<'a>(header: &'a pingora::http::RequestHeader, byte_limit: usize)
     scan
 }
 
+fn is_native_grpc(content_type: &str) -> bool {
+    let mime = media_type(content_type);
+    mime.eq_ignore_ascii_case("application/grpc") || starts_with_ignore_ascii(mime, "application/grpc+")
+}
+
+fn grpc_outcome(headers: &http::HeaderMap) -> GrpcOutcome {
+    let mut values = headers.get_all("grpc-status").iter();
+    let Some(value) = values.next() else { return GrpcOutcome::MISSING };
+    if values.next().is_some() {
+        return GrpcOutcome::MALFORMED;
+    }
+    let raw = value.as_bytes();
+    if raw.is_empty() || raw.len() > 2 || !raw.iter().all(u8::is_ascii_digit) {
+        return GrpcOutcome::MALFORMED;
+    }
+    let code = raw.iter().fold(0u8, |code, digit| code * 10 + (digit - b'0'));
+    GrpcOutcome::from_code(code)
+}
+
 fn lane_from_parts(websocket: bool, content_type: &str, accept: &str, last_event: bool) -> Lane {
     if websocket {
         return Lane::Websocket;
@@ -2621,15 +2680,6 @@ fn write_alt_svc(port: u16, buf: &mut [u8]) -> Option<&str> {
     write!(cursor, "h3=\":{port}\"; ma=2592000").ok()?;
     let end = cursor.position() as usize;
     std::str::from_utf8(&buf[..end]).ok()
-}
-
-fn progress_mark(bytes_in: u64, bytes_out: u64) -> u64 {
-    let chunks = bytes_in.saturating_add(bytes_out) >> 16;
-    (chunks << 2) | u64::from(bytes_in != 0) | (u64::from(bytes_out != 0) << 1)
-}
-
-fn should_publish_progress(previous: u64, bytes_in: u64, bytes_out: u64, end: bool) -> bool {
-    end || progress_mark(bytes_in, bytes_out) != previous
 }
 
 enum StatusAction {
@@ -3389,7 +3439,7 @@ fn cookie_value(headers: &[(String, String)], name: &str) -> Option<String> {
 
 #[cfg(test)]
 mod header_tests {
-    use super::{adopt_rewritten, bound_dial, bound_downstream, classify_lane, clear_response_headers, find_entry, forwarded_target, h3_port, hex_encode, keep_for_upstream, named_header_pairs, new_request_id, remember_cache_chunk, resolve_client_ip, shared_bytes, should_publish_progress, sticky_cookie, tune_upstream, write_alt_svc, write_rate_headers, SharedBody};
+    use super::{adopt_rewritten, bound_dial, bound_downstream, classify_lane, clear_response_headers, find_entry, forwarded_target, h3_port, hex_encode, keep_for_upstream, named_header_pairs, new_request_id, remember_cache_chunk, resolve_client_ip, shared_bytes, sticky_cookie, tune_upstream, write_alt_svc, write_rate_headers, SharedBody};
 
     #[test]
     fn https_without_a_client_certificate_offers_http3() {
@@ -3429,7 +3479,7 @@ mod header_tests {
         let metrics = std::sync::Arc::new(pinghub_observe::Metrics::new());
         let id = metrics.open_connection(pinghub_observe::Lane::Http, "app", "127.0.0.1".parse().unwrap(), 3, 4);
         assert_eq!(metrics.connections().0.http, 1);
-        drop(super::LiveConn { metrics: std::sync::Arc::clone(&metrics), id, bytes_in: 3, bytes_out: 4 });
+        drop(super::LiveConn { meter: None, metrics: std::sync::Arc::clone(&metrics), id, bytes_in: 3, bytes_out: 4 });
         assert_eq!(metrics.connections().0.http, 0);
     }
 
@@ -3570,15 +3620,18 @@ mod header_tests {
     }
 
     #[test]
-    fn live_byte_counts_are_published_once_per_64_kib() {
-        assert!(should_publish_progress(u64::MAX, 100, 0, false));
-        assert!(should_publish_progress(0, 100, 0, false));
-        assert!(!should_publish_progress(1, 65535, 0, false));
-        assert!(should_publish_progress(1, 100, 1, false));
-        assert!(should_publish_progress(0, 65536, 0, false));
-        assert!(should_publish_progress(0, 100, 0, true));
+    fn native_grpc_status_requires_one_valid_numeric_value() {
+        let mut headers = http::HeaderMap::new();
+        assert_eq!(super::grpc_outcome(&headers).as_str(), "missing");
+        headers.insert("grpc-status", http::HeaderValue::from_static("14"));
+        assert_eq!(super::grpc_outcome(&headers).as_str(), "UNAVAILABLE");
+        headers.append("grpc-status", http::HeaderValue::from_static("0"));
+        assert_eq!(super::grpc_outcome(&headers).as_str(), "malformed");
+        headers.insert("grpc-status", http::HeaderValue::from_static("17"));
+        assert_eq!(super::grpc_outcome(&headers).as_str(), "malformed");
+        assert!(super::is_native_grpc("application/grpc+proto"));
+        assert!(!super::is_native_grpc("application/grpc-web+proto"));
     }
-
 
     #[test]
     fn a_sticky_cookie_fits_in_a_stack_buffer() {
