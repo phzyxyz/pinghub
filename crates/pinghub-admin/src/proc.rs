@@ -116,6 +116,9 @@ async fn log_stream(
         Ok(line) if line.project == name && line.service == service => {
             serde_json::to_string(&line).ok().map(|data| Ok(Event::default().data(data)))
         }
+        Err(tokio_stream::wrappers::errors::BroadcastStreamRecvError::Lagged(_)) => {
+            Some(Ok(Event::default().event("gap").data("backlog")))
+        }
         _ => None,
     });
     Sse::new(stream).keep_alive(KeepAlive::default())

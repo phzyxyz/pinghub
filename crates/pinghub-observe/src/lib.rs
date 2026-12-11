@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize,
 use std::sync::{Arc, Mutex, Once, TryLockError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
 
 mod traces;
@@ -22,7 +22,7 @@ const SPARK: usize = 60;
 const HISTORY: usize = 24 * 60;
 const SHARDS: usize = 16;
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AccessEvent {
     pub at_unix_ms: u64,
@@ -108,6 +108,12 @@ impl LogHub {
 
     pub fn subscribe(&self) -> broadcast::Receiver<AccessEvent> {
         self.tx.subscribe()
+    }
+
+    pub fn history_paths(root: &Path) -> Vec<PathBuf> {
+        let path = root.join("access.jsonl");
+        (1..=ACCESS_KEEP).map(|index| numbered(&path, index))
+            .chain(std::iter::once(path.clone())).collect()
     }
 }
 

@@ -1,0 +1,28 @@
+.workload-views { margin-block-end: 14px; width: fit-content; }
+.workload-log-card { min-width: 0; }
+.workload-log-toolbar, .workload-log-range, .workload-log-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: end;
+  gap: 8px 14px;
+  margin-block-end: 12px;
+}
+.workload-log-toolbar h2 { margin: 0 auto 0 0; align-self: center; }
+.workload-log-field { display: grid; gap: 4px; min-width: 0; color: var(--muted); }
+.workload-log-field input, .workload-log-field select { min-width: 0; max-width: 100%; }
+.workload-log-actions { align-items: center; color: var(--muted); }
+.workload-log-view {
+  min-width: 0;
+  max-width: 100%;
+  min-height: 9rem;
+  max-height: min(37rem, 58vh);
+  overflow: auto;
+  border-block: 1px solid var(--line);
+}
+.workload-log-view .sub { margin: 12px; }
+.workload-log-view table { min-width: 360px; }
+.workload-log-view th { position: sticky; top: 0; background: var(--panel); z-index: 1; }
+.workload-log-view td { vertical-align: top; }
+.workload-log-view td:first-child, .workload-log-view td:nth-child(2) { white-space: nowrap; width: 1%; }
+.workload-log-view td:last-child { overflow-wrap: anywhere; white-space: pre-wrap; font-family: var(--mono); }
+.workload-log-view:focus-visible { outline-offset: -2px; }

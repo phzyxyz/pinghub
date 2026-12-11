@@ -44,11 +44,14 @@ export function useLiveEvents(
   event: string,
   onMessage: (raw: string) => void,
   onState?: (connected: boolean) => void,
+  onGap?: () => void,
 ) {
   const handler = useRef(onMessage);
   const state = useRef(onState);
+  const gap = useRef(onGap);
   handler.current = onMessage;
   state.current = onState;
+  gap.current = onGap;
   useEffect(() => {
     let source: EventSource | undefined;
     const stop = () => {
@@ -65,6 +68,7 @@ export function useLiveEvents(
       source.onopen = () => state.current?.(true);
       source.onerror = () => state.current?.(false);
       source.addEventListener(event, (message) => handler.current((message as MessageEvent<string>).data));
+      source.addEventListener("gap", () => gap.current?.());
     };
     document.addEventListener("visibilitychange", sync);
     if (url) sync();

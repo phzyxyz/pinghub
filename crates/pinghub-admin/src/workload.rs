@@ -40,6 +40,18 @@ pub fn routes(app: Router<Arc<Admin>>) -> Router<Arc<Admin>> {
     app.route("/api/workloads", get(index))
         .route("/api/workloads/{id}", get(detail))
         .route("/api/workloads/{id}/requests", get(requests))
+        .route("/api/workloads/{id}/logs", get(crate::workload_logs::history))
+        .route("/api/workloads/{id}/logs/stream", get(crate::workload_logs::access_stream))
+}
+
+pub(crate) fn process_routes(snapshot: &pinghub_config::CompiledSnapshot, project: &str, service: &str) -> Vec<String> {
+    snapshot.config.observe.workload_routes.get(&format!("{project}/{service}"))
+        .cloned()
+        .unwrap_or_else(|| vec![format!("stack-{project}-{service}")])
+        .into_iter()
+        .filter(|name| snapshot.config.http.routers.contains_key(name))
+        .take(64)
+        .collect()
 }
 
 async fn requests(State(state): State<Arc<Admin>>, Path(id): Path<String>) -> Response {
@@ -138,18 +150,7 @@ fn inventory(state: &Admin) -> Vec<Workload> {
                 Kind::Cron | Kind::Worker => "worker",
             };
             let key = format!("{}/{}", project.name, service.name);
-            let guessed = format!("stack-{}-{}", project.name, service.name);
-            let routes = snapshot
-                .config
-                .observe
-                .workload_routes
-                .get(&key)
-                .cloned()
-                .unwrap_or_else(|| vec![guessed])
-                .into_iter()
-                .filter(|name| snapshot.config.http.routers.contains_key(name))
-                .take(64)
-                .collect();
+            let routes = process_routes(&snapshot, &project.name, &service.name);
             let profile = snapshot
                 .config
                 .observe

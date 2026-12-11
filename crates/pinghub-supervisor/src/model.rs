@@ -81,6 +81,22 @@ impl Default for Instances {
     }
 }
 
+pub(crate) const MAX_LOG_BACKUPS: u8 = 20;
+
+/// Rotation policy for each stdout or stderr file, including unmerged instances.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+pub struct LogRetention {
+    pub file_mib: u32,
+    pub backups: u8,
+}
+
+impl Default for LogRetention {
+    fn default() -> Self {
+        Self { file_mib: 10, backups: 5 }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ServiceSpec {
@@ -141,6 +157,8 @@ pub struct ServiceSpec {
     pub merge_logs: bool,
     #[serde(default = "yes")]
     pub time_prefix: bool,
+    #[serde(default, skip_serializing_if = "default_log_retention")]
+    pub log_retention: LogRetention,
     #[serde(default)]
     pub filter_env: Vec<String>,
     #[serde(default)]
@@ -157,6 +175,10 @@ pub struct ServiceSpec {
 
 fn yes() -> bool {
     true
+}
+
+fn default_log_retention(retention: &LogRetention) -> bool {
+    *retention == LogRetention::default()
 }
 fn min_uptime() -> u64 {
     1000
@@ -201,6 +223,7 @@ impl Default for ServiceSpec {
             desired: Desired::Online,
             merge_logs: true,
             time_prefix: true,
+            log_retention: LogRetention::default(),
             filter_env: Vec::new(),
             increment_var: String::new(),
             wait_ready: false,
@@ -230,6 +253,9 @@ impl ServiceSpec {
         }
         if !self.max_memory.trim().is_empty() {
             parse_bytes(&self.max_memory)?;
+        }
+        if !(1..=64).contains(&self.log_retention.file_mib) || self.log_retention.backups > MAX_LOG_BACKUPS {
+            return Err("log retention requires a file size of 1–64 MiB and 0–20 backups".into());
         }
         match self.instances {
             Instances::Fixed(0) => return Err("instances must be at least 1".into()),

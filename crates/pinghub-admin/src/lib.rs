@@ -38,6 +38,7 @@ mod proc;
 mod protection;
 mod workload;
 mod workload_exporter;
+mod workload_logs;
 use sha2::Digest;
 use subtle::ConstantTimeEq;
 use tokio_stream::wrappers::BroadcastStream;
@@ -78,6 +79,7 @@ pub struct Admin {
     deployment: tokio::sync::Mutex<()>,
     dashboard: tokio::sync::Mutex<Option<(Instant, Arc<Dash>)>>,
     workloads: tokio::sync::Mutex<workload::Sampling>,
+    log_readers: Arc<tokio::sync::Semaphore>,
     insights: tokio::sync::Mutex<HashMap<(bool, bool), (Instant, Arc<serde_json::Value>)>>,
     sessions: Mutex<HashMap<String, Instant>>,
     lockouts: Mutex<LoginAttempts>,
@@ -125,6 +127,7 @@ impl Admin {
             deployment: tokio::sync::Mutex::new(()),
             dashboard: tokio::sync::Mutex::new(None),
             workloads: tokio::sync::Mutex::new(workload::Sampling::default()),
+            log_readers: Arc::new(tokio::sync::Semaphore::new(2)),
             insights: tokio::sync::Mutex::new(HashMap::new()),
             sessions: Mutex::new(HashMap::new()),
             lockouts: Mutex::new(LoginAttempts::default()),

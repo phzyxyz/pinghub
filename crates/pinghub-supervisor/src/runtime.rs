@@ -23,13 +23,14 @@ pub trait Budget: Send + Sync {
 
 use crate::cron::{minute_key, Cron};
 use crate::kill;
+use crate::log_files::{self, ServiceLogFiles};
 use crate::model::{validate_name, Catalog, Desired, Kind, ServiceSpec};
 use crate::policy::{on_exit, ExitInput, Intent};
 use crate::stats;
 
 const RING: usize = 400;
-const LOG_MAX: u64 = 10 * 1024 * 1024;
-const LOG_KEEP: usize = 5;
+const LOG_LINE_BYTES: usize = 8000;
+const MAX_INSTANCES: u32 = 32;
 
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -250,6 +251,62 @@ impl Supervisor {
 
     pub fn subscribe(&self) -> broadcast::Receiver<LogLine> {
         self.lock_logs().tx.subscribe()
+    }
+
+    pub fn has_service(&self, project: &str, service: &str) -> bool {
+        self.lock().catalog.projects.get(project).is_some_and(|item| item.services.contains_key(service))
+    }
+
+    pub fn log_files(&self, project: &str, service: &str, selected: Option<&str>) -> Option<ServiceLogFiles> {
+        let state = self.lock();
+        let services = &state.catalog.projects.get(project)?.services;
+        let spec = services.get(service)?;
+        let streams = [("out", &spec.out_log), ("err", &spec.error_log)];
+        let mut result = ServiceLogFiles {
+            root: log_files::managed_root(&self.inner.root).join(project),
+            files: Vec::new(),
+            recent_streams: Vec::new(),
+            custom_paths: false,
+            shared_names: false,
+        };
+        for (stream, custom) in streams {
+            if selected.is_some_and(|selected| selected != stream) {
+                continue;
+            }
+            if !custom.trim().is_empty() {
+                result.custom_paths = true;
+                result.recent_streams.push(stream);
+                continue;
+            }
+            if !spec.time_prefix {
+                result.recent_streams.push(stream);
+            }
+            let instances = if spec.merge_logs { 1 } else { MAX_INSTANCES };
+            for instance in 0..instances {
+                // Older split and merged names can coincide for services ending in a number.
+                let shared = if spec.merge_logs {
+                    service.rsplit_once('-').is_some_and(|(prefix, suffix)| {
+                        services.get(prefix).is_some_and(|other| !other.merge_logs)
+                            && suffix.parse::<u32>().is_ok_and(|index| index < MAX_INSTANCES && suffix == index.to_string())
+                    })
+                } else {
+                    services.get(&format!("{service}-{instance}")).is_some_and(|other| other.merge_logs)
+                };
+                if shared {
+                    result.shared_names = true;
+                    if !result.recent_streams.contains(&stream) {
+                        result.recent_streams.push(stream);
+                    }
+                    continue;
+                }
+                let path = log_files::log_path(&self.inner.root, spec, project, service, instance, stream);
+                for archive in 1..=spec.log_retention.backups {
+                    result.files.push((log_files::numbered(&path, archive), stream));
+                }
+                result.files.push((path, stream));
+            }
+        }
+        Some(result)
     }
 
     pub fn upsert_project(&self, name: &str, description: &str) -> Result<(), String> {
@@ -528,13 +585,8 @@ impl Supervisor {
         let _ = logs.tx.send(line);
         drop(logs);
         if let Some(spec) = spec {
-            let path = log_path(&self.inner.root, &spec, &id.project, &id.service, id.instance, stream == "err");
-            let prefix = if spec.time_prefix {
-                format!("{} ", Local::now().format("%Y-%m-%d %H:%M:%S"))
-            } else {
-                String::new()
-            };
-            append_log(&path, &format!("{prefix}[{}] {text}", id.instance));
+            let path = log_files::log_path(&self.inner.root, &spec, &id.project, &id.service, id.instance, &stream);
+            log_files::append(&path, spec.log_retention, at_unix_ms, spec.time_prefix, id.instance, &text);
         }
     }
 
@@ -1362,20 +1414,14 @@ async fn pump<R: AsyncRead + Unpin>(reader: R, stream: &str, id: InstanceId, tx:
     let mut buf = Vec::new();
     loop {
         buf.clear();
-        let read = reader.read_until(b'\n', &mut buf).await.unwrap_or(0);
-        if read == 0 {
+        if !read_log_line(&mut reader, &mut buf).await.unwrap_or(false) {
             break;
-        }
-        if buf.last() == Some(&b'\n') {
-            buf.pop();
         }
         if buf.last() == Some(&b'\r') {
             buf.pop();
         }
-        let mut text = String::from_utf8_lossy(&buf).into_owned();
-        if text.len() > 8000 {
-            text.truncate(8000);
-        }
+        let text = String::from_utf8_lossy(&buf);
+        let text = text[..text.floor_char_boundary(LOG_LINE_BYTES)].to_owned();
         if wait_ready && text.to_ascii_lowercase().contains("ready") {
             let _ = tx.try_send(Event::Ready { id: id.clone() });
         }
@@ -1389,6 +1435,23 @@ async fn pump<R: AsyncRead + Unpin>(reader: R, stream: &str, id: InstanceId, tx:
             && tx.is_closed()
         {
             break;
+        }
+    }
+}
+
+async fn read_log_line(reader: &mut (impl tokio::io::AsyncBufRead + Unpin), line: &mut Vec<u8>) -> std::io::Result<bool> {
+    loop {
+        let chunk = reader.fill_buf().await?;
+        if chunk.is_empty() {
+            return Ok(!line.is_empty());
+        }
+        let end = chunk.iter().position(|&byte| byte == b'\n');
+        let length = end.unwrap_or(chunk.len());
+        let copy = length.min(LOG_LINE_BYTES.saturating_sub(line.len()));
+        line.extend_from_slice(&chunk[..copy]);
+        reader.consume(length + usize::from(end.is_some()));
+        if end.is_some() {
+            return Ok(true);
         }
     }
 }
@@ -1533,53 +1596,6 @@ fn save_catalog(root: &Path, catalog: &Catalog) -> Result<(), String> {
     std::fs::write(&tmp, yaml).map_err(|error| error.to_string())?;
     std::fs::rename(&tmp, root.join("projects.yaml")).map_err(|error| error.to_string())?;
     Ok(())
-}
-
-fn log_path(root: &Path, spec: &ServiceSpec, project: &str, service: &str, instance: u32, err: bool) -> PathBuf {
-    if err && !spec.error_log.trim().is_empty() {
-        return PathBuf::from(&spec.error_log);
-    }
-    if !err && !spec.out_log.trim().is_empty() {
-        return PathBuf::from(&spec.out_log);
-    }
-    let ext = if err { "err" } else { "out" };
-    let name = if spec.merge_logs {
-        format!("{service}.{ext}.log")
-    } else {
-        format!("{service}-{instance}.{ext}.log")
-    };
-    root.join("proc-logs").join(project).join(name)
-}
-
-fn append_log(path: &Path, line: &str) {
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    if let Ok(meta) = std::fs::metadata(path) {
-        if meta.len() > LOG_MAX {
-            rotate_log(path);
-        }
-    }
-    let mut file = match std::fs::OpenOptions::new().create(true).append(true).open(path) {
-        Ok(file) => file,
-        Err(_) => return,
-    };
-    use std::io::Write;
-    let _ = writeln!(file, "{line}");
-}
-
-fn rotate_log(path: &Path) {
-    let _ = std::fs::remove_file(numbered(path, LOG_KEEP));
-    for index in (1..LOG_KEEP).rev() {
-        let _ = std::fs::rename(numbered(path, index), numbered(path, index + 1));
-    }
-    let _ = std::fs::rename(path, numbered(path, 1));
-}
-
-fn numbered(path: &Path, index: usize) -> PathBuf {
-    let mut name = path.as_os_str().to_os_string();
-    name.push(format!(".{index}"));
-    PathBuf::from(name)
 }
 
 fn write_pid(root: &Path, id: &InstanceId, pid: u32) {

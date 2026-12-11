@@ -479,6 +479,7 @@ export interface ServiceSpec {
   desired: Desired;
   mergeLogs: boolean;
   timePrefix: boolean;
+  logRetention?: { fileMib: number; backups: number };
   filterEnv: string[];
   incrementVar: string;
   waitReady: boolean;

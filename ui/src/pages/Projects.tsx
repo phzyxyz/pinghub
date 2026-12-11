@@ -449,6 +449,8 @@ function ServiceForm({
             <label><span>Listen timeout (ms)</span><input type="number" value={draft.listenTimeoutMs} onChange={(event) => set("listenTimeoutMs", Number(event.target.value))} /></label>
             <label><span>Stdout file</span><input value={draft.outLog} onChange={(event) => set("outLog", event.target.value)} /></label>
             <label><span>Stderr file</span><input value={draft.errorLog} onChange={(event) => set("errorLog", event.target.value)} /></label>
+            <label><span>Log file size (MiB)</span><input type="number" min={1} max={64} step={1} value={draft.logRetention?.fileMib ?? 10} onChange={(event) => set("logRetention", { fileMib: Number(event.target.value), backups: draft.logRetention?.backups ?? 5 })} /></label>
+            <label><span>Rotated files to keep</span><input type="number" min={0} max={20} step={1} value={draft.logRetention?.backups ?? 5} onChange={(event) => set("logRetention", { fileMib: draft.logRetention?.fileMib ?? 10, backups: Number(event.target.value) })} /></label>
           </div>
           <label className="check"><input type="checkbox" checked={draft.autorestart} onChange={(event) => set("autorestart", event.target.checked)} /><span>Autorestart</span></label>
           <label className="check"><input type="checkbox" checked={draft.expBackoff} onChange={(event) => set("expBackoff", event.target.checked)} /><span>Exponential backoff</span></label>

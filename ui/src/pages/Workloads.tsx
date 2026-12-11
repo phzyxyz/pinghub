@@ -1,5 +1,5 @@
 import { IconButton } from "../icons";
-import { useState } from "react";
+import { lazy, Suspense, useState } from "react";
 import { send, type ProtocolView, type SessionRow } from "../api";
 import { ProtocolTelemetry, SessionTable } from "./ProtocolTelemetry";
 import { formatBytes } from "../charts";
@@ -7,6 +7,7 @@ import { useLive } from "../live";
 
 type Profile = "http" | "grpc" | "static" | "database" | "stream" | "tcp" | "worker";
 type Workload = { id: string; name: string; group: string; profile: Profile; state: string; routes: string[] };
+const WorkloadLogs = lazy(() => import("./WorkloadLogs"));
 type Process = { pid: number; parent?: number; cpu?: number; memory: number; ready?: boolean; restarts?: number; status?: string };
 type Detail = {
   workload: Workload;
@@ -33,6 +34,7 @@ export function WorkloadsPage() {
   const [filter, setFilter] = useState<Profile | "">("");
   const [current, setCurrent] = useState<Workload>();
   const [detail, setDetail] = useState<Detail>();
+  const [logs, setLogs] = useState(false);
   const [error, setError] = useState("");
 
   useLive(async (signal) => {
@@ -47,15 +49,23 @@ export function WorkloadsPage() {
     } catch (failure) {
       if (!signal.aborted) setError((failure as Error).message);
     }
-  }, true, current?.id);
+  }, !logs, current?.id);
+  const hasLogs = !!current && (current.id.startsWith("process:") || (current.profile !== "tcp" && current.routes.length > 0));
 
   return <>
     <header className="top"><div>
       <h1>{current ? current.name : "Workloads"}</h1>
       <p className="lede">{current ? current.group + " · " + LABELS[current.profile] : "Routes, processes, deployments, and tunnels"}</p>
-    </div>{current && <IconButton icon="back" label="All workloads" onClick={() => { setCurrent(undefined); setDetail(undefined); }} />}</header>
+    </div>{current && <IconButton icon="back" label="All workloads" onClick={() => { setLogs(false); setCurrent(undefined); setDetail(undefined); }} />}</header>
     {error && <p className="error" role="alert">{error}</p>}
-    {current ? detail ? <WorkloadDetail detail={detail} /> : <p className="sub" role="status">Reading workload metrics…</p> :
+    {hasLogs && <div className="themes workload-views" role="group" aria-label="Workload view">
+      <button type="button" className={logs ? "" : "on"} aria-pressed={!logs} onClick={() => setLogs(false)}>Overview</button>
+      <button type="button" className={logs ? "on" : ""} aria-pressed={logs} onClick={() => setLogs(true)}>Logs</button>
+    </div>}
+    {current ? logs ? <Suspense fallback={<p className="sub" role="status">Opening logs…</p>}>
+      <WorkloadLogs key={current.id} id={current.id} project={current.group} service={current.name}
+        process={current.id.startsWith("process:")} access={current.profile !== "tcp" && current.routes.length > 0} />
+    </Suspense> : detail ? <WorkloadDetail detail={detail} /> : <p className="sub" role="status">Reading workload metrics…</p> :
       <article className="card">
         <label className="workload-filter"><span>Workload type</span><select value={filter} onChange={(event) => setFilter(event.target.value as Profile | "")}>
           <option value="">All types</option>
