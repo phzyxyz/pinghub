@@ -4,12 +4,12 @@
   align-items: end;
   gap: 10px 14px;
 }
-.discovery-controls label { min-width: 0; display: grid; gap: 5px; }
+.discovery-controls label { min-width: 0; display: grid; gap: 5px; margin: 0; }
 .discovery-controls select { min-width: 0; max-width: 100%; }
 .discovery-list { list-style: none; padding: 0; margin: 0; }
 .discovery-route {
   display: grid;
-  grid-template-columns: minmax(8rem, 1fr) minmax(11rem, 1.4fr) minmax(8rem, auto);
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.3fr) minmax(0, 1.65fr);
   gap: 10px 16px;
   padding-block: 12px;
   align-items: start;

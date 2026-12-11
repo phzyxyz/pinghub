@@ -56,6 +56,8 @@ The Migration page and `pinghubctl migrate` share the job journal under `data/mi
 
 Deployments offers Compose export and connection to existing services by default. Set `PINGHUB_DEPLOYMENT_ENGINE=docker` or `podman` on a host with an approved engine and Compose provider to run deployments. Database ports remain private. See the [operator guide](docs/operations.md) for deployment credentials, storage, and the containerized daemon.
 
+[Container discovery](docs/docker-discovery.md) previews opt-in routes on Docker and Podman, including services on selected private bridges without published host ports.
+
 ## Monitoring and optional CI/CD
 
 System and Workloads refresh while visible. Requests, traffic, and connections are attributed to routes. Link a managed process to its known routes with `observe.workloadRoutes`. Enable `observe.requestInspector` to keep up to 256 summaries from the last five minutes in memory.

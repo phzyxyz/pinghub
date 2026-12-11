@@ -1,10 +1,27 @@
-# Docker discovery plan
+# Container discovery
 
-## Envelope and operator flow
+## Private-network implementation plan
 
-Docker discovery is a standalone, opt-in control-plane feature for a daemon and Docker engine on the same host. Set `PINGHUB_DOCKER_DISCOVERY_HOST` to the explicit local Unix socket or Windows named pipe and restart Pinghub. The Docker CLI must be available to the daemon. Treat access to this engine as privileged. The feature uses a fixed set of inventory commands, independent of the deployment engine setting. [Docker engine socket access](https://docs.docker.com/engine/security/protect-access/)
+### 1. Select one local engine and opt in to the network
 
-Opt a container in with these labels and a published IPv4 loopback binding. Replicas carry the same labels and can have different published host ports.
+Use `PINGHUB_DISCOVERY_ENGINE=docker` or `podman` and set
+`PINGHUB_DISCOVERY_HOST` to the engine's local Unix socket. Existing
+`PINGHUB_DOCKER_DISCOVERY_HOST` setups also work. Docker on Windows retains its
+local named-pipe option and Docker CLI. Configure the engine independently of
+the deployment engine. Treat the socket as privileged and give Pinghub access
+only when you intend it to manage route discovery. [Docker socket access](https://docs.docker.com/engine/security/protect-access/) · [Podman API socket](https://docs.podman.io/en/latest/markdown/podman-system-service.1.html)
+
+Allow up to eight exact, user-defined bridge network names in
+`PINGHUB_DISCOVERY_NETWORKS`. Attach Pinghub and the applications to the
+selected bridge when their namespaces require it. A Linux host deployment
+can use a reachable host bridge. For a Desktop VM or rootless Podman,
+run Pinghub as a sibling container on the same bridge when the host cannot
+reach its private IPs. Use a bridge for one trust boundary. Private routes
+continue to use the approved addresses during an engine outage, so keep
+those addresses assigned to the approved workloads during outages.
+[Docker bridge networks](https://docs.docker.com/engine/network/drivers/bridge/) ·
+[Docker Desktop networking](https://docs.docker.com/desktop/features/networking/networking-how-tos/) ·
+[Podman bridge networks](https://docs.podman.io/en/latest/markdown/podman-network-create.1.html)
 
 ```yaml
 labels:
@@ -12,34 +29,123 @@ labels:
   pinghub.discovery.service: "docs"
   pinghub.discovery.host: "docs.localhost"
   pinghub.discovery.port: "8080"
-ports:
-  - "127.0.0.1::8080"
+  pinghub.discovery.network: "apps-edge"
+networks:
+  - apps-edge
 ```
 
-In **Deployments → Docker discovery**, select an existing HTTP or HTTPS entrypoint and, for HTTPS, a configured certificate resolver. **Preview routes** lists the service group, exact hostname, container port, upstreams, listener, certificate setting and blockers. It performs no writes. **Approve route** checks a fresh inventory against the reviewed version, tests upstream connectivity, and commits a single managed route using Pinghub's staged Apply pipeline. **Release management** keeps the route and stops discovery updates to it. [List and filter containers](https://docs.docker.com/reference/cli/docker/container/ls/) · [Publish loopback ports](https://docs.docker.com/engine/network/port-publishing/)
+Keep the selected TCP port unpublished in this mode. Run the application's
+HTTP server on the container interface. Existing loopback-published
+services continue to use the same labels without the network label and
+publish the selected port once on `127.0.0.1`.
 
-## Ownership and freshness
+For a containerized Pinghub, add the bridge and socket to its Compose
+service. Set `PINGHUB_ENGINE_SOCKET` to the host's socket path, such as
+`/var/run/docker.sock` for Docker or `${XDG_RUNTIME_DIR}/podman/podman.sock`
+for rootless Podman. Keep the regular Pinghub data volume and listener
+settings in the Compose file.
 
-1. Parse an exact, bounded set of Docker fields. Group by approved service name, reject inconsistent replica labels and require an unambiguous TCP binding on `127.0.0.1`. A configured Docker healthcheck must report healthy. Probe a new binding by TCP before committing it.
-2. Bind a review to the engine ID, replicas, published ports, listener and TLS choice. Recheck configuration ownership and hostname overlap at Apply. A wildcard, catch-all, or hand-managed route on the same listener can block discovery. An engine change, stale review or manually edited managed object requires operator review.
-3. Persist approvals and their last applied upstreams in the same config revision as the generated router and service. This keeps approved routes available across a Pinghub restart even while Docker is unreachable. Manual changes to managed objects suspend reconciliation for that route.
-4. Reconcile approved groups only. A reachable replacement or scale event updates upstreams while keeping the same route identity and hostname. A wholly absent group requires two consecutive complete scans before withdrawing its router and service. Its approval stays available for the same labeled service to return. Failed, partial or identity-mismatched scans leave the last applied routing configuration in service. Approved targets still need to be reachable for requests to succeed.
+```yaml
+services:
+  pinghub:
+    environment:
+      PINGHUB_DISCOVERY_ENGINE: docker
+      PINGHUB_DISCOVERY_HOST: unix:///run/pinghub-engine.sock
+      PINGHUB_DISCOVERY_NETWORKS: apps-edge
+    volumes:
+      - ${PINGHUB_ENGINE_SOCKET}:/run/pinghub-engine.sock
+    networks:
+      - apps-edge
+networks:
+  apps-edge:
+    external: true
+```
 
-## Bound control-plane work
+Use `podman` for the Podman socket. Start the rootless socket with
+`systemctl --user enable --now podman.socket` where systemd manages it.
+[Podman socket activation](https://docs.podman.io/en/latest/markdown/podman-system-service.1.html)
 
-Use the installed Docker CLI with a pinned local endpoint and request only selected fields. Keep one inventory operation in flight. Bound command time, output size, groups and replicas. Poll at a modest interval only when at least one route is approved, and back off after inventory errors. An installation with discovery disabled opens no Docker connection and starts no discovery worker. An unchanged snapshot performs no configuration write. The proxy serves the normal compiled config regardless of discovery state.
+### 2. Inventory, preview, and approve
 
-An inventory has an eight-second deadline and a 256 KiB cap per command. It accepts up to 96 opted-in running containers across 32 service groups, with up to 16 replicas in one route. The worker waits ten seconds between successful scans and backs off to at most 60 seconds on failure. The dashboard preview is valid for one minute.
+- On Unix, read the Docker-compatible API directly over the local socket.
+  Verify the engine type and identity. Docker supplies its engine ID.
+  Podman uses a fingerprint of the engine hostname, storage location,
+  and driver. The pinned bridge ID also distinguishes recreated networks.
+  Inspect only opted-in, running containers and allow-listed networks. Select an RFC 1918 IPv4
+  address first, then a unique-local IPv6 address. Confirm the attachment
+  belongs to the selected bridge ID and the address is inside its declared
+  subnet and distinct from the gateway. Prefer exact matching and refuse
+  ambiguous replica endpoints or overlapping approved bridge subnets.
+- Reuse **Deployments → Container discovery**. Choose the HTTP or HTTPS
+  listener and, where required, its resolver. Preview labels each route
+  with its engine, bridge, target, and blockers. Probe eligible private
+  targets from Pinghub's own network namespace. A preview creates no
+  config revision or listener.
+- Bind approval to the config revision, engine, bridge ID, replica IDs,
+  and exact targets. Read and probe again before staged Apply. Refuse
+  overlaps with active routes and reserved hostnames, changed previews,
+  unhealthy replicas, and targets that Pinghub cannot reach. Discovery
+  uses HTTP upstreams. HTTPS on the public listener uses Pinghub's
+  existing certificate resolver.
 
-The initial scope serves applications published to the same host's IPv4 loopback. Swarm, a remote Docker daemon and automatic routes to private bridge addresses require a separate design.
+### 3. Reconcile with the last applied configuration
 
-## Validation
+- Persist the generated router, target list, engine type and identity,
+  bridge name and ID, and access policy in one revision. Legacy
+  `dockerDiscovery` metadata and endpoints stay readable. Releasing
+  management retains the generated route and its access policy.
+- Reconcile approved groups only. Preserve route identity, TLS settings,
+  and access policy while scaling or replacing reachable replicas.
+  Changing the selected network, replacing a same-name bridge, or
+  changing engine identity holds the last config for review.
+- Distinguish a complete scan that confirms absence from a failed or
+  partial scan. Withdraw an absent service after two complete scans of
+  the same engine and bridge. A disabled provider, disconnect, missing
+  bridge, timeout, or malformed response preserves the previous routes
+  and resets the absence counter. Restart Pinghub with the last applied
+  configuration even when the engine is offline. Resume reconciliation
+  on reconnect.
+- Keep inventory off the request path. Use one operation at a time, a
+  scan deadline of eight seconds, per-response bounds, up to 96 containers,
+  32 groups and 16 replicas, and a ten-second refresh with backoff up to
+  one minute on errors. Write history only when the approved routes
+  change. An unconfigured installation opens no engine connection.
 
-- Verify disabled and preview-only operation, authorized Apply, duplicate hosts and route overlap, stale previews, refusal of wildcard or ambiguous bindings, and protected manual routes.
-- Exercise real Docker containers through creation, scaling, replacement, verified absence and recovery. Disconnect the approved Docker endpoint with its container still serving, confirm both managed and manual routes continue to work, and restart Pinghub while disconnected.
-- Check the console's preview and reconnect state in both themes and constrained windows. Verify no polling when disabled, no history churn in steady state, initial asset budget and locked workspace tests.
+### 4. Validate before merge
 
-## Validation results
+1. Apply with real Docker and Podman containers using unpublished ports.
+   Verify network attachment, listener routing, replicas, replacement,
+   and the existing loopback mode.
+2. Check a wrong network, wildcard conflicts, stale review, published
+   port rejection, unreachable targets, and a bridge recreated with the
+   same name. Verify approved access policies survive updates.
+3. Interrupt socket access while upstreams stay alive. Check managed and
+   manual routes, restart Pinghub offline, then reconnect and observe
+   replacement and confirmed absence.
+4. Run the locked workspace suite and production UI build. Check route
+   preview and managed state in Dark and Light and across desktop and
+   narrow windows. Verify the initial compressed asset budget. Clean up
+   fixture containers, networks, images, and scratch files.
+
+## Private-network validation
+
+- Locked workspace tests passed 385 checks. TypeScript, the production
+  console build, and the Linux release build passed. The console's initial
+  compressed JavaScript and CSS measured about 116.5 KiB.
+- Docker Engine 29.8.2 and rootless Podman 5.4.2 each served real HTTP
+  applications with unpublished ports. Pinghub blocked unreachable,
+  published, unlisted, and detached targets, hostname conflicts, and
+  stale approvals. Preview left the configuration revision unchanged.
+- In both engines, private and manual routes stayed live after losing the
+  engine socket and restarting Pinghub. Reconnection applied a replica
+  change. Confirmed absence withdrew the route, the returning workload
+  restored it, and releasing management kept the last applied route.
+- Chromium checked the Docker-backed preview in Dark and Light at
+  1440 × 900, 1024 × 600, 900 × 900, 850 × 430, and 390 × 844. The existing
+  Docker loopback configuration also passed a live macOS smoke test.
+  The Windows named-pipe adapter was outside this validation run.
+
+## Earlier loopback validation
 
 - The locked macOS workspace suite passed 373 tests. TypeScript, the console production build, and the native release build passed.
 - A real Docker Engine 29.8.2 fixture on macOS exercised opt-out, route conflicts, stale approvals, multiple replicas, scale-down, replacement, confirmed absence, a returning service, and release of management. The preview made no configuration revision. Exactly six revisions were written for the six approved or observed changes.

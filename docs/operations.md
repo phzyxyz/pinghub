@@ -273,9 +273,9 @@ Use `PINGHUB_ACME_ROOT_CA` to supply a PEM trust root for a custom HTTPS ACME di
 
 ## About & Diagnostics
 
-Open **Operate → About & Diagnostics** to see the running Pinghub version, its locked Pingora version, and the host platform. **Run checks** reads active HTTP listener bindings and checks tunnel reachability, certificate expiry and renewal status, upstream reachability, free space on the data volume, and the configured Docker discovery endpoint. TCP reachability checks use up to 24 unique configured endpoints per category and report skipped targets. The certificate warning window is up to 14 days and is shorter for short-lived certificates. Application readiness and certificate trust use separate checks.
+Open **Operate → About & Diagnostics** to see the running Pinghub version, its locked Pingora version, and the host platform. **Run checks** reads active HTTP listener bindings and checks tunnel reachability, certificate expiry and renewal status, upstream reachability, free space on the data volume, and the configured container discovery endpoint. TCP reachability checks use up to 24 unique configured endpoints per category and report skipped targets. The certificate warning window is up to 14 days and is shorter for short-lived certificates. Application readiness and certificate trust use separate checks.
 
-Export the diagnostic report as JSON for sharing. It contains build information, status, and aggregate counts. The checks run on request and reuse the existing Docker discovery operation lock.
+Export the diagnostic report as JSON for sharing. It contains build information, status, and aggregate counts. The checks run on request and reuse the existing discovery operation lock.
 
 ## Per-route access policies
 
@@ -321,7 +321,7 @@ withdraws the cached keys immediately. Only the configured URL is fetched.
 Use `PINGHUB_JWKS_ROOT_CA` to point to a PEM trust root for a private issuer.
 
 YAML configures the same policy under `http.routers.<name>.accessPolicy`.
-Use the dashboard to edit the policy for a Docker-managed route. Its approval
+Use the dashboard to edit the policy for a discovery-managed route. Its approval
 retains a copy so the same policy comes back with a temporarily absent service.
 
 ```yaml

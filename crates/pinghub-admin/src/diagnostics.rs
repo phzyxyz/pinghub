@@ -93,7 +93,7 @@ pub(crate) async fn run(State(state): State<Arc<Admin>>) -> Response {
             certificates,
             upstreams,
             disk,
-            check("Docker connectivity", docker, docker_detail),
+            check(state.docker_discovery.diagnostic_title(), docker, docker_detail),
         ],
     })
     .into_response()

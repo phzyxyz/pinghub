@@ -36,7 +36,7 @@ pub fn diff_configs(current: &Config, next: &Config) -> ConfigDiff {
         report.changed.push("traffic protection".into());
     }
     if current.docker_discovery != next.docker_discovery {
-        report.changed.push("Docker discovery approvals".into());
+        report.changed.push("Container discovery approvals".into());
     }
     push_diff("router", &current.http.routers, &next.http.routers, &mut report);
     push_diff("service", &current.http.services, &next.http.services, &mut report);

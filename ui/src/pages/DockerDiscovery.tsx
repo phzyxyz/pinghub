@@ -6,13 +6,16 @@ import "./docker-discovery.css";
 const ENDPOINT = "/api/docker-discovery";
 type Listener = { entryPoint: string; certResolver?: string };
 type Entry = { name: string; tls: boolean };
-type Route = { service: string; hostname?: string; publishedPorts: number[] };
+type Engine = "docker" | "podman";
+type Route = { service: string; hostname?: string; engine: Engine; network?: string; targets: string[] };
 type Managed = Route & { entryPoint: string; warning?: string };
 type Candidate = Route & { containerPort?: number; managed: boolean; blocked?: string };
 type Status = {
   enabled: boolean;
   phase: "disabled" | "idle" | "connected" | "disconnected";
   issue?: string;
+  engine?: Engine;
+  networks?: string[];
   managed: Managed[];
   entryPoints: Entry[];
   certResolvers: string[];
@@ -21,6 +24,8 @@ type Preview = { id: number; listener: Listener; candidates: Candidate[]; ignore
 const PHASE: Record<Status["phase"], string> = {
   disabled: "Disabled", idle: "Ready to scan", connected: "Connected", disconnected: "Disconnected",
 };
+
+const ENGINE: Record<Engine, string> = { docker: "Docker", podman: "Podman" };
 
 export default function DockerDiscovery() {
   const [status, setStatus] = useState<Status>();
@@ -81,11 +86,12 @@ export default function DockerDiscovery() {
   return <section className="cluster discovery">
     <article className="card">
       <div className="job-heading">
-        <h2>Docker discovery</h2>
+        <h2>Container discovery</h2>
         {status && <span className="state-tag" data-state={status.phase === "connected" ? "healthy" : status.phase === "disconnected" ? "failed" : "draft"}>{PHASE[status.phase]}</span>}
       </div>
+      {status?.engine && <p className="sub">{ENGINE[status.engine]}{status.networks?.length ? " · " + status.networks.join(", ") : ""}</p>}
       {status?.issue && <p className="sub">{status.issue}</p>}
-      {status?.enabled === false && <p className="sub">Set <code>PINGHUB_DOCKER_DISCOVERY_HOST</code> to a local Docker endpoint and restart Pinghub.</p>}
+      {status?.enabled === false && <p className="sub">Set <code>PINGHUB_DISCOVERY_HOST</code> to a local engine socket and restart Pinghub.</p>}
       {status?.enabled && <form className="discovery-controls" onSubmit={preview}>
         <label><span>Entrypoint</span>
           <select aria-label="Entrypoint" value={selected?.name ?? ""} disabled={busy} onChange={e => { setEntryPoint(e.target.value); setReview(undefined); }}>
@@ -112,7 +118,7 @@ export default function DockerDiscovery() {
         const managed = route.managed || status?.managed.some(item => item.service === route.service);
         return <li key={route.service} className="discovery-route">
           <div><strong>{route.service}</strong><span className="mono">{route.hostname ?? "Invalid hostname"}</span></div>
-          <div><Ports ports={route.publishedPorts} />{route.containerPort ? <small>Container port {route.containerPort}</small> : null}</div>
+          <div><Targets route={route} />{route.containerPort ? <small>Container port {route.containerPort}</small> : null}</div>
           <div>{managed ? <span className="sub">Managed</span> :
             route.blocked ? <span className="sub">{route.blocked}</span> :
             <button type="button" className="btn ghost" disabled={busy || status?.phase === "disconnected"} aria-label={"Approve " + route.service} onClick={() => void authorize(route.service, "approve")}>Approve route</button>}
@@ -125,7 +131,7 @@ export default function DockerDiscovery() {
       <h2>Managed routes</h2>
       <ul className="discovery-list">{status.managed.map(route => <li key={route.service} className="discovery-route">
         <div><strong>{route.service}</strong><span className="mono">{route.hostname}</span><small>{route.entryPoint}</small></div>
-        <div><Ports ports={route.publishedPorts} />{route.warning && <small>{route.warning}</small>}</div>
+        <div><Targets route={route} />{route.warning && <small>{route.warning}</small>}</div>
         <button type="button" className="btn ghost" disabled={busy} aria-label={"Release management of " + route.service}
           onClick={() => void authorize(route.service, "release")}>Release management</button>
       </li>)}</ul>
@@ -133,6 +139,9 @@ export default function DockerDiscovery() {
   </section>;
 }
 
-function Ports({ ports }: { ports: number[] }) {
-  return <span className="mono">{ports.length ? ports.map(port => "127.0.0.1:" + port).join(", ") : "No active upstreams"}</span>;
+function Targets({ route }: { route: Route }) {
+  return <>
+    <small>{ENGINE[route.engine]} · {route.network ?? "Loopback"}</small>
+    <span className="mono">{route.targets.length ? route.targets.join(", ") : "No active upstreams"}</span>
+  </>;
 }

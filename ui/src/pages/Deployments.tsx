@@ -120,7 +120,7 @@ export function DeploymentsPage() {
       <div><h1>Deployments</h1><p className="lede">{managed ? "Managed engine · " + engineLabel(managed) : "Export Compose or connect a service."}</p></div>
       {discovery ? <IconButton icon="back" label="Catalog" onClick={() => showDiscovery(false)} /> :
         selected || spec ? <IconButton icon="back" label="Catalog" disabled={busy} onClick={overview} /> :
-        <button type="button" className="btn ghost" onClick={() => showDiscovery(true)}>Docker discovery</button>}
+        <button type="button" className="btn ghost" onClick={() => showDiscovery(true)}>Container discovery</button>}
     </header>
     {discovery ? <Suspense fallback={<p className="sub" role="status">Opening discovery…</p>}><DockerDiscovery /></Suspense> : <>
     {error && <p className="error" role="alert">{error}</p>}

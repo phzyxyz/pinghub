@@ -11,6 +11,7 @@ axum.workspace = true
 getrandom = "0.2"
 bytes.workspace = true
 http-body-util = "0.1"
+ipnet.workspace = true
 hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "tls12"] }
 hyper-util = { version = "0.1", features = ["client-legacy", "http1", "tokio"] }
 rustls = { version = "0.23", default-features = false, features = ["ring"] }
@@ -34,3 +35,6 @@ tokio.workspace = true
 tokio-stream = { version = "0.1", features = ["sync"] }
 tracing.workspace = true
 roxmltree = "0.20"
+
+[target.'cfg(unix)'.dependencies]
+hyper = { version = "1", features = ["client", "http1"] }

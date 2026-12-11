@@ -32,13 +32,13 @@ pub fn load_yaml(yaml: &str) -> Result<Config, Vec<ValidationError>> {
 pub fn validate(config: &Config) -> Vec<ValidationError> {
     let mut errors = Vec::new();
     if config.docker_discovery.len() > DOCKER_DISCOVERY_GROUPS {
-        errors.push(err("dockerDiscovery", "approve at most 32 Docker services"));
+        errors.push(err("dockerDiscovery", "approve at most 32 container services"));
     }
     for (name, approval) in &config.docker_discovery {
         let route = config.http.routers.get(&format!("docker-discovery-{name}"));
         if route.is_some_and(|route| route.access_policy != approval.access_policy) {
             errors.push(err(&format!("dockerDiscovery.{name}.accessPolicy"),
-                "keep the managed Docker route and its approval on the same access policy"));
+                "keep the managed container route and its approval on the same access policy"));
         }
         if route.is_none() {
             if let Some(policy) = &approval.access_policy {
@@ -47,12 +47,23 @@ pub fn validate(config: &Config) -> Vec<ValidationError> {
                 }
             }
         }
+        if let Some(network) = &approval.network {
+            if !crate::DiscoveryNetwork::valid_name(&network.name)
+                || !crate::DiscoveryNetwork::valid_id(&network.id)
+                || !approval.published_ports.is_empty()
+                || network.addresses.len() > DOCKER_DISCOVERY_REPLICAS
+                || network.addresses.iter().any(|ip| !crate::DiscoveryNetwork::private_address(*ip))
+                || network.addresses.windows(2).any(|pair| pair[0] >= pair[1])
+            {
+                errors.push(err(&format!("dockerDiscovery.{name}.network"), "invalid private bridge approval"));
+            }
+        }
         if !DockerApproval::valid_group(name) || !DockerApproval::valid_hostname(&approval.hostname)
             || !DockerApproval::valid_engine_id(&approval.engine_id) || approval.entry_point.is_empty()
             || approval.container_port == 0 || approval.published_ports.len() > DOCKER_DISCOVERY_REPLICAS
             || approval.published_ports.contains(&0) || approval.published_ports.windows(2).any(|pair| pair[0] >= pair[1])
         {
-            errors.push(err(&format!("dockerDiscovery.{name}"), "invalid Docker route approval"));
+            errors.push(err(&format!("dockerDiscovery.{name}"), "invalid container route approval"));
         }
     }
     if config.observe.max_in_flight == 0 {

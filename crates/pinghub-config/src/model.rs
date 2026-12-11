@@ -88,21 +88,78 @@ impl Default for Config {
 pub const DOCKER_DISCOVERY_GROUPS: usize = 32;
 pub const DOCKER_DISCOVERY_REPLICAS: usize = 16;
 
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum DiscoveryEngine {
+    #[default]
+    Docker,
+    Podman,
+}
+
+impl DiscoveryEngine {
+    fn is_docker(&self) -> bool {
+        *self == Self::Docker
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DiscoveryNetwork {
+    pub name: String,
+    pub id: String,
+    pub addresses: Vec<std::net::IpAddr>,
+}
+
+impl DiscoveryNetwork {
+    pub fn valid_name(name: &str) -> bool {
+        (1..=64).contains(&name.len())
+            && name.as_bytes()[0].is_ascii_alphanumeric()
+            && name.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"_.-".contains(&byte))
+            && !matches!(name, "bridge" | "podman" | "host" | "none" | "pasta" | "slirp4netns")
+    }
+
+    pub fn valid_id(id: &str) -> bool {
+        id.len() == 64 && id.bytes().all(|byte| byte.is_ascii_hexdigit())
+    }
+
+    pub fn private_address(address: std::net::IpAddr) -> bool {
+        match address {
+            std::net::IpAddr::V4(address) => address.is_private(),
+            std::net::IpAddr::V6(address) => address.is_unique_local(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct DockerApproval {
+    #[serde(default, skip_serializing_if = "DiscoveryEngine::is_docker")]
+    pub engine: DiscoveryEngine,
     pub engine_id: String,
     pub hostname: String,
     pub entry_point: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cert_resolver: Option<String>,
     pub container_port: u16,
+    #[serde(default)]
     pub published_ports: Vec<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network: Option<DiscoveryNetwork>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub access_policy: Option<crate::access::AccessPolicy>,
 }
 
 impl DockerApproval {
+    pub fn targets(&self) -> Vec<std::net::SocketAddr> {
+        use std::net::{Ipv4Addr, SocketAddr};
+        match &self.network {
+            Some(network) => network.addresses.iter()
+                .map(|ip| SocketAddr::new(*ip, self.container_port)).collect(),
+            None => self.published_ports.iter()
+                .map(|port| SocketAddr::from((Ipv4Addr::LOCALHOST, *port))).collect(),
+        }
+    }
+
     pub fn valid_group(name: &str) -> bool {
         (1..=32).contains(&name.len())
             && name.as_bytes()[0].is_ascii_lowercase()

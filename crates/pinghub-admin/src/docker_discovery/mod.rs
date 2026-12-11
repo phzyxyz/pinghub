@@ -1,4 +1,5 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -8,8 +9,8 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router as Api};
 use pinghub_config::{
-    Config, DockerApproval, LoadBalancer, Router, RouterTls, Service, UpstreamServer,
-    DOCKER_DISCOVERY_GROUPS,
+    Config, DiscoveryEngine, DiscoveryNetwork, DockerApproval, LoadBalancer, Router, RouterTls,
+    Service, UpstreamServer, DOCKER_DISCOVERY_GROUPS,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -18,14 +19,17 @@ use tokio::sync::Mutex;
 use crate::{commit_locked, msg, Admin};
 
 mod engine;
+#[cfg(unix)]
+mod socket;
 
 const REFRESH: Duration = Duration::from_secs(10);
 const MAX_BACKOFF: Duration = Duration::from_secs(60);
 const REVIEW_AGE: Duration = Duration::from_secs(60);
+const MAX_NETWORKS: usize = 8;
 
 pub(crate) struct Discovery {
-    endpoint: Option<String>,
-    invalid_endpoint: bool,
+    engine: Option<engine::Engine>,
+    issue: Option<&'static str>,
     operation: Mutex<()>,
     runtime: Mutex<Runtime>,
 }
@@ -42,47 +46,59 @@ struct Runtime {
 
 impl Discovery {
     pub(crate) fn from_env() -> Self {
-        let setting = std::env::var("PINGHUB_DOCKER_DISCOVERY_HOST")
+        let host = std::env::var("PINGHUB_DISCOVERY_HOST")
             .ok()
-            .filter(|value| !value.is_empty());
-        let invalid_endpoint = setting
-            .as_deref()
-            .is_some_and(|endpoint| !engine::local_endpoint(endpoint));
-        let endpoint = setting.filter(|_| !invalid_endpoint);
+            .or_else(|| std::env::var("PINGHUB_DOCKER_DISCOVERY_HOST").ok());
+        let kind = std::env::var("PINGHUB_DISCOVERY_ENGINE").ok();
+        let networks = std::env::var("PINGHUB_DISCOVERY_NETWORKS").ok();
+        let (engine, issue) = match settings(host, kind.as_deref(), networks.as_deref()) {
+            Ok(engine) => (engine, None),
+            Err(issue) => (None, Some(issue)),
+        };
         Self {
-            endpoint,
-            invalid_endpoint,
+            engine,
+            issue,
             operation: Mutex::new(()),
             runtime: Mutex::new(Runtime::default()),
         }
     }
 
     pub(crate) fn enabled(&self) -> bool {
-        self.endpoint.is_some()
+        self.engine.is_some()
+    }
+
+    pub(crate) fn diagnostic_title(&self) -> &'static str {
+        match self.engine.as_ref().map(|engine| engine.kind) {
+            Some(DiscoveryEngine::Podman) => "Podman connectivity",
+            _ => "Docker connectivity",
+        }
     }
 
     pub(crate) async fn diagnostic(&self) -> (&'static str, &'static str) {
-        let Some(endpoint) = &self.endpoint else {
-            return if self.invalid_endpoint {
-                ("warning", "The configured Docker endpoint is invalid.")
-            } else {
-                ("skipped", "Docker discovery is disabled.")
-            };
+        let Some(engine) = &self.engine else {
+            return self
+                .issue
+                .map_or(("skipped", "Container discovery is disabled."), |issue| {
+                    ("warning", issue)
+                });
         };
         let Ok(_operation) = self.operation.try_lock() else {
-            return ("skipped", "An inventory check is already in progress. Run again to check connectivity.");
+            return (
+                "skipped",
+                "An inventory check is already in progress. Run again to check connectivity.",
+            );
         };
-        match tokio::time::timeout(Duration::from_secs(3), engine::identity(endpoint)).await {
-            Ok(Ok(_)) => ("pass", "The configured Docker engine responded."),
-            _ => ("fail", "The configured Docker engine did not respond."),
+        match tokio::time::timeout(Duration::from_secs(3), engine.identity()).await {
+            Ok(Ok(_)) => ("pass", "The configured container engine responded."),
+            _ => ("fail", "The configured container engine did not respond."),
         }
     }
 
     async fn scan(&self) -> Result<Inventory, &'static str> {
-        let Some(endpoint) = &self.endpoint else {
-            return Err("Enable the local Docker discovery endpoint first.");
+        let Some(engine) = &self.engine else {
+            return Err("Enable a local container discovery endpoint first.");
         };
-        let scan = engine::inventory(endpoint).await;
+        let scan = engine.inventory().await;
         let mut runtime = self.runtime.lock().await;
         runtime.connected = Some(scan.is_ok());
         runtime.issue = scan.as_ref().err().copied();
@@ -93,8 +109,55 @@ impl Discovery {
     }
 }
 
+fn settings(
+    host: Option<String>,
+    kind: Option<&str>,
+    networks: Option<&str>,
+) -> Result<Option<engine::Engine>, &'static str> {
+    let kind = match kind.unwrap_or("docker") {
+        "docker" => DiscoveryEngine::Docker,
+        "podman" => DiscoveryEngine::Podman,
+        _ => return Err("Choose docker or podman for PINGHUB_DISCOVERY_ENGINE."),
+    };
+    let networks: BTreeSet<_> = networks
+        .filter(|value| !value.trim().is_empty())
+        .into_iter()
+        .flat_map(|value| value.split(','))
+        .map(|name| name.trim().to_owned())
+        .collect();
+    if networks.len() > MAX_NETWORKS
+        || networks
+            .iter()
+            .any(|name| !DiscoveryNetwork::valid_name(name))
+    {
+        return Err("Name up to eight custom bridges in PINGHUB_DISCOVERY_NETWORKS.");
+    }
+    let Some(endpoint) = host.filter(|value| !value.is_empty()) else {
+        return if networks.is_empty() {
+            Ok(None)
+        } else {
+            Err("Configure a local engine socket for private discovery.")
+        };
+    };
+    if !engine::local_endpoint(&endpoint) {
+        return Err("Configure a local Unix socket or Docker named pipe for container discovery.");
+    }
+    if (kind == DiscoveryEngine::Podman || !networks.is_empty())
+        && (!cfg!(unix) || engine::unix_socket(&endpoint).is_none())
+    {
+        return Err("Podman and private bridge discovery require a local Unix socket.");
+    }
+    Ok(Some(engine::Engine {
+        kind,
+        endpoint,
+        networks,
+    }))
+}
+
 struct Inventory {
+    kind: DiscoveryEngine,
     engine: String,
+    bridges: BTreeMap<String, engine::Bridge>,
     groups: BTreeMap<String, Group>,
     ignored: usize,
 }
@@ -103,7 +166,8 @@ struct Inventory {
 struct Group {
     hostname: Option<String>,
     container_port: Option<u16>,
-    members: Vec<(String, u16)>,
+    network: Option<String>,
+    members: Vec<(String, SocketAddr)>,
     blocked: Option<&'static str>,
 }
 
@@ -112,11 +176,23 @@ impl Group {
         self.blocked.get_or_insert(reason);
     }
 
+    fn targets(&self) -> Vec<SocketAddr> {
+        self.members
+            .iter()
+            .map(|(_, target)| *target)
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect()
+    }
+
     fn ports(&self) -> Vec<u16> {
-        let mut ports: Vec<_> = self.members.iter().map(|(_, port)| *port).collect();
-        ports.sort_unstable();
-        ports.dedup();
-        ports
+        if self.network.is_some() {
+            return Vec::new();
+        }
+        self.targets()
+            .into_iter()
+            .map(|target| target.port())
+            .collect()
     }
 }
 
@@ -132,7 +208,10 @@ struct Review {
     id: u64,
     created: Instant,
     listener: Listener,
+    version: u64,
+    kind: DiscoveryEngine,
     engine: String,
+    bridge_ids: BTreeMap<String, String>,
     groups: BTreeMap<String, Group>,
 }
 
@@ -156,6 +235,9 @@ struct Candidate<'a> {
     hostname: Option<&'a str>,
     container_port: Option<u16>,
     published_ports: Vec<u16>,
+    engine: DiscoveryEngine,
+    network: Option<&'a str>,
+    targets: Vec<SocketAddr>,
     blocked: Option<&'static str>,
     managed: bool,
 }
@@ -194,13 +276,15 @@ async fn status(State(state): State<Arc<Admin>>) -> Response {
             } else if !discovery.enabled() {
                 Some("Discovery is disabled. The last applied route is retained.")
             } else if runtime.connected == Some(false) {
-                Some("Docker is disconnected. The last applied route is retained.")
+                Some("The engine is disconnected. The last applied route is retained.")
             } else {
                 runtime.held.get(name).copied()
             };
             json!({
                 "service":name, "hostname":approval.hostname, "entryPoint":approval.entry_point,
                 "publishedPorts":approval.published_ports,"warning":warning,
+                "engine":approval.engine, "network":approval.network.as_ref().map(|network| &network.name),
+                "targets":approval.targets(),
             })
         })
         .collect();
@@ -210,13 +294,11 @@ async fn status(State(state): State<Arc<Admin>>) -> Response {
         (true, Some(true)) => "connected",
         (true, Some(false)) => "disconnected",
     };
-    let issue = if discovery.invalid_endpoint {
-        Some("Configure a local Unix socket or Windows named pipe for Docker discovery.")
-    } else {
-        runtime.issue
-    };
+    let issue = discovery.issue.or(runtime.issue);
     Json(json!({
         "enabled":discovery.enabled(), "phase":phase, "issue":issue, "managed":managed,
+        "engine":discovery.engine.as_ref().map(|engine| engine.kind),
+        "networks":discovery.engine.as_ref().map(|engine| &engine.networks),
         "entryPoints":entry_points, "certResolvers":config.certificates_resolvers.keys().collect::<Vec<_>>(),
     })).into_response()
 }
@@ -228,7 +310,7 @@ async fn preview(State(state): State<Arc<Admin>>, Json(listener): Json<Listener>
     let Ok(_guard) = state.docker_discovery.operation.try_lock() else {
         return busy();
     };
-    let inventory = match state.docker_discovery.scan().await {
+    let mut inventory = match state.docker_discovery.scan().await {
         Ok(found) => found,
         Err(reason) => return error(StatusCode::SERVICE_UNAVAILABLE, reason),
     };
@@ -236,6 +318,29 @@ async fn preview(State(state): State<Arc<Admin>>, Json(listener): Json<Listener>
     let config = &snapshot.config;
     if let Err(reason) = listener_ready(config, &listener) {
         return error(StatusCode::CONFLICT, reason);
+    }
+    let targets = inventory
+        .groups
+        .iter()
+        .filter(|(name, group)| {
+            group.network.is_some()
+                && review_blocker(config, &listener, &inventory, name, group).is_none()
+        })
+        .flat_map(|(_, group)| group.targets())
+        .collect::<Vec<_>>();
+    let unreachable = match engine::unreachable(targets).await {
+        Ok(failed) => failed,
+        Err(reason) => return error(StatusCode::SERVICE_UNAVAILABLE, reason),
+    };
+    for group in inventory.groups.values_mut() {
+        if group.network.is_some()
+            && group
+                .members
+                .iter()
+                .any(|(_, target)| unreachable.contains(target))
+        {
+            group.block("Pinghub cannot reach the private target. Check its bridge attachment and listening port.");
+        }
     }
     let mut runtime = state.docker_discovery.runtime.lock().await;
     runtime.next_review += 1;
@@ -250,6 +355,9 @@ async fn preview(State(state): State<Arc<Admin>>, Json(listener): Json<Listener>
                 hostname: group.hostname.as_deref(),
                 container_port: group.container_port,
                 published_ports: group.ports(),
+                engine: inventory.kind,
+                network: group.network.as_deref(),
+                targets: group.targets(),
                 blocked: review_blocker(config, &listener, &inventory, name, group),
                 managed,
             }
@@ -262,7 +370,14 @@ async fn preview(State(state): State<Arc<Admin>>, Json(listener): Json<Listener>
         id,
         created: Instant::now(),
         listener,
+        version: snapshot.version,
+        kind: inventory.kind,
         engine: inventory.engine,
+        bridge_ids: inventory
+            .bridges
+            .into_iter()
+            .map(|(name, bridge)| (name, bridge.id))
+            .collect(),
         groups: inventory.groups,
     });
     result
@@ -281,19 +396,30 @@ async fn approve(State(state): State<Arc<Admin>>, Json(choice): Json<Choice>) ->
             "The preview expired or changed. Preview the route again.",
         );
     };
+    if review.version != state.snapshot.load().version {
+        return error(
+            StatusCode::CONFLICT,
+            "Configuration changed. Preview the route again.",
+        );
+    }
     let inventory = match state.docker_discovery.scan().await {
         Ok(found) => found,
         Err(reason) => return error(StatusCode::SERVICE_UNAVAILABLE, reason),
     };
     let Some(group) = inventory.groups.get(&choice.service).filter(|group| {
-        review.engine == inventory.engine && review.groups.get(&choice.service) == Some(*group)
+        review.kind == inventory.kind
+            && review.engine == inventory.engine
+            && review.groups.get(&choice.service) == Some(*group)
+            && group.network.as_ref().is_none_or(|name| {
+                inventory.bridges.get(name).map(|bridge| &bridge.id) == review.bridge_ids.get(name)
+            })
     }) else {
         return error(
             StatusCode::CONFLICT,
-            "Docker changed since review. Preview the route again.",
+            "The engine inventory changed since review. Preview the route again.",
         );
     };
-    let ports = group.ports();
+    let targets = group.targets();
     {
         let config = &state.snapshot.load().config;
         if let Some(reason) =
@@ -302,7 +428,10 @@ async fn approve(State(state): State<Arc<Admin>>, Json(choice): Json<Choice>) ->
             return error(StatusCode::CONFLICT, reason);
         }
     }
-    if !engine::reachable(&ports).await {
+    if !engine::unreachable(targets.iter().copied())
+        .await
+        .is_ok_and(|failed| failed.is_empty())
+    {
         return error(
             StatusCode::CONFLICT,
             "An upstream is unreachable. Existing routes were retained.",
@@ -315,7 +444,14 @@ async fn approve(State(state): State<Arc<Admin>>, Json(choice): Json<Choice>) ->
             "The preview expired. Preview the route again.",
         );
     }
-    let mut config = state.snapshot.load().config.clone();
+    let snapshot = state.snapshot.load_full();
+    if review.version != snapshot.version {
+        return error(
+            StatusCode::CONFLICT,
+            "Configuration changed. Preview the route again.",
+        );
+    }
+    let mut config = snapshot.config.clone();
     if let Some(reason) = review_blocker(
         &config,
         &review.listener,
@@ -325,19 +461,34 @@ async fn approve(State(state): State<Arc<Admin>>, Json(choice): Json<Choice>) ->
     ) {
         return error(StatusCode::CONFLICT, reason);
     }
+    let network = match &group.network {
+        Some(name) => {
+            let Some(bridge) = inventory.bridges.get(name) else {
+                return error(StatusCode::CONFLICT, "The reviewed bridge is unavailable.");
+            };
+            Some(DiscoveryNetwork {
+                name: name.clone(),
+                id: bridge.id.clone(),
+                addresses: targets.iter().map(SocketAddr::ip).collect(),
+            })
+        }
+        None => None,
+    };
     let approval = DockerApproval {
+        engine: inventory.kind,
         engine_id: inventory.engine.clone(),
         hostname: group.hostname.clone().unwrap_or_default(),
         entry_point: review.listener.entry_point,
         cert_resolver: review.listener.cert_resolver,
         container_port: group.container_port.unwrap_or_default(),
-        published_ports: ports,
-        access_policy: config.docker_discovery.get(&choice.service).and_then(|approval| approval.access_policy.clone()),
+        published_ports: group.ports(),
+        network,
+        access_policy: None,
     };
     install(&mut config, &choice.service, approval);
     let result = commit_locked(&state, config).await;
     if result.status().is_success() {
-        return Json(json!({"message":"The approved Docker route is active."})).into_response();
+        return Json(json!({"message":"The approved container route is active."})).into_response();
     }
     result
 }
@@ -348,13 +499,13 @@ async fn release(State(state): State<Arc<Admin>>, Json(choice): Json<Release>) -
     if config.docker_discovery.remove(&choice.service).is_none() {
         return error(
             StatusCode::NOT_FOUND,
-            "No Docker approval exists for this service.",
+            "No discovery approval exists for this service.",
         );
     }
     let result = commit_locked(&state, config).await;
     if result.status().is_success() {
         return Json(
-            json!({"message":"Docker management released. The existing route was retained."}),
+            json!({"message":"Container management released. The existing route was retained."}),
         )
         .into_response();
     }
@@ -398,14 +549,15 @@ async fn update(state: &Arc<Admin>, inventory: Inventory) {
     let mut changes = Vec::new();
     drop(runtime);
     for (name, approval) in &snapshot.config.docker_discovery {
-        let desired = match next_ports(&snapshot.config, &inventory, name, approval) {
-            Ok(ports) => ports,
+        let desired = match next_targets(&snapshot.config, &inventory, name, approval) {
+            Ok(targets) => targets,
             Err(reason) => {
                 held.insert(name.clone(), reason);
                 continue;
             }
         };
-        if desired == approval.published_ports {
+        let previous = approval.targets();
+        if desired == previous {
             continue;
         }
         if desired.is_empty() && previously_absent.get(name) != Some(approval) {
@@ -419,9 +571,12 @@ async fn update(state: &Arc<Admin>, inventory: Inventory) {
         let fresh = desired
             .iter()
             .copied()
-            .filter(|port| !approval.published_ports.contains(port))
+            .filter(|target| !previous.contains(target))
             .collect::<Vec<_>>();
-        if !engine::reachable(&fresh).await {
+        if !engine::unreachable(fresh)
+            .await
+            .is_ok_and(|failed| failed.is_empty())
+        {
             held.insert(
                 name.clone(),
                 "A replacement upstream is unreachable. The last route was retained.",
@@ -434,11 +589,16 @@ async fn update(state: &Arc<Admin>, inventory: Inventory) {
         let _write = state.write.lock().await;
         let mut config = state.snapshot.load().config.clone();
         let mut applied = Vec::new();
-        for (name, mut approval, ports) in changes {
+        for (name, mut approval, targets) in changes {
             if config.docker_discovery.get(&name) == Some(&approval)
-                && next_ports(&config, &inventory, &name, &approval).is_ok_and(|next| next == ports)
+                && next_targets(&config, &inventory, &name, &approval)
+                    .is_ok_and(|next| next == targets)
             {
-                approval.published_ports = ports;
+                if let Some(network) = &mut approval.network {
+                    network.addresses = targets.iter().map(SocketAddr::ip).collect();
+                } else {
+                    approval.published_ports = targets.iter().map(SocketAddr::port).collect();
+                }
                 install(&mut config, &name, approval);
                 applied.push(name);
             }
@@ -457,14 +617,23 @@ async fn update(state: &Arc<Admin>, inventory: Inventory) {
     runtime.held = held;
 }
 
-fn next_ports(
+fn next_targets(
     config: &Config,
     inventory: &Inventory,
     name: &str,
     approval: &DockerApproval,
-) -> Result<Vec<u16>, &'static str> {
-    if approval.engine_id != inventory.engine {
-        return Err("The Docker engine identity changed. The last route was retained.");
+) -> Result<Vec<SocketAddr>, &'static str> {
+    if approval.engine != inventory.kind || approval.engine_id != inventory.engine {
+        return Err("The engine identity changed. The last route was retained.");
+    }
+    if let Some(network) = &approval.network {
+        if inventory
+            .bridges
+            .get(&network.name)
+            .is_none_or(|bridge| bridge.id != network.id)
+        {
+            return Err("The approved bridge is unavailable or its identity changed. The last route was retained.");
+        }
     }
     if !owns(config, name, approval) {
         return Err("The generated route was edited. Automatic changes are suspended.");
@@ -482,9 +651,10 @@ fn next_ports(
     }
     if group.hostname.as_ref() != Some(&approval.hostname)
         || group.container_port != Some(approval.container_port)
+        || group.network.as_ref() != approval.network.as_ref().map(|network| &network.name)
     {
         return Err(
-            "The approved hostname or container port changed. The last route was retained.",
+            "The approved hostname, container port, or network changed. The last route was retained.",
         );
     }
     if host_conflict(
@@ -495,7 +665,7 @@ fn next_ports(
     ) {
         return Err("Another route can match the hostname. The last route was retained.");
     }
-    Ok(group.ports())
+    Ok(group.targets())
 }
 
 fn review_blocker(
@@ -512,10 +682,10 @@ fn review_blocker(
         return Some(reason);
     }
     if config.docker_discovery.contains_key(name) {
-        return Some("This service already has a Docker approval.");
+        return Some("This service already has a discovery approval.");
     }
     if config.docker_discovery.len() >= DOCKER_DISCOVERY_GROUPS {
-        return Some("The maximum of 32 approved Docker services has been reached.");
+        return Some("The maximum of 32 approved container services has been reached.");
     }
     let object = object_name(name);
     if config.http.routers.contains_key(&object)
@@ -532,7 +702,7 @@ fn review_blocker(
         .iter()
         .any(|(other, item)| other != name && item.hostname.as_deref() == Some(host))
     {
-        return Some("Multiple Docker service groups claim this hostname.");
+        return Some("Multiple service groups claim this hostname.");
     }
     if host_conflict(config, host, &listener.entry_point, &object) {
         return Some("An existing route can match this hostname on the selected entrypoint.");
@@ -544,7 +714,7 @@ fn review_blocker(
         .values()
         .any(|approval| approval.hostname == host && approval.entry_point == listener.entry_point)
     {
-        return Some("Another Docker approval already reserves this hostname.");
+        return Some("Another discovery approval already reserves this hostname.");
     }
     None
 }
@@ -601,7 +771,7 @@ fn owns(config: &Config, name: &str, approval: &DockerApproval) -> bool {
     }
     let router = config.http.routers.get(&object);
     let service = config.http.services.get(&object);
-    if approval.published_ports.is_empty() {
+    if approval.targets().is_empty() {
         router.is_none() && service.is_none()
     } else {
         router == Some(&generated_router(&object, approval))
@@ -629,10 +799,10 @@ fn generated_router(object: &str, approval: &DockerApproval) -> Router {
 
 fn generated_service(approval: &DockerApproval) -> Service {
     let servers = approval
-        .published_ports
-        .iter()
-        .map(|port| UpstreamServer {
-            url: format!("http://127.0.0.1:{port}"),
+        .targets()
+        .into_iter()
+        .map(|address| UpstreamServer {
+            url: format!("http://{address}"),
             weight: 1,
         })
         .collect();
@@ -647,7 +817,7 @@ fn generated_service(approval: &DockerApproval) -> Service {
 
 fn install(config: &mut Config, name: &str, approval: DockerApproval) {
     let object = object_name(name);
-    if approval.published_ports.is_empty() {
+    if approval.targets().is_empty() {
         config.http.routers.remove(&object);
         config.http.services.remove(&object);
     } else {
@@ -666,7 +836,7 @@ fn install(config: &mut Config, name: &str, approval: DockerApproval) {
 fn busy() -> Response {
     error(
         StatusCode::CONFLICT,
-        "A Docker inventory check is already in progress. Try again shortly.",
+        "An engine inventory check is already in progress. Try again shortly.",
     )
 }
 
@@ -692,6 +862,8 @@ mod tests {
     fn approval() -> DockerApproval {
         DockerApproval {
             access_policy: None,
+            engine: DiscoveryEngine::Docker,
+            network: None,
             engine_id: "engine-one".into(),
             hostname: "site.test".into(),
             entry_point: "web".into(),
@@ -742,14 +914,16 @@ mod tests {
         install(&mut config, "site", approved.clone());
         let mut inventory = Inventory {
             engine: "engine-two".into(),
+            kind: DiscoveryEngine::Docker,
+            bridges: BTreeMap::new(),
             groups: BTreeMap::new(),
             ignored: 0,
         };
-        assert!(next_ports(&config, &inventory, "site", &approved).is_err());
+        assert!(next_targets(&config, &inventory, "site", &approved).is_err());
         inventory.engine = approved.engine_id.clone();
         assert_eq!(
-            next_ports(&config, &inventory, "site", &approved).unwrap(),
-            Vec::<u16>::new()
+            next_targets(&config, &inventory, "site", &approved).unwrap(),
+            Vec::<SocketAddr>::new()
         );
         config
             .http
@@ -757,8 +931,97 @@ mod tests {
             .get_mut("docker-discovery-site")
             .unwrap()
             .priority = Some(1);
-        assert!(next_ports(&config, &inventory, "site", &approved).is_err());
+        assert!(next_targets(&config, &inventory, "site", &approved).is_err());
         assert_eq!(config.docker_discovery["site"].published_ports, [41200]);
+    }
+
+    #[test]
+    fn private_routes_keep_their_ownership_and_survive_changed_or_missing_bridges() {
+        let mut config = config();
+        let network = DiscoveryNetwork {
+            name: "app-edge".into(),
+            id: "a".repeat(64),
+            addresses: vec!["10.89.0.2".parse().unwrap(), "fd89::2".parse().unwrap()],
+        };
+        let approved = DockerApproval {
+            engine: DiscoveryEngine::Podman,
+            access_policy: Some(pinghub_config::access::AccessPolicy::default()),
+            network: Some(network.clone()),
+            published_ports: Vec::new(),
+            ..approval()
+        };
+        install(&mut config, "site", approved.clone());
+        let saved = pinghub_config::load_yaml(&serde_yaml::to_string(&config).unwrap()).unwrap();
+        assert!(owns(&saved, "site", &approved));
+        assert!(saved.http.routers["docker-discovery-site"]
+            .access_policy
+            .is_some());
+        assert_eq!(
+            saved.http.services["docker-discovery-site"]
+                .load_balancer
+                .servers[1]
+                .url,
+            "http://[fd89::2]:8080"
+        );
+        let mut inventory = Inventory {
+            kind: DiscoveryEngine::Podman,
+            engine: approved.engine_id.clone(),
+            groups: BTreeMap::new(),
+            bridges: BTreeMap::new(),
+            ignored: 0,
+        };
+        assert!(next_targets(&config, &inventory, "site", &approved).is_err());
+        inventory.bridges.insert(
+            network.name,
+            engine::Bridge {
+                id: "b".repeat(64),
+                subnets: Vec::new(),
+            },
+        );
+        assert!(next_targets(&config, &inventory, "site", &approved).is_err());
+        inventory.bridges.get_mut("app-edge").unwrap().id = network.id;
+        assert!(next_targets(&config, &inventory, "site", &approved)
+            .unwrap()
+            .is_empty());
+        inventory.groups.insert(
+            "site".into(),
+            Group {
+                hostname: Some(approved.hostname.clone()),
+                container_port: Some(8080),
+                network: Some("app-edge".into()),
+                members: vec![("replacement".into(), "10.89.0.7:8080".parse().unwrap())],
+                blocked: None,
+            },
+        );
+        assert_eq!(
+            next_targets(&config, &inventory, "site", &approved).unwrap(),
+            ["10.89.0.7:8080".parse::<SocketAddr>().unwrap()]
+        );
+        inventory.kind = DiscoveryEngine::Docker;
+        assert!(next_targets(&config, &inventory, "site", &approved).is_err());
+        let legacy = pinghub_config::from_nginx(&pinghub_config::to_nginx(&config)).unwrap();
+        assert!(owns(&legacy, "site", &approved));
+        assert_eq!(legacy.docker_discovery, config.docker_discovery);
+    }
+
+    #[test]
+    fn local_engine_settings_require_an_explicit_socket_and_custom_networks() {
+        assert!(settings(None, None, None).unwrap().is_none());
+        assert!(settings(None, Some("podman"), Some("app-edge")).is_err());
+        assert!(settings(Some("tcp://127.0.0.1:2375".into()), None, None).is_err());
+        assert!(settings(Some("unix:///tmp/docker.sock".into()), None, Some("bridge")).is_err());
+        #[cfg(unix)]
+        {
+            let engine = settings(
+                Some("unix:///tmp/podman.sock".into()),
+                Some("podman"),
+                Some("app-a, app-b"),
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(engine.kind, DiscoveryEngine::Podman);
+            assert_eq!(engine.networks.len(), 2);
+        }
     }
 
     #[test]
