@@ -276,3 +276,63 @@ Use `PINGHUB_ACME_ROOT_CA` to supply a PEM trust root for a custom HTTPS ACME di
 Open **Operate → About & Diagnostics** to see the running Pinghub version, its locked Pingora version, and the host platform. **Run checks** reads active HTTP listener bindings and checks tunnel reachability, certificate expiry and renewal status, upstream reachability, free space on the data volume, and the configured Docker discovery endpoint. TCP reachability checks use up to 24 unique configured endpoints per category and report skipped targets. The certificate warning window is up to 14 days and is shorter for short-lived certificates. Application readiness and certificate trust use separate checks.
 
 Export the diagnostic report as JSON for sharing. It contains build information, status, and aggregate counts. The checks run on request and reuse the existing Docker discovery operation lock.
+
+## Per-route access policies
+
+Open **Routers**, select a saved route, and open **Access policy**. Enable JWTs,
+create named API keys, or enable both. Each request presents one credential.
+Preview shows the affected listener, route, upstream, scopes, callers, and
+credential changes. Apply uses the validated configuration revision and stages
+the change before publishing it. Revoking a key affects subsequent requests
+after Apply. Revoking the final key on a route without JWTs locks the route.
+Open streams can finish. Restoring a revision also restores the
+credentials configured in that revision.
+
+- **JWTs** use `Authorization: Bearer TOKEN`. Set the exact HTTPS issuer,
+  dedicated API audience, and HTTPS JWKS URL. Pinghub requires an RS256
+  signature, a matching key ID and token type, issuer, audience, subject, and
+  expiry. The token type defaults to `at+jwt`. Configure the type your provider
+  issues for this API and use an audience dedicated to access tokens. Required
+  scopes must appear in the token's space-delimited `scope` claim.
+- **API keys** use the `X-API-Key` header. Copy the generated key while it is
+  visible. Only its SHA-256 digest, name, and granted scopes are stored. Keys
+  are scoped to their route. Rotating a key replaces the named credential.
+  Generate a separate name for an overlap period, then revoke the previous key.
+- **Per-caller limits** are optional. JWT buckets use the verified issuer and
+  subject. API-key buckets use the configured name. Buckets are local to a
+  route and a Pinghub process. A successful Apply preserves the budget when
+  the route and limit settings stay the same. `429` replies include
+  `Retry-After`. Insights tracks authentication failures, missing scopes,
+  unavailable signing keys, and caller rate limits without caller labels.
+
+Protected routes use HTTPS, an HTTP entrypoint that redirects to HTTPS, or
+loopback for local use. Pinghub consumes the presented credentials before
+forwarding the request. Protected routes cannot attach shared response cache
+or mirror middleware. Routes outside the policy continue through their
+existing middleware. The existing IP and concurrency ceilings still apply to
+protected routes.
+
+New JWT settings are checked before Apply. The control plane refreshes signing
+keys approximately every minute, with a five-second fetch deadline. During a
+transient fetch failure it can use the last usable keys for up to 15 minutes
+from their last successful fetch. Requests requiring JWTs receive `503` while
+keys are unavailable. A valid JWKS response without any usable RS256 keys
+withdraws the cached keys immediately. Only the configured URL is fetched.
+Use `PINGHUB_JWKS_ROOT_CA` to point to a PEM trust root for a private issuer.
+
+YAML configures the same policy under `http.routers.<name>.accessPolicy`.
+Use the dashboard to edit the policy for a Docker-managed route. Its approval
+retains a copy so the same policy comes back with a temporarily absent service.
+
+```yaml
+accessPolicy:
+  jwt:
+    issuer: https://identity.example.com/realms/apps
+    audience: notes-api
+    jwksUrl: https://identity.example.com/realms/apps/protocol/openid-connect/certs
+    tokenType: at+jwt
+  requiredScopes: [notes.read]
+  callerLimit:
+    requestsPerSecond: 20
+    burst: 30
+```

@@ -265,10 +265,14 @@ pub enum ProtectionEvent {
     RequestBody,
     LoginLockout,
     SourceOverrideCapacity,
+    AccessUnauthorized,
+    AccessForbidden,
+    AccessKeysUnavailable,
+    AccessCallerLimit,
 }
 
 impl ProtectionEvent {
-    const ALL: [Self; 15] = [
+    const ALL: [Self; 19] = [
         Self::TcpCapacity,
         Self::QuicCapacity,
         Self::QuicRequests,
@@ -284,6 +288,10 @@ impl ProtectionEvent {
         Self::RequestBody,
         Self::LoginLockout,
         Self::SourceOverrideCapacity,
+        Self::AccessUnauthorized,
+        Self::AccessForbidden,
+        Self::AccessKeysUnavailable,
+        Self::AccessCallerLimit,
     ];
 
     fn as_str(self) -> &'static str {
@@ -303,6 +311,10 @@ impl ProtectionEvent {
             Self::RequestBody => "request_body",
             Self::LoginLockout => "login_lockout",
             Self::SourceOverrideCapacity => "source_override_capacity",
+            Self::AccessUnauthorized => "access_unauthorized",
+            Self::AccessForbidden => "access_forbidden",
+            Self::AccessKeysUnavailable => "access_keys_unavailable",
+            Self::AccessCallerLimit => "access_caller_limit",
         }
     }
 }

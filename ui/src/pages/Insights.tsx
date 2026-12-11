@@ -143,6 +143,10 @@ const PROTECTION_LABELS: Record<string, string> = {
   request_body: "Request body size",
   login_lockout: "Dashboard sign-in limit",
   source_override_capacity: "Shared source limit",
+  access_unauthorized: "Invalid route credentials",
+  access_forbidden: "Missing route scope",
+  access_keys_unavailable: "Signing keys unavailable",
+  access_caller_limit: "Caller rate limit",
 };
 
 function ProtectionSummary({ items }: { items: ProtectionCount[] }) {

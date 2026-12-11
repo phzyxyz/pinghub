@@ -32,6 +32,7 @@ const MigrationPage = lazy(() => import("./pages/Migration").then((page) => ({ d
 const DeploymentsPage = lazy(() => import("./pages/Deployments").then((page) => ({ default: page.DeploymentsPage })));
 const WorkloadsPage = lazy(() => import("./pages/Workloads").then((page) => ({ default: page.WorkloadsPage })));
 const DiagnosticsPage = lazy(() => import("./pages/Diagnostics"));
+const RouteAccess = lazy(() => import("./pages/RouteAccess"));
 
 const RUN = [
   ["overview", "System", "System instruments"],
@@ -362,6 +363,7 @@ function Routers({ view, setView }: { view: ConfigView | null; setView: (view: C
   const [selected, setSelected] = useState(names[0] ?? "");
   const [name, setName] = useState(selected);
   const [draft, setDraft] = useState<Router | null>(null);
+  const [accessOpen, setAccessOpen] = useState(false);
   const [error, setError] = useState("");
   useEffect(() => { if (!selected && names[0]) setSelected(names[0]); }, [names, selected]);
   useEffect(() => {
@@ -373,7 +375,7 @@ function Routers({ view, setView }: { view: ConfigView | null; setView: (view: C
   return (
     <div className="cluster">
     <ExplainBox entries={Object.keys(config.entryPoints)} />
-    <Editor title="Routers" lede="Match requests to upstream services." names={names} selected={selected} detail={config.http.routers[selected]?.rule} onSelect={setSelected} onCreate={() => { setSelected(""); setName("app"); setDraft(blank()); }}>
+    <Editor title="Routers" lede="Match requests to upstream services." names={names} selected={selected} detail={config.http.routers[selected]?.rule} onSelect={(route) => { setSelected(route); setAccessOpen(false); }} onCreate={() => { setSelected(""); setAccessOpen(false); setName("app"); setDraft(blank()); }}>
       {error && <p className="error" role="alert">{error}</p>}
       {draft && (
         <>
@@ -400,8 +402,12 @@ function Routers({ view, setView }: { view: ConfigView | null; setView: (view: C
           </label>
           <div className="row">
             <button className="btn" onClick={() => api.putRouter(name, draft).then((next) => { setView(next); setSelected(name); }).catch((reason: Error) => setError(reason.message))}>Save</button>
+            {selected && config.http.routers[selected] && <button className="btn" aria-expanded={accessOpen} onClick={() => setAccessOpen(!accessOpen)}>Access policy{config.http.routers[selected].accessPolicy ? " · On" : ""}</button>}
             {selected && <button className="btn danger" onClick={() => { if (window.confirm(`Delete router ${selected}?`)) api.deleteRouter(selected).then((next) => { setView(next); setSelected(Object.keys(next.config.http.routers)[0] ?? ""); }).catch((reason: Error) => setError(reason.message)); }}>Delete</button>}
           </div>
+          {accessOpen && view && config.http.routers[selected] && <Suspense fallback={<p role="status">Opening access policy…</p>}>
+            <RouteAccess key={selected} name={selected} version={view.version} initial={config.http.routers[selected].accessPolicy} onSave={setView} />
+          </Suspense>}
         </>
       )}
     </Editor>

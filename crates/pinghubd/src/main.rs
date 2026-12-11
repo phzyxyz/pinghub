@@ -645,18 +645,11 @@ struct AdminTask {
 #[async_trait]
 impl BackgroundService for AdminTask {
     async fn start(&self, mut shutdown: ShutdownWatch) {
-        let admin = self.admin.clone();
-        serve_admin(admin, async move {
-            loop {
-                if shutdown.changed().await.is_err() {
-                    break;
-                }
-                if *shutdown.borrow() {
-                    break;
-                }
-            }
-        })
-        .await;
+        let keys = pinghub_admin::watch_access_keys(self.admin.clone(), shutdown.clone());
+        let serve = serve_admin(self.admin.clone(), async move {
+            let _ = shutdown.wait_for(|stopped| *stopped).await;
+        });
+        tokio::join!(keys, serve);
     }
 }
 

@@ -557,6 +557,10 @@ fn emit_server(entries: &BTreeMap<String, EntryPoint>, routers: &[(String, Route
             None => (String::new(), "/".into()),
         };
         out.push_str(&format!("\n    location {modifier}{} {{\n        pinghub_router {};\n", q(&path), q(name)));
+        if let Some(policy) = &router.access_policy {
+            let encoded = serde_json::to_string(policy).expect("serializable access policy");
+            out.push_str(&format!("        pinghub_access_policy {};\n", q(&encoded)));
+        }
         if let Some(priority) = router.priority {
             out.push_str(&format!("        pinghub_priority {priority};\n"));
         }
@@ -817,6 +821,7 @@ fn apply_location(config: &mut Config, entries: &[String], names: &[String], res
         _ => return Err("location needs a path".into()),
     };
     let mut router_name = None;
+    let mut access_policy = None;
     let mut rule = None;
     let mut priority = None;
     let mut middlewares = Vec::new();
@@ -825,6 +830,10 @@ fn apply_location(config: &mut Config, entries: &[String], names: &[String], res
     for node in body {
         match node {
             Node::Dir { name, args } if name == "pinghub_router" => router_name = Some(one(args, "pinghub_router")?),
+            Node::Dir { name, args } if name == "pinghub_access_policy" => {
+                access_policy = Some(serde_json::from_str(&one(args, "pinghub_access_policy")?)
+                    .map_err(|_| "invalid pinghub_access_policy")?);
+            }
             Node::Dir { name, args } if name == "pinghub_rule" => rule = Some(one(args, "pinghub_rule")?),
             Node::Dir { name, args } if name == "pinghub_priority" => priority = Some(one(args, "pinghub_priority")?.parse().map_err(|_| "priority must be a number".to_string())?),
             Node::Dir { name, args } if name == "pinghub_middleware" => middlewares.extend(args.clone()),
@@ -879,7 +888,7 @@ fn apply_location(config: &mut Config, entries: &[String], names: &[String], res
     let tls = if entries.iter().any(|name| config.entry_points.get(name).is_some_and(|entry| entry.http.tls.is_some())) || resolver.is_some() {
         Some(RouterTls { cert_resolver: resolver })
     } else { None };
-    config.http.routers.insert(name, Router { rule, entry_points: entries.to_vec(), middlewares, service, priority, tls });
+    config.http.routers.insert(name, Router { rule, entry_points: entries.to_vec(), middlewares, service, access_policy, priority, tls });
     Ok(())
 }
 
@@ -1234,6 +1243,7 @@ mod tests {
         }});
         config.http.middlewares.insert("gate".into(), Middleware::BasicAuth { basic_auth: BasicAuth { users: vec!["ada:***".into()] } });
         config.http.routers.insert("app".into(), Router {
+            access_policy: None,
             rule: "Host(`localhost`) && PathPrefix(`/`)".into(),
             entry_points: vec!["websecure".into()],
             middlewares: vec!["gate".into()],

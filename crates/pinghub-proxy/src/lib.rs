@@ -638,6 +638,32 @@ impl ProxyHttp for Hub {
             return answer_static(session, 404, &[], b"no route", &ctx.request_id).await.map(|_| true);
         };
         ctx.router = Arc::clone(&router.name);
+        if let Some(policy) = &router.access_policy {
+            use pinghub_config::access::Rejection;
+            use pinghub_observe::ProtectionEvent;
+            if let Err(reason) = policy.authorize(&session.as_downstream().req_header().headers) {
+                let (status, event, header, body): (_, _, _, &'static [u8]) = match reason {
+                    Rejection::Unauthorized => (401, ProtectionEvent::AccessUnauthorized,
+                        Some(("www-authenticate", "Bearer")), b"authentication required"),
+                    Rejection::Forbidden => (403, ProtectionEvent::AccessForbidden, None, b"insufficient scope"),
+                    Rejection::KeysUnavailable => (503, ProtectionEvent::AccessKeysUnavailable,
+                        Some(("retry-after", "60")), b"signing keys are unavailable"),
+                    Rejection::RateLimited(seconds) => {
+                        self.metrics.record_scoped_protection(ProtectionEvent::AccessCallerLimit, ctx.router.clone());
+                        return answer_static(session, 429,
+                            &[("cache-control", "no-store"), ("retry-after", &seconds.to_string())],
+                            b"caller rate limit exceeded", &ctx.request_id).await.map(|_| true);
+                    }
+                };
+                self.metrics.record_scoped_protection(event, ctx.router.clone());
+                let mut headers = vec![("cache-control", "no-store")];
+                headers.extend(header.filter(|_| status != 401 || policy.jwt.is_some()));
+                return answer_static(session, status, &headers, body, &ctx.request_id).await.map(|_| true);
+            }
+            let downstream = session.as_downstream_mut().req_header_mut();
+            downstream.remove_header("authorization");
+            downstream.remove_header("x-api-key");
+        }
         match capped_body_limit(ctx.body_limit, route_body_limit(router.middlewares.iter().map(|(_, item)| item)), ctx.sized_in, ctx.bytes_in) {
             Ok(limit) => ctx.body_limit = limit,
             Err(()) => {

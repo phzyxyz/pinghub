@@ -1,0 +1,78 @@
+.route-access {
+  border-block-start: 1px solid var(--line);
+  padding-block-start: 12px;
+  min-width: 0;
+}
+
+.route-access-fields {
+  padding: 0;
+  border: 0;
+  margin: 0 0 12px;
+  min-inline-size: 0;
+}
+
+.route-access label.route-access-toggle {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  width: fit-content;
+}
+
+.route-access-toggle input {
+  width: auto;
+  margin: 0;
+}
+
+.route-access-keys,
+.route-access-review {
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 10px 12px;
+  margin: 0 0 12px;
+  min-inline-size: 0;
+}
+
+.route-access-keys legend {
+  padding-inline: 5px;
+  color: var(--muted);
+}
+
+.route-access-key {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 12px;
+  border-block-end: 1px solid var(--line);
+  padding-block: 6px;
+  overflow-wrap: anywhere;
+}
+
+.route-access-key small {
+  display: block;
+  color: var(--muted);
+}
+
+.route-access-reveal {
+  margin-block-start: 10px;
+}
+
+.route-access-review h3 {
+  margin: 0 0 8px;
+}
+
+.route-access-review dl {
+  display: grid;
+  grid-template-columns: minmax(100px, max-content) minmax(0, 1fr);
+  gap: 3px 12px;
+  margin: 0;
+}
+
+.route-access-review dt {
+  color: var(--muted);
+}
+
+.route-access-review dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+}

@@ -27,6 +27,8 @@ use pinghub_supervisor::Supervisor;
 use rust_embed::RustEmbed;
 use serde::{Deserialize, Serialize};
 
+mod access;
+pub use access::watch_keys as watch_access_keys;
 mod cicd;
 mod deployment;
 mod directories;
@@ -83,6 +85,7 @@ pub struct Admin {
     workloads: tokio::sync::Mutex<workload::Sampling>,
     docker_discovery: docker_discovery::Discovery,
     diagnostic_run: tokio::sync::Mutex<()>,
+    access_preview: tokio::sync::Mutex<()>,
     log_readers: Arc<tokio::sync::Semaphore>,
     insights: tokio::sync::Mutex<HashMap<(bool, bool), (Instant, Arc<serde_json::Value>)>>,
     sessions: Mutex<HashMap<String, Instant>>,
@@ -133,6 +136,7 @@ impl Admin {
             workloads: tokio::sync::Mutex::new(workload::Sampling::default()),
             docker_discovery: docker_discovery::Discovery::from_env(),
             diagnostic_run: tokio::sync::Mutex::new(()),
+            access_preview: tokio::sync::Mutex::new(()),
             log_readers: Arc::new(tokio::sync::Semaphore::new(2)),
             insights: tokio::sync::Mutex::new(HashMap::new()),
             sessions: Mutex::new(HashMap::new()),
@@ -262,6 +266,8 @@ fn router(state: Arc<Admin>) -> Router {
         .route("/api/history", get(history_list))
         .route("/api/history/{id}/restore", post(history_restore))
         .route("/api/routers/{name}", put(put_router).delete(delete_router))
+        .route("/api/routers/{name}/access-policy", put(access::apply))
+        .route("/api/routers/{name}/access-policy/preview", post(access::preview))
         .route("/api/services/{name}", put(put_service).delete(delete_service))
         .route("/api/middlewares/{name}", put(put_middleware).delete(delete_middleware))
         .route("/api/middlewares/{name}/purge", post(purge_middleware))
@@ -575,8 +581,11 @@ async fn history_restore(State(state): State<Arc<Admin>>, Path(id): Path<u64>) -
     commit(&state, config).await
 }
 
-async fn put_router(State(state): State<Arc<Admin>>, Path(name): Path<String>, Json(body): Json<RouteSpec>) -> Response {
+async fn put_router(State(state): State<Arc<Admin>>, Path(name): Path<String>, Json(mut body): Json<RouteSpec>) -> Response {
     mutate(&state, |config| {
+        if let Some(existing) = config.http.routers.get(&name) {
+            body.access_policy.clone_from(&existing.access_policy);
+        }
         config.http.routers.insert(name, body);
     })
     .await
@@ -828,10 +837,12 @@ async fn commit_locked(state: &Arc<Admin>, config: Config) -> Response {
         Err(CheckError::Yaml(error)) => return (StatusCode::UNPROCESSABLE_ENTITY, Json(msg(error))).into_response(),
         Err(CheckError::Invalid(errors)) => return errors_response(errors),
     };
-    let previous = state.snapshot.load();
+    let previous = state.snapshot.load_full();
     let audit = protection::audit(&previous.config, &config, &state.user);
     let compiled = pinghub_config::compile_next(&config, version, &previous);
-    drop(previous);
+    if let Err(error) = access::warm_new(&previous, &compiled).await {
+        return (StatusCode::UNPROCESSABLE_ENTITY, Json(msg(error))).into_response();
+    }
     let install = match &state.stage_listeners {
         Some(stage) => match stage(&compiled) {
             Ok(install) => Some(install),

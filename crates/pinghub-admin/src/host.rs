@@ -349,7 +349,9 @@ pub(crate) async fn attach(state: &Arc<Admin>, name: &str, host: &str, upstream:
         },
         weighted: None,
     });
+    let access_policy = config.http.routers.get(name).and_then(|route| route.access_policy.clone());
     config.http.routers.insert(name.to_string(), RouteSpec {
+        access_policy,
         rule, entry_points: vec![entry_name.clone()], middlewares: Vec::new(),
         service: name.to_string(), priority: Some(200), tls,
     });

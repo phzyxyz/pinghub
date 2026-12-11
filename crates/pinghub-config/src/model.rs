@@ -98,6 +98,8 @@ pub struct DockerApproval {
     pub cert_resolver: Option<String>,
     pub container_port: u16,
     pub published_ports: Vec<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access_policy: Option<crate::access::AccessPolicy>,
 }
 
 impl DockerApproval {
@@ -431,6 +433,8 @@ pub struct Router {
     #[serde(default)]
     pub middlewares: Vec<String>,
     pub service: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access_policy: Option<crate::access::AccessPolicy>,
     #[serde(default)]
     pub priority: Option<i64>,
     #[serde(default)]

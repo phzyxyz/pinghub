@@ -63,6 +63,7 @@ pub struct CompiledRouter {
     pub priority: i64,
     pub service: Arc<str>,
     pub middlewares: Vec<(String, Middleware)>,
+    pub access_policy: Option<crate::access::CompiledAccessPolicy>,
     pub cert_resolver: Option<String>,
     pub certificate_names: Vec<String>,
     pub retries: u32,
@@ -154,15 +155,20 @@ fn tls_slot(url: &str, tls: &crate::UpstreamTls) -> String {
 
 /// `config` must already have passed [`crate::validate`].
 pub fn compile(config: &Config, version: u64) -> CompiledSnapshot {
-    compile_with_registry(config, version, Arc::new(OverrideRegistry::default()))
+    compile_with_registry(config, version, Arc::new(OverrideRegistry::default()), None)
 }
 
 /// Preserve live override budgets across Apply and history restore.
 pub fn compile_next(config: &Config, version: u64, previous: &CompiledSnapshot) -> CompiledSnapshot {
-    compile_with_registry(config, version, Arc::clone(&previous.override_registry))
+    compile_with_registry(config, version, Arc::clone(&previous.override_registry), Some(previous))
 }
 
-fn compile_with_registry(config: &Config, version: u64, override_registry: Arc<OverrideRegistry>) -> CompiledSnapshot {
+fn compile_with_registry(
+    config: &Config, version: u64, override_registry: Arc<OverrideRegistry>, previous: Option<&CompiledSnapshot>,
+) -> CompiledSnapshot {
+    let previous_policies = previous.into_iter().flat_map(|snapshot| &snapshot.routers)
+        .filter_map(|router| Some((router.name.as_ref(), router.access_policy.as_ref()?)))
+        .collect::<HashMap<_, _>>();
     let rate_overrides: BTreeMap<_, _> = config.http.middlewares.iter().filter_map(|(name, middleware)| {
         let Middleware::RateLimit { rate_limit } = middleware else { return None };
         if rate_limit.source_overrides.is_empty() {
@@ -359,6 +365,9 @@ fn compile_with_registry(config: &Config, version: u64, override_registry: Arc<O
                 .map(|item| Arc::clone(&item.name))
                 .unwrap_or_else(|| Arc::from(router.service.as_str())),
             middlewares,
+            access_policy: router.access_policy.as_ref().map(|policy| {
+                crate::access::CompiledAccessPolicy::new(policy, previous_policies.get(name.as_str()).copied())
+            }),
             has_rate_overrides,
             cert_resolver,
             retries: retries.unwrap_or(service_retries),
@@ -624,6 +633,7 @@ http:
         config.http.routers.insert(
             "web".into(),
             Router {
+                access_policy: None,
                 rule: "Host(`localhost`)".into(),
                 entry_points: Vec::new(),
                 middlewares: Vec::new(),
@@ -693,6 +703,7 @@ http:
         config.http.services.insert("app".into(), Service { load_balancer: LoadBalancer::default(), weighted: None });
         config.http.middlewares.insert("zip".into(), Middleware::Compress { compress: CompressMw {} });
         config.http.routers.insert("web".into(), Router {
+            access_policy: None,
             rule: "Host(`localhost`)".into(),
             entry_points: Vec::new(),
             middlewares: vec!["zip".into()],
@@ -756,6 +767,7 @@ http:
             },
         );
         config.http.routers.insert("web".into(), Router {
+            access_policy: None,
             rule: "Host(`localhost`)".into(),
             entry_points: Vec::new(),
             middlewares: vec!["allow".into()],
@@ -778,6 +790,7 @@ http:
         config.http.services.insert("app".into(), Service { load_balancer: LoadBalancer::default(), weighted: None });
         config.http.middlewares.insert("hot".into(), Middleware::ResponseCache { response_cache: ResponseCache::default() });
         config.http.routers.insert("web".into(), Router {
+            access_policy: None,
             rule: "Host(`localhost`)".into(),
             entry_points: Vec::new(),
             middlewares: vec!["hot".into()],

@@ -104,6 +104,7 @@ fn route(
     config.http.routers.insert(
         key.clone(),
         Router {
+            access_policy: None,
             rule,
             entry_points: vec![entry],
             middlewares: vec![],

@@ -125,4 +125,4 @@ Host ports default to `80`, `443`, and `127.0.0.1:9080`. Set `PINGHUB_HTTP_PORT`
 
 ## Later
 
-Later gateway features include on-demand TLS, Kubernetes discovery, JWT, OIDC, WAF, and shared rate limits.
+Routers can require JWTs, named API keys, and per-caller rate limits. See [Per-route access policies](docs/operations.md#per-route-access-policies). Later gateway features include on-demand TLS, Kubernetes discovery, OIDC browser sign-in, WAF, and shared rate limits.

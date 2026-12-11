@@ -35,6 +35,18 @@ pub fn validate(config: &Config) -> Vec<ValidationError> {
         errors.push(err("dockerDiscovery", "approve at most 32 Docker services"));
     }
     for (name, approval) in &config.docker_discovery {
+        let route = config.http.routers.get(&format!("docker-discovery-{name}"));
+        if route.is_some_and(|route| route.access_policy != approval.access_policy) {
+            errors.push(err(&format!("dockerDiscovery.{name}.accessPolicy"),
+                "keep the managed Docker route and its approval on the same access policy"));
+        }
+        if route.is_none() {
+            if let Some(policy) = &approval.access_policy {
+                for (field, message) in policy.validate() {
+                    errors.push(err(&format!("dockerDiscovery.{name}.accessPolicy.{field}"), message));
+                }
+            }
+        }
         if !DockerApproval::valid_group(name) || !DockerApproval::valid_hostname(&approval.hostname)
             || !DockerApproval::valid_engine_id(&approval.engine_id) || approval.entry_point.is_empty()
             || approval.container_port == 0 || approval.published_ports.len() > DOCKER_DISCOVERY_REPLICAS
@@ -292,8 +304,17 @@ pub fn validate(config: &Config) -> Vec<ValidationError> {
         validate_middleware(name, middleware, &config.http.middlewares, &mut errors, &mut Vec::new());
     }
 
+    if config.http.routers.values().filter(|router| router.access_policy.is_some()).count() > 32 {
+        errors.push(err("http.routers", "configure access policies on at most 32 routes"));
+    }
     for (name, router) in &config.http.routers {
         let path = format!("http.routers.{name}");
+        if let Some(policy) = &router.access_policy {
+            for (field, message) in policy.validate() {
+                errors.push(err(&format!("{path}.accessPolicy.{field}"), message));
+            }
+            crate::access::validate_route(config, router, &path, &mut errors);
+        }
         if pinghub_match::parse(&router.rule).is_err() {
             errors.push(err(
                 &format!("{path}.rule"),

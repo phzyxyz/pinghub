@@ -332,6 +332,7 @@ async fn approve(State(state): State<Arc<Admin>>, Json(choice): Json<Choice>) ->
         cert_resolver: review.listener.cert_resolver,
         container_port: group.container_port.unwrap_or_default(),
         published_ports: ports,
+        access_policy: config.docker_discovery.get(&choice.service).and_then(|approval| approval.access_policy.clone()),
     };
     install(&mut config, &choice.service, approval);
     let result = commit_locked(&state, config).await;
@@ -608,12 +609,13 @@ fn owns(config: &Config, name: &str, approval: &DockerApproval) -> bool {
     }
 }
 
-fn object_name(name: &str) -> String {
+pub(crate) fn object_name(name: &str) -> String {
     format!("docker-discovery-{name}")
 }
 
 fn generated_router(object: &str, approval: &DockerApproval) -> Router {
     Router {
+        access_policy: approval.access_policy.clone(),
         rule: format!("Host(`{}`) && PathPrefix(`/`)", approval.hostname),
         entry_points: vec![approval.entry_point.clone()],
         service: object.to_owned(),
@@ -689,6 +691,7 @@ mod tests {
 
     fn approval() -> DockerApproval {
         DockerApproval {
+            access_policy: None,
             engine_id: "engine-one".into(),
             hostname: "site.test".into(),
             entry_point: "web".into(),

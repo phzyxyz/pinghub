@@ -93,6 +93,41 @@ export interface EntryPoint {
   proxyProtocol?: { trusted: string[] } | null;
 }
 
+export interface JwtAccess {
+  issuer: string;
+  audience: string;
+  jwksUrl: string;
+  tokenType: string;
+}
+
+export interface RouteAccessPolicy {
+  jwt?: JwtAccess;
+  apiKeys?: Record<string, { sha256: string; scopes: string[] }>;
+  requiredScopes?: string[];
+  callerLimit?: { requestsPerSecond: number; burst: number };
+}
+
+export interface RouteAccessDraft {
+  version: number;
+  policy: RouteAccessPolicy | null;
+}
+
+export interface RouteAccessPreview {
+  version: number;
+  route: string;
+  rule: string;
+  service: string;
+  listeners: string[];
+  otherRoutes: string[];
+  enabled: boolean;
+  jwt: Omit<JwtAccess, "jwksUrl"> | null;
+  signingKeysReady: boolean | null;
+  keys: string[];
+  changedKeys: string[];
+  requiredScopes: string[];
+  callerLimit: RouteAccessPolicy["callerLimit"] | null;
+}
+
 export interface Router {
   rule: string;
   entryPoints: string[];
@@ -100,6 +135,7 @@ export interface Router {
   service: string;
   priority?: number | null;
   tls?: { certResolver?: string | null } | null;
+  accessPolicy?: RouteAccessPolicy;
 }
 
 export interface Server {
@@ -241,6 +277,10 @@ export const api = {
     send<OverrideStatsPage>(`/api/protection/overrides?offset=${offset}`, { signal }),
   history: () => send<HistoryItem[]>("/api/history"),
   restore: (id: number) => send<ConfigView>(`/api/history/${id}/restore`, { method: "POST" }),
+  previewRouteAccess: (name: string, body: RouteAccessDraft) => send<RouteAccessPreview>(
+    `/api/routers/${encodeURIComponent(name)}/access-policy/preview`, { method: "POST", body: JSON.stringify(body) }),
+  applyRouteAccess: (name: string, body: RouteAccessDraft) => send<ConfigView>(
+    `/api/routers/${encodeURIComponent(name)}/access-policy`, { method: "PUT", body: JSON.stringify(body) }),
   putRouter: (name: string, body: Router) => send<ConfigView>(`/api/routers/${encodeURIComponent(name)}`, { method: "PUT", body: JSON.stringify(body) }),
   deleteRouter: (name: string) => send<ConfigView>(`/api/routers/${encodeURIComponent(name)}`, { method: "DELETE" }),
   putService: (name: string, body: Service) => send<ConfigView>(`/api/services/${encodeURIComponent(name)}`, { method: "PUT", body: JSON.stringify(body) }),

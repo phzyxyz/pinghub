@@ -1,5 +1,6 @@
 //! File configuration: Traefik's nouns, Caddy's defaults.
 
+pub mod access;
 mod compile;
 mod history;
 mod model;
@@ -200,6 +201,7 @@ trafficProtection:
         let mut next = current.clone();
         next.http.services.get_mut("app").unwrap().load_balancer.response_timeout = "5s".into();
         next.http.routers.insert("web".into(), Router {
+            access_policy: None,
             rule: "Host(`localhost`)".into(),
             entry_points: vec!["web".into()],
             middlewares: Vec::new(),
