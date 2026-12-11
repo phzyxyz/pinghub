@@ -1,8 +1,10 @@
 import { Icon, IconButton } from "../icons";
-import { useState, type FormEvent } from "react";
+import { lazy, Suspense, useState, type FormEvent } from "react";
 import { send } from "../api";
 import { useLive } from "../live";
 import { download, JobTimeline } from "./Migration";
+
+const DockerDiscovery = lazy(() => import("./DockerDiscovery"));
 
 type Engine = "docker" | "podman";
 const GROUPS = { ai: "AI services", apps: "Application templates", data: "Databases and queues", sites: "Static sites" } as const;
@@ -35,6 +37,7 @@ export function DeploymentsPage() {
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const [showBundle, setShowBundle] = useState(false);
+  const [discovery, showDiscovery] = useState(false);
 
   const recipe = selected?.template || index?.catalog.find((item) => item.id === spec?.recipe);
   const managed = index?.executionEngine;
@@ -52,7 +55,7 @@ export function DeploymentsPage() {
     } catch (failure) {
       if (!signal.aborted) setError((failure as Error).message);
     }
-  }, !spec, selected?.name);
+  }, !spec && !discovery, selected?.name);
 
   function choose(item: Recipe) {
     setError("");
@@ -115,8 +118,11 @@ export function DeploymentsPage() {
   return <>
     <header className="top">
       <div><h1>Deployments</h1><p className="lede">{managed ? "Managed engine · " + engineLabel(managed) : "Export Compose or connect a service."}</p></div>
-      {(selected || spec) && <IconButton icon="back" label="Catalog" disabled={busy} onClick={overview} />}
+      {discovery ? <IconButton icon="back" label="Catalog" onClick={() => showDiscovery(false)} /> :
+        selected || spec ? <IconButton icon="back" label="Catalog" disabled={busy} onClick={overview} /> :
+        <button type="button" className="btn ghost" onClick={() => showDiscovery(true)}>Docker discovery</button>}
     </header>
+    {discovery ? <Suspense fallback={<p className="sub" role="status">Opening discovery…</p>}><DockerDiscovery /></Suspense> : <>
     {error && <p className="error" role="alert">{error}</p>}
     {spec && recipe ? <form className="card job-form" onSubmit={save}>
       <div className="job-heading">
@@ -217,6 +223,7 @@ export function DeploymentsPage() {
           </button>)}</div>
         </section>)}
       </div>}
+    </>}
     </>}
   </>;
 }

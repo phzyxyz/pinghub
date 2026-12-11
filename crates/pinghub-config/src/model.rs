@@ -27,6 +27,8 @@ pub struct Config {
     pub observe: ObserveConfig,
     #[serde(default, skip_serializing_if = "TrafficProtection::is_empty")]
     pub traffic_protection: TrafficProtection,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub docker_discovery: BTreeMap<String, DockerApproval>,
 }
 
 impl Default for Config {
@@ -78,7 +80,43 @@ impl Default for Config {
             trusted_proxies: Vec::new(),
             observe: ObserveConfig::default(),
             traffic_protection: TrafficProtection::default(),
+            docker_discovery: BTreeMap::new(),
         }
+    }
+}
+
+pub const DOCKER_DISCOVERY_GROUPS: usize = 32;
+pub const DOCKER_DISCOVERY_REPLICAS: usize = 16;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DockerApproval {
+    pub engine_id: String,
+    pub hostname: String,
+    pub entry_point: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cert_resolver: Option<String>,
+    pub container_port: u16,
+    pub published_ports: Vec<u16>,
+}
+
+impl DockerApproval {
+    pub fn valid_group(name: &str) -> bool {
+        (1..=32).contains(&name.len())
+            && name.as_bytes()[0].is_ascii_lowercase()
+            && name.bytes().all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+            && !name.ends_with('-')
+    }
+
+    pub fn valid_hostname(host: &str) -> bool {
+        (1..=253).contains(&host.len()) && host.split('.').all(|part| {
+            (1..=63).contains(&part.len()) && !part.starts_with('-') && !part.ends_with('-')
+                && part.bytes().all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+        })
+    }
+
+    pub fn valid_engine_id(id: &str) -> bool {
+        (1..=96).contains(&id.len()) && id.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b':')
     }
 }
 

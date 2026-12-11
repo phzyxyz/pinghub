@@ -39,6 +39,7 @@ mod protection;
 mod workload;
 mod workload_exporter;
 mod workload_logs;
+mod docker_discovery;
 use sha2::Digest;
 use subtle::ConstantTimeEq;
 use tokio_stream::wrappers::BroadcastStream;
@@ -79,6 +80,7 @@ pub struct Admin {
     deployment: tokio::sync::Mutex<()>,
     dashboard: tokio::sync::Mutex<Option<(Instant, Arc<Dash>)>>,
     workloads: tokio::sync::Mutex<workload::Sampling>,
+    docker_discovery: docker_discovery::Discovery,
     log_readers: Arc<tokio::sync::Semaphore>,
     insights: tokio::sync::Mutex<HashMap<(bool, bool), (Instant, Arc<serde_json::Value>)>>,
     sessions: Mutex<HashMap<String, Instant>>,
@@ -127,6 +129,7 @@ impl Admin {
             deployment: tokio::sync::Mutex::new(()),
             dashboard: tokio::sync::Mutex::new(None),
             workloads: tokio::sync::Mutex::new(workload::Sampling::default()),
+            docker_discovery: docker_discovery::Discovery::from_env(),
             log_readers: Arc::new(tokio::sync::Semaphore::new(2)),
             insights: tokio::sync::Mutex::new(HashMap::new()),
             sessions: Mutex::new(HashMap::new()),
@@ -219,9 +222,19 @@ pub async fn serve(state: Arc<Admin>, shutdown: impl std::future::Future<Output 
     tracing::info!(%address, "admin console listening");
     migration::reconcile(state.clone()).await;
     deployment::reconcile(state.clone()).await;
+    let docker_worker = state.docker_discovery.enabled().then(|| {
+        let (stop, shutdown) = tokio::sync::watch::channel(false);
+        (stop, tokio::spawn(docker_discovery::watch(state.clone(), shutdown)))
+    });
     let service = app.into_make_service_with_connect_info::<SocketAddr>();
     if let Err(error) = axum::serve(listener, service)
-        .with_graceful_shutdown(shutdown)
+        .with_graceful_shutdown(async move {
+            shutdown.await;
+            if let Some((stop, worker)) = docker_worker {
+                let _ = stop.send(true);
+                let _ = worker.await;
+            }
+        })
         .await
     {
         tracing::error!(%error, "admin server stopped");
@@ -259,7 +272,7 @@ fn router(state: Arc<Admin>) -> Router {
         .route("/api/ca", get(local_ca))
         .route("/api/logs", get(log_stream))
         .route("/metrics", get(metrics));
-    let app = protection::routes(proc::routes(app));
+    let app = docker_discovery::routes(protection::routes(proc::routes(app)));
     let app = if state.cicd.is_active() { directories::routes(cicd::routes(app)) } else { app };
     host::routes(deployment::routes(migration::routes(workload::routes(app))))
         .fallback(assets)

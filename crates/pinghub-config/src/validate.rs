@@ -31,6 +31,18 @@ pub fn load_yaml(yaml: &str) -> Result<Config, Vec<ValidationError>> {
 
 pub fn validate(config: &Config) -> Vec<ValidationError> {
     let mut errors = Vec::new();
+    if config.docker_discovery.len() > DOCKER_DISCOVERY_GROUPS {
+        errors.push(err("dockerDiscovery", "approve at most 32 Docker services"));
+    }
+    for (name, approval) in &config.docker_discovery {
+        if !DockerApproval::valid_group(name) || !DockerApproval::valid_hostname(&approval.hostname)
+            || !DockerApproval::valid_engine_id(&approval.engine_id) || approval.entry_point.is_empty()
+            || approval.container_port == 0 || approval.published_ports.len() > DOCKER_DISCOVERY_REPLICAS
+            || approval.published_ports.contains(&0) || approval.published_ports.windows(2).any(|pair| pair[0] >= pair[1])
+        {
+            errors.push(err(&format!("dockerDiscovery.{name}"), "invalid Docker route approval"));
+        }
+    }
     if config.observe.max_in_flight == 0 {
         errors.push(err("observe.maxInFlight", "must be at least 1"));
     }

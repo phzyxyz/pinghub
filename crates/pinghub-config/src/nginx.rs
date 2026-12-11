@@ -31,6 +31,11 @@ pub fn to_nginx(config: &Config) -> String {
     if config.observe.access_log {
         out.push_str("pinghub_access_log on;\n\n");
     }
+    if !config.docker_discovery.is_empty() {
+        if let Ok(owners) = serde_json::to_string(&config.docker_discovery) {
+            out.push_str(&format!("pinghub_docker_discovery {};\n\n", q(&owners)));
+        }
+    }
     if !config.observe.traces.trim().is_empty() {
         out.push_str(&format!("pinghub_traces {};\n\n", q(config.observe.traces.trim())));
     }
@@ -282,6 +287,7 @@ pub fn from_nginx(text: &str) -> Result<Config, String> {
         trusted_proxies: Vec::new(),
         observe: crate::ObserveConfig::default(),
         traffic_protection: Default::default(),
+        docker_discovery: Default::default(),
     };
     let mut servers = Vec::new();
     let mut proxy_protocol = Vec::new();
@@ -295,6 +301,10 @@ pub fn from_nginx(text: &str) -> Result<Config, String> {
             }
             Node::Dir { name, args } if name == "pinghub_access_log" => {
                 config.observe.access_log = one(args, "pinghub_access_log")? != "off";
+            }
+            Node::Dir { name, args } if name == "pinghub_docker_discovery" => {
+                config.docker_discovery = serde_json::from_str(&one(args, "pinghub_docker_discovery")?)
+                    .map_err(|_| "invalid pinghub_docker_discovery ownership data")?;
             }
             Node::Dir { name, args } if name == "pinghub_traces" => {
                 config.observe.traces = one(args, "pinghub_traces")?;
