@@ -40,6 +40,7 @@ mod workload;
 mod workload_exporter;
 mod workload_logs;
 mod docker_discovery;
+mod diagnostics;
 use sha2::Digest;
 use subtle::ConstantTimeEq;
 use tokio_stream::wrappers::BroadcastStream;
@@ -81,6 +82,7 @@ pub struct Admin {
     dashboard: tokio::sync::Mutex<Option<(Instant, Arc<Dash>)>>,
     workloads: tokio::sync::Mutex<workload::Sampling>,
     docker_discovery: docker_discovery::Discovery,
+    diagnostic_run: tokio::sync::Mutex<()>,
     log_readers: Arc<tokio::sync::Semaphore>,
     insights: tokio::sync::Mutex<HashMap<(bool, bool), (Instant, Arc<serde_json::Value>)>>,
     sessions: Mutex<HashMap<String, Instant>>,
@@ -130,6 +132,7 @@ impl Admin {
             dashboard: tokio::sync::Mutex::new(None),
             workloads: tokio::sync::Mutex::new(workload::Sampling::default()),
             docker_discovery: docker_discovery::Discovery::from_env(),
+            diagnostic_run: tokio::sync::Mutex::new(()),
             log_readers: Arc::new(tokio::sync::Semaphore::new(2)),
             insights: tokio::sync::Mutex::new(HashMap::new()),
             sessions: Mutex::new(HashMap::new()),
@@ -266,6 +269,8 @@ fn router(state: Arc<Admin>) -> Router {
         .route("/api/config/traces", post(set_traces))
         .route("/api/config/traffic-protection", post(set_traffic_protection))
         .route("/api/upgrade", post(upgrade_process))
+        .route("/api/about", get(diagnostics::about))
+        .route("/api/diagnostics", post(diagnostics::run))
         .route("/api/entrypoints/{name}", put(put_entrypoint).delete(delete_entrypoint))
         .route("/api/certificates", get(certificates).post(install_certificate))
         .route("/api/certificates/{name}/renew", post(renew_certificate))

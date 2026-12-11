@@ -177,7 +177,7 @@ fn container_id(id: &str) -> bool {
     id.len() == 64 && id.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
-async fn identity(endpoint: &str) -> Result<String, &'static str> {
+pub(super) async fn identity(endpoint: &str) -> Result<String, &'static str> {
     let id = docker(endpoint, &["info", "--format", "{{.ID}}"]).await?;
     let id = id.trim();
     DockerApproval::valid_engine_id(id)

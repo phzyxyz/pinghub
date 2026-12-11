@@ -109,16 +109,26 @@ pub fn specificity(expr: &Expr) -> i64 {
 
 /// Host literals this rule can obtain a certificate for.
 pub fn certificate_names(expr: &Expr) -> Vec<String> {
+    collect_certificate_names(expr, false)
+}
+
+/// DNS-01 also authorizes a wildcard in the leftmost label.
+pub fn dns_certificate_names(expr: &Expr) -> Vec<String> {
+    collect_certificate_names(expr, true)
+}
+
+fn collect_certificate_names(expr: &Expr, wildcard: bool) -> Vec<String> {
     let mut names = Vec::new();
-    fn walk(expr: &Expr, names: &mut Vec<String>) {
+    fn walk(expr: &Expr, wildcard: bool, names: &mut Vec<String>) {
         match expr {
-            Expr::And(xs) | Expr::Or(xs) => xs.iter().for_each(|item| walk(item, names)),
+            Expr::And(xs) | Expr::Or(xs) => xs.iter().for_each(|item| walk(item, wildcard, names)),
             Expr::Not(_) => {}
             Expr::Host(value) if !value.contains('*') => names.push(value.clone()),
+            Expr::Host(value) if wildcard && value.strip_prefix("*.").is_some_and(|tail| !tail.contains('*')) => names.push(value.clone()),
             _ => {}
         }
     }
-    walk(expr, &mut names);
+    walk(expr, wildcard, &mut names);
     names.sort();
     names.dedup();
     names

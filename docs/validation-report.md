@@ -1,5 +1,13 @@
 # Pinghub validation report
 
+## Docker discovery, DNS-01 and diagnostics
+
+The merged Docker discovery release passed a real container smoke test on macOS. The preview left the configuration and routing unchanged. Approval published the route. The discovered route and an unrelated manual route continued serving after the Docker inventory endpoint stopped responding. Pinghub restarted and restored the approved route while that endpoint was still unreachable.
+
+The DNS-01 and diagnostics branch passed 378 locked workspace tests and 46 standard browser checks on macOS. In a separate native release fixture, Pebble read the hook's TXT value and issued a wildcard certificate. The TLS client trusted the test CA and reached the proxied application with a matching subdomain. A failed TXT cleanup survived a restart and retried the same value. A subsequent failed renewal removed its TXT value and retained the original certificate. [Pebble test CA](https://github.com/letsencrypt/pebble)
+
+The diagnostics fixture checked authenticated access, build versions, bound HTTP listeners, certificate status, reachable and unavailable upstreams, disk space, and disabled Docker discovery. It downloaded the redacted report, confirmed that opening the page did not run checks, and exercised both themes at five window sizes from 1440 × 900 to 390 × 844. Initial compressed console assets measured about 116.3 KiB. Public DNS provider validation and native Windows and Linux validation of these changes remain pending.
+
 The lab campaign exercised migration, deployments, workload telemetry, dashboard controls, and proxy protocol regressions. The desktop previews used live requests against the demo proxy. Production services were outside the campaign.
 
 ## Native builds and reliability

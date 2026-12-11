@@ -193,6 +193,19 @@ pub fn validate(config: &Config) -> Vec<ValidationError> {
                 "an email is required for a public ACME account",
             ));
         }
+        if let Some(dns) = &resolver.acme.dns_challenge {
+            let path = format!("certificatesResolvers.{name}.acme.dnsChallenge");
+            if ca == "internal" || resolver.acme.http_challenge.is_some() {
+                errors.push(err(&path, "select DNS-01 by itself on an ACME resolver"));
+            }
+            if !dns.hook_env.starts_with("PINGHUB_DNS_HOOK_")
+                || dns.hook_env.len() <= "PINGHUB_DNS_HOOK_".len()
+                || dns.hook_env.len() > 96
+                || !dns.hook_env.bytes().all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit() || byte == b'_')
+            {
+                errors.push(err(&format!("{path}.hookEnv"), "name a PINGHUB_DNS_HOOK_ environment variable"));
+            }
+        }
         if let Some(challenge) = &resolver.acme.http_challenge {
             if !config.entry_points.contains_key(&challenge.entry_point) {
                 errors.push(err(

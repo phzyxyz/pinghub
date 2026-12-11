@@ -61,6 +61,23 @@ impl Discovery {
         self.endpoint.is_some()
     }
 
+    pub(crate) async fn diagnostic(&self) -> (&'static str, &'static str) {
+        let Some(endpoint) = &self.endpoint else {
+            return if self.invalid_endpoint {
+                ("warning", "The configured Docker endpoint is invalid.")
+            } else {
+                ("skipped", "Docker discovery is disabled.")
+            };
+        };
+        let Ok(_operation) = self.operation.try_lock() else {
+            return ("skipped", "An inventory check is already in progress. Run again to check connectivity.");
+        };
+        match tokio::time::timeout(Duration::from_secs(3), engine::identity(endpoint)).await {
+            Ok(Ok(_)) => ("pass", "The configured Docker engine responded."),
+            _ => ("fail", "The configured Docker engine did not respond."),
+        }
+    }
+
     async fn scan(&self) -> Result<Inventory, &'static str> {
         let Some(endpoint) = &self.endpoint else {
             return Err("Enable the local Docker discovery endpoint first.");

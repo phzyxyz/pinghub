@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 
 use crate::{
     AcmeConfig, AddPrefix, AdminConfig, BasicAuth, CertResolver, Chain, CompressMw, Config,
-    EntryPoint, EntryPointHttp, EntryRedirect, EntrypointTls, HeadersMw, HealthCheck, HttpChallenge,
+    DnsChallenge, EntryPoint, EntryPointHttp, EntryRedirect, EntrypointTls, HeadersMw, HealthCheck, HttpChallenge,
     ApiKeyMw, ErrorsMw, HttpConfig, InFlightReq, IpAllowList, IpDenyList, LoadBalancer, MaxBody, Middleware, MirrorMw,
     ProxyProtocol, RateLimit, Redirections, ReplacePath, ReplacePathRegex, ResponseCache, RetryMw, Router, RouterTls, Service, Sticky,
     StickyCookie, Strategy, StripPrefix, StripPrefixRegex, UpstreamServer,
@@ -49,6 +49,9 @@ pub fn to_nginx(config: &Config) -> String {
         out.push_str(&format!("pinghub_acme {} {{\n    email {};\n    ca {};\n    storage {};\n", q(name), q(&resolver.acme.email), q(&resolver.acme.ca), q(&resolver.acme.storage)));
         if let Some(challenge) = &resolver.acme.http_challenge {
             out.push_str(&format!("    http_challenge {};\n", q(&challenge.entry_point)));
+        }
+        if let Some(challenge) = &resolver.acme.dns_challenge {
+            out.push_str(&format!("    dns_challenge_hook_env {};\n", q(&challenge.hook_env)));
         }
         out.push_str("}\n\n");
     }
@@ -982,6 +985,7 @@ fn parse_acme(body: &[Node]) -> Result<CertResolver, String> {
     let mut ca = String::new();
     let mut storage = "./data/certs".into();
     let mut challenge = None;
+    let mut dns_challenge = None;
     for node in body {
         let Node::Dir { name, args } = node else { return Err("pinghub_acme only contains directives".into()); };
         match name.as_str() {
@@ -989,11 +993,12 @@ fn parse_acme(body: &[Node]) -> Result<CertResolver, String> {
             "ca" => ca = one(args, "ca")?,
             "storage" => storage = one(args, "storage")?,
             "http_challenge" => challenge = Some(HttpChallenge { entry_point: one(args, "http_challenge")? }),
+            "dns_challenge_hook_env" => dns_challenge = Some(DnsChallenge { hook_env: one(args, "dns_challenge_hook_env")? }),
             other => return Err(format!("unknown acme directive `{other}`")),
         }
     }
     if ca.is_empty() { return Err("pinghub_acme needs ca".into()); }
-    Ok(CertResolver { acme: AcmeConfig { email, ca, storage, http_challenge: challenge } })
+    Ok(CertResolver { acme: AcmeConfig { email, ca, storage, http_challenge: challenge, dns_challenge } })
 }
 
 fn parse_middleware_block(name: &str, body: &[Node]) -> Result<(Middleware, Vec<(String, Middleware)>), String> {

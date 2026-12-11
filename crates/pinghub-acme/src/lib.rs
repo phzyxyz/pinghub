@@ -1,10 +1,11 @@
-//! Certificate issuance. Public names go through ACME (HTTP-01). Names that
+//! Certificate issuance. Public names go through ACME (HTTP-01 or DNS-01). Names that
 //! are not on the public Internet (`localhost`, addresses, `.internal`) are
 //! signed by a local CA that the console can download.
 //!
 //! A failed renewal leaves the previous certificate in place.
 
 mod acme;
+mod dns;
 mod local;
 mod provided;
 mod store;
@@ -27,6 +28,15 @@ pub async fn reconcile(
     challenges: &Arc<ChallengeStore>,
     local_only: bool,
 ) {
+    let Ok(_issuer) = store.issuer.try_lock() else { return };
+    if !local_only {
+        let hooks = snapshot.config.certificates_resolvers.values()
+            .filter_map(|resolver| resolver.acme.dns_challenge.as_ref().map(|dns| dns.hook_env.as_str()));
+        if let Err(error) = dns::recover(store.dir(), hooks).await {
+            warn!(%error, "DNS-01 cleanup pending");
+        }
+    }
+    let mut visited = std::collections::HashSet::new();
     for router in &snapshot.routers {
         let Some(resolver_name) = &router.cert_resolver else {
             continue;
@@ -42,7 +52,7 @@ pub async fn reconcile(
             if local_only && !local {
                 continue;
             }
-            if !needs_issue(store, name) {
+            if !visited.insert(name.as_str()) || !needs_issue(store, name) {
                 continue;
             }
             store.mark(name, "renewing", None);
@@ -54,6 +64,7 @@ pub async fn reconcile(
                     store.put(record);
                 }
                 Err(error) => {
+                    store.retry_later(name);
                     warn!(name, error = %error, "certificate issuance failed");
                     store.mark(name, "failed", Some(error.to_string()));
                 }
@@ -71,13 +82,32 @@ fn needs_issue(store: &CertStore, name: &str) -> bool {
     if store.renew_requested(name) {
         return true;
     }
+    if !store.retry_allowed(name) {
+        return false;
+    }
     match store.get(name) {
         None => true,
-        Some(record) => {
-            let now = now_unix();
-            record.not_after_unix - now < RENEW_WITHIN_SECS || record.cert_pem.is_empty()
-        }
+        Some(record) => renewal_due(&record, now_unix()),
     }
+}
+
+fn renewal_due(record: &CertRecord, now: i64) -> bool {
+    let remaining = record.not_after_unix.saturating_sub(now);
+    if record.cert_pem.is_empty() || remaining <= 0 {
+        return true;
+    }
+    if remaining > RENEW_WITHIN_SECS {
+        return false;
+    }
+    let window = certificate_window(record, RENEW_WITHIN_SECS);
+    remaining <= window
+}
+
+/// Cap renewal and operator warnings at the final third of a short-lived leaf.
+pub fn certificate_window(record: &CertRecord, limit: i64) -> i64 {
+    local::validity_unix(&record.cert_pem).map_or(limit, |(start, end)| {
+        (end.saturating_sub(start) / 3).max(1).min(limit)
+    })
 }
 
 async fn issue_one(
@@ -103,6 +133,28 @@ pub fn is_local_name(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_short_lived_certificate_renews_in_its_final_third() {
+        let mut params = rcgen::CertificateParams::new(vec!["example.test".into()]).unwrap();
+        params.not_before = rcgen::date_time_ymd(2025, 1, 1);
+        params.not_after = rcgen::date_time_ymd(2025, 1, 7);
+        let end = params.not_after.unix_timestamp();
+        let key = rcgen::KeyPair::generate().unwrap();
+        let record = CertRecord {
+            name: "example.test".into(),
+            names: vec!["example.test".into()],
+            cert_pem: params.self_signed(&key).unwrap().pem(),
+            key_pem: key.serialize_pem(),
+            not_after_unix: end,
+            issuer: "acme".into(),
+            status: "valid".into(),
+            error: None,
+        };
+        assert!(!renewal_due(&record, end - 4 * 86_400));
+        assert!(renewal_due(&record, end - 86_400));
+        assert!(renewal_due(&record, end));
+    }
 
     #[test]
     fn a_provided_certificate_is_not_replaced_by_renewal() {

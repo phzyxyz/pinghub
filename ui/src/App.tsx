@@ -31,6 +31,7 @@ const PipelinesPage = lazy(() => import("./pages/Pipelines").then((page) => ({ d
 const MigrationPage = lazy(() => import("./pages/Migration").then((page) => ({ default: page.MigrationPage })));
 const DeploymentsPage = lazy(() => import("./pages/Deployments").then((page) => ({ default: page.DeploymentsPage })));
 const WorkloadsPage = lazy(() => import("./pages/Workloads").then((page) => ({ default: page.WorkloadsPage })));
+const DiagnosticsPage = lazy(() => import("./pages/Diagnostics"));
 
 const RUN = [
   ["overview", "System", "System instruments"],
@@ -52,6 +53,7 @@ const OPERATE = [
   ["quotas", "Quotas", "Caps"],
   ["stacks", "Stacks", "Apply"],
   ["logs", "Logs", "Access"],
+  ["diagnostics", "About & Diagnostics", "Build and health"],
 ] as const;
 
 const SHIP = [
@@ -207,6 +209,7 @@ export function App() {
         {active === "middlewares" && <Middlewares view={view} setView={setView} />}
         {active === "certificates" && <Certificates />}
         {active === "logs" && <Logs />}
+        {active === "diagnostics" && <DiagnosticsPage />}
         {active === "config" && <ConfigPage view={view} setView={setView} />}
         </Suspense>
       </main>

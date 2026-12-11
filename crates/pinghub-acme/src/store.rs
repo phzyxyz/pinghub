@@ -30,6 +30,8 @@ pub struct CertStore {
     dir: PathBuf,
     records: RwLock<HashMap<String, CertRecord>>,
     renew: RwLock<HashSet<String>>,
+    retry_after: RwLock<HashMap<String, std::time::Instant>>,
+    pub(crate) issuer: tokio::sync::Mutex<()>,
 }
 
 impl CertStore {
@@ -55,11 +57,24 @@ impl CertStore {
             dir,
             records: RwLock::new(records),
             renew: RwLock::new(HashSet::new()),
+            retry_after: RwLock::new(HashMap::new()),
+            issuer: tokio::sync::Mutex::new(()),
         })
     }
 
     pub fn request_renew(&self, name: &str) {
         self.renew.write().expect("renew").insert(name.to_string());
+    }
+
+    pub(crate) fn retry_allowed(&self, name: &str) -> bool {
+        self.retry_after.read().expect("certificate retry").get(name).is_none_or(|time| *time <= std::time::Instant::now())
+    }
+
+    pub(crate) fn retry_later(&self, name: &str) {
+        let now = std::time::Instant::now();
+        let mut retries = self.retry_after.write().expect("certificate retry");
+        retries.retain(|_, expiration| *expiration > now);
+        retries.insert(name.to_owned(), now + std::time::Duration::from_secs(300));
     }
 
     pub fn renew_requested(&self, name: &str) -> bool {
@@ -74,6 +89,10 @@ impl CertStore {
         &self.dir
     }
 
+    pub fn dns_cleanup_pending(&self) -> bool {
+        crate::dns::cleanup_pending(&self.dir)
+    }
+
     pub fn get(&self, name: &str) -> Option<CertRecord> {
         self.records.read().expect("certs").get(name).cloned()
     }
@@ -85,6 +104,7 @@ impl CertStore {
     }
 
     pub fn put(&self, record: CertRecord) {
+        self.retry_after.write().expect("certificate retry").remove(&record.name);
         let dir = self.dir.join("names").join(safe_name(&record.name));
         let _ = fs::create_dir_all(&dir);
         let _ = fs::write(dir.join("cert.pem"), &record.cert_pem);

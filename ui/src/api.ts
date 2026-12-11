@@ -133,7 +133,7 @@ export type Middleware = Record<string, unknown>;
 
 export interface PingConfig {
   entryPoints: Record<string, EntryPoint>;
-  certificatesResolvers: Record<string, { acme: { email: string; ca: string; storage: string; httpChallenge?: { entryPoint: string } | null } }>;
+  certificatesResolvers: Record<string, { acme: { email: string; ca: string; storage: string; httpChallenge?: { entryPoint: string } | null; dnsChallenge?: { hookEnv: string } } }>;
   http: {
     routers: Record<string, Router>;
     services: Record<string, Service>;

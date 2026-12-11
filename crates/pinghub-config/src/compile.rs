@@ -339,11 +339,19 @@ fn compile_with_registry(config: &Config, version: u64, override_registry: Arc<O
         let has_rate_overrides = middlewares.iter().any(|(_, middleware)| {
             matches!(middleware, Middleware::RateLimit { rate_limit } if !rate_limit.source_overrides.is_empty())
         });
+        let cert_resolver = router.tls.as_ref().and_then(|tls| tls.cert_resolver.clone());
+        let dns = cert_resolver.as_ref().and_then(|name| config.certificates_resolvers.get(name))
+            .is_some_and(|resolver| resolver.acme.dns_challenge.is_some());
+        let certificate_names = if dns {
+            pinghub_match::dns_certificate_names(&expr)
+        } else {
+            pinghub_match::certificate_names(&expr)
+        };
         routers.push(CompiledRouter {
             name: Arc::<str>::from(name.as_str()),
             entry_points,
             all_entry_points,
-            certificate_names: pinghub_match::certificate_names(&expr),
+            certificate_names,
             expr,
             priority,
             service: services
@@ -352,10 +360,7 @@ fn compile_with_registry(config: &Config, version: u64, override_registry: Arc<O
                 .unwrap_or_else(|| Arc::from(router.service.as_str())),
             middlewares,
             has_rate_overrides,
-            cert_resolver: router
-                .tls
-                .as_ref()
-                .and_then(|tls| tls.cert_resolver.clone()),
+            cert_resolver,
             retries: retries.unwrap_or(service_retries),
             reads_request_headers,
             copy_all_headers,
@@ -551,6 +556,45 @@ fn push_expanded(
 mod tests {
     use super::*;
     use crate::{Config, EntryPoint, LoadBalancer, Router, Service};
+
+    #[test]
+    fn dns_challenge_enables_wildcards_and_round_trips_through_nginx() {
+        let yaml = r#"
+entryPoints:
+  secure:
+    address: "127.0.0.1:8443"
+    http:
+      tls: {}
+certificatesResolvers:
+  dns:
+    acme:
+      ca: letsencrypt-staging
+      email: ops@example.test
+      dnsChallenge:
+        hookEnv: PINGHUB_DNS_HOOK_TEST
+http:
+  routers:
+    app:
+      rule: Host(`*.example.test`)
+      entryPoints: [secure]
+      service: app
+      tls:
+        certResolver: dns
+  services:
+    app:
+      loadBalancer:
+        servers:
+          - url: http://127.0.0.1:3000
+"#;
+        let config = crate::load_yaml(yaml).unwrap();
+        assert_eq!(compile(&config, 1).routers[0].certificate_names, ["*.example.test"]);
+        let from_nginx = crate::from_nginx(&crate::to_nginx(&config)).unwrap();
+        assert_eq!(from_nginx.certificates_resolvers, config.certificates_resolvers);
+        assert!(crate::load_yaml(&yaml.replace("PINGHUB_DNS_HOOK_TEST", "PATH")).is_err());
+        let mut http_only = config;
+        http_only.certificates_resolvers.get_mut("dns").unwrap().acme.dns_challenge = None;
+        assert!(compile(&http_only, 1).routers[0].certificate_names.is_empty());
+    }
 
     #[test]
     fn a_health_check_keeps_only_named_statuses() {

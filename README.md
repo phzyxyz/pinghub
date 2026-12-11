@@ -35,7 +35,7 @@ Download the local CA from the Certificates page and trust it if you want the br
 - `Upgrade: websocket` is forwarded, and an idle WebSocket uses `streamTimeout` (default `1h`) instead of the 60 second HTTP read timeout.
 - A process stop or reload waits 10 seconds by default, then force-kills the tree. The project form shows that wait.
 - Overview lists a certificate that is inside 14 days or whose renewal failed. Apply can preview added, removed, and changed routers, services, and middlewares.
-- Automatic HTTPS. Renewal starts inside 30 days. A failed renewal keeps the last good certificate. The handshake never waits on ACME.
+- Automatic HTTPS. Renewal starts in the final third of the certificate's lifetime, up to 30 days before expiry. A failed renewal keeps the last good certificate. The handshake never waits on ACME.
 - History of the last 20 configs, with restore.
 - Access log tail and a 15 minute status overview.
 - Projects: a process manager for grouped frontend, backend, database, worker, and cron services. The catalog is `data/projects.yaml`. Pinghubd resurrects services left online.
@@ -75,6 +75,8 @@ The hosting listener is `http://127.0.0.1:9081`.
 
 The console opens on System. Its graphite Dark and warm Light themes use local assets. Workloads, Deployments, and Migration are in the main navigation.
 
+**About & Diagnostics** shows the running build and runs read-only health checks on demand. A DNS-01 resolver uses an operator-supplied hook to issue and renew wildcard certificates. See the [operator guide](docs/operations.md) for both workflows.
+
 ## Processes
 
 The Projects page starts, stops, and schedules programs in the same process as the proxy. A project is a group: frontend, backend, database, workers, and cron jobs that belong together. The catalog is `data/projects.yaml`, next to the proxy YAML and independent of it. On boot, Pinghubd starts a service when its desired state is online and autostart is set. Stop is remembered, so a stopped service stays stopped after a restart.
@@ -93,7 +95,7 @@ The Projects page starts, stops, and schedules programs in the same process as t
 
 On Windows, `npm`, `npx`, `yarn`, `pnpm`, and `.cmd` / `.bat` files run through `cmd.exe`. A database service is whatever command starts that database.
 
-Not in this process manager: a PM2 Plus account, a module marketplace, source maps, the Node inspector, a systemd or launchd unit generator, and a built-in static file server. A frontend is a process you command. HTTP/3 is still not implemented.
+A frontend can be supervised as a process or served through Sites as static files.
 
 ## Servers
 
@@ -123,4 +125,4 @@ Host ports default to `80`, `443`, and `127.0.0.1:9080`. Set `PINGHUB_HTTP_PORT`
 
 ## Later
 
-DNS-01, on-demand TLS, Docker and Kubernetes discovery, JWT, OIDC, WAF, and a shared rate-limit store are not in this build.
+Later gateway features include on-demand TLS, Kubernetes discovery, JWT, OIDC, WAF, and shared rate limits.

@@ -236,3 +236,43 @@ Set `PINGHUB_CICD_ENABLED=true` to enable Pipelines on this host. In **New pipel
 The **Workflow** view shows the source, triggers, and dependencies from the saved pipeline. Select a job to see its steps or edit a command. Replace the starter's test and build commands before running it on your code. **YAML** lets you edit the full definition. Keep an existing webhook secret masked as `***` when you save to retain its value.
 
 Open **Latest run** to inspect job states, approvals, logs, and artifacts. Older runs are available from the run history selector.
+
+## Wildcard certificates with DNS-01
+
+Choose DNS-01 on an ACME resolver when an HTTPS route needs a wildcard certificate or the CA cannot reach port 80. Start against Let's Encrypt staging for a zone you control. Keep the DNS provider credentials in the service manager or the hook's own credential store. [Let's Encrypt challenge types](https://letsencrypt.org/docs/challenge-types/)
+
+```yaml
+certificatesResolvers:
+  dns:
+    acme:
+      ca: letsencrypt-staging
+      email: ops@example.com
+      storage: ./data/certs
+      dnsChallenge:
+        hookEnv: PINGHUB_DNS_HOOK_PRIMARY
+http:
+  routers:
+    apps:
+      rule: Host(`*.example.com`)
+      entryPoints: [websecure]
+      service: apps
+      tls:
+        certResolver: dns
+```
+
+Set `PINGHUB_DNS_HOOK_PRIMARY` in the Pinghub daemon environment to the absolute path of a trusted executable. On Windows use an `.exe`. Pinghub invokes it directly with three arguments.
+
+| Action | Arguments | Success condition |
+| --- | --- | --- |
+| `present` | `present OWNER VALUE` | Add the exact TXT value at the ACME owner and wait until the provider's authoritative DNS serves it. Exit zero within 120 seconds. |
+| `cleanup` | `cleanup OWNER VALUE` | Remove only that exact value. Preserve other values on the name. Treat an absent record as success and exit zero within 20 seconds. |
+
+For `*.example.com`, the owner is `_acme-challenge.example.com`. If the zone delegates that owner with CNAME or NS, the hook performs the corresponding update and propagation check in the delegated zone. Use a provider credential scoped to the required zone. The hook's output is discarded. Pinghub keeps a cleanup journal in the certificate store and retries an interrupted cleanup while the hook is configured. Failed issuance keeps existing certificate material. The wildcard covers one label and the apex needs its own certificate or matching route.
+
+Use `PINGHUB_ACME_ROOT_CA` to supply a PEM trust root for a custom HTTPS ACME directory, such as a private CA or a local Pebble test server. Named Let's Encrypt production and staging directories use the default trust roots.
+
+## About & Diagnostics
+
+Open **Operate → About & Diagnostics** to see the running Pinghub version, its locked Pingora version, and the host platform. **Run checks** reads active HTTP listener bindings and checks tunnel reachability, certificate expiry and renewal status, upstream reachability, free space on the data volume, and the configured Docker discovery endpoint. TCP reachability checks use up to 24 unique configured endpoints per category and report skipped targets. The certificate warning window is up to 14 days and is shorter for short-lived certificates. Application readiness and certificate trust use separate checks.
+
+Export the diagnostic report as JSON for sharing. It contains build information, status, and aggregate counts. The checks run on request and reuse the existing Docker discovery operation lock.

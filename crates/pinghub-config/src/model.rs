@@ -390,6 +390,8 @@ pub struct AcmeConfig {
     pub storage: String,
     #[serde(default)]
     pub http_challenge: Option<HttpChallenge>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dns_challenge: Option<DnsChallenge>,
 }
 
 fn default_storage() -> String {
@@ -400,6 +402,13 @@ fn default_storage() -> String {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct HttpChallenge {
     pub entry_point: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DnsChallenge {
+    /// Name of an operator-configured executable in the daemon environment.
+    pub hook_env: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]

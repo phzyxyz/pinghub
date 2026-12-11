@@ -72,9 +72,14 @@ fn load_or_create_ca(store: &CertStore) -> anyhow::Result<Issuer<'static, KeyPai
 }
 
 pub fn not_after_unix(cert_pem: &str) -> anyhow::Result<i64> {
+    Ok(validity_unix(cert_pem)?.1)
+}
+
+pub(crate) fn validity_unix(cert_pem: &str) -> anyhow::Result<(i64, i64)> {
     let (_, pem) = parse_x509_pem(cert_pem.as_bytes()).context("parse certificate pem")?;
     let cert = pem.parse_x509().context("parse certificate der")?;
-    Ok(cert.validity().not_after.timestamp())
+    let validity = cert.validity();
+    Ok((validity.not_before.timestamp(), validity.not_after.timestamp()))
 }
 
 #[cfg(test)]
