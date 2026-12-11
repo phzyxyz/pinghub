@@ -829,12 +829,8 @@ fn port_busy(port: u16) -> bool {
 }
 
 fn port_open(port: u16) -> bool {
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let ok = std::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port)).is_ok();
-        let _ = tx.send(ok);
-    });
-    rx.recv_timeout(std::time::Duration::from_millis(150)).unwrap_or(false)
+    let address = std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, port));
+    std::net::TcpStream::connect_timeout(&address, std::time::Duration::from_millis(150)).is_ok()
 }
 
 fn free_port() -> Option<u16> {
@@ -1096,7 +1092,7 @@ mod tests {
     fn a_listener_is_accepted_and_stopped() {
         if !on_path("node") { return; }
         let dir = scratch("up");
-        fs::write(dir.join("up.js"), "require('http').createServer((q,s)=>s.end('ok')).listen(Number(process.env.PORT), '0.0.0.0')\n").unwrap();
+        fs::write(dir.join("up.js"), "require('http').createServer((q,s)=>s.end('ok')).listen(Number(process.env.PORT), '127.0.0.1')\n").unwrap();
         let port = free_port().unwrap();
         let mut spec = spec(Kind::Backend, "node", vec!["up.js".into()], &dir, BTreeMap::new(), "256M", 10_000, "");
         spec.env.insert("PORT".into(), port.to_string());

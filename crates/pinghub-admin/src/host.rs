@@ -338,13 +338,18 @@ async fn activate_stack(state: &Arc<Admin>, name: &str, target: Stack, previous:
     for w in &report.native {
         let lookup = || state.supervisor.list().into_iter().find(|p| p.name == project)
             .and_then(|p| p.services.into_iter().find(|s| s.name == w.name));
-        let prior: Vec<_> = lookup().into_iter().flat_map(|s| s.running).map(|i| i.pid).collect();
+        let prior: Vec<_> = lookup().into_iter().flat_map(|s| s.running).map(|i| i.pid).filter(|pid| *pid != 0).collect();
         state.supervisor.upsert_service(&project, &w.name, native_spec(w))?;
         state.supervisor.act(&project, Some(&w.name), if prior.is_empty() { "start" } else { "restart" }, None, None)?;
         let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
         loop {
             let ready = lookup().is_some_and(|s| s.running.len() == w.replicas as usize
-                && s.running.iter().all(|p| p.ready && p.uptime_ms >= 500 && !prior.contains(&p.pid)));
+                && s.running.iter().all(|p| {
+                    // Only services requesting a ready signal emit one. Routed
+                    // processes must also pass the TCP probe below.
+                    p.pid != 0 && p.status == "online" && (!s.spec.wait_ready || p.ready)
+                        && p.uptime_ms >= 500 && !prior.contains(&p.pid)
+                }));
             if ready { break; }
             if std::time::Instant::now() >= until { return Err(format!("{} failed process readiness.", w.name)); }
             tokio::time::sleep(std::time::Duration::from_millis(150)).await;

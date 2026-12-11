@@ -586,8 +586,9 @@ async function deep(browserType, name) {
 
   await check(`${name} config shows yaml and nginx for the same proxy`, async () => {
     await page.goto(`${BASE}/#/config`);
-    await page.getByRole("heading", { name: "Config" }).waitFor();
+    await page.getByRole("heading", { name: "Config", exact: true }).waitFor();
     const yaml = page.locator("textarea").first();
+    await page.waitForFunction(() => /entryPoints|routers/i.test(document.querySelector("textarea.yaml")?.value || ""));
     const text = await yaml.inputValue();
     if (!/entryPoints|routers/i.test(text)) throw new Error(text.slice(0, 80));
     await page.getByRole("button", { name: "nginx", exact: true }).click();

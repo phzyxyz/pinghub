@@ -9,6 +9,7 @@ import signal
 from pathlib import Path
 import socket
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -134,7 +135,7 @@ http:
             data=json.dumps(payload).encode() if payload is not None else None,
             method=method, headers=headers)
         try:
-            with self.client.open(request, timeout=10) as response:
+            with self.client.open(request, timeout=60 if path.startswith("stacks/") else 10) as response:
                 return response.status, json.load(response), response.headers
         except urllib.error.HTTPError as error:
             with error:
@@ -299,6 +300,32 @@ class ReliabilityTest(unittest.TestCase):
             self.assertEqual(f.request("stacks/sample/apply", {})[0], 200)
         self.assertEqual(f.request("stacks/sample/rollback", {})[1]["stacks"][0]["description"], "A")
         self.assertGreaterEqual(f.request("stacks/sample/rollback", {})[0], 400)
+
+    def test_native_stack_restores_the_serving_process(self):
+        f = self.fixture
+        with reserve() as sock:
+            port = sock.getsockname()[1]
+        def apply(revision):
+            folder = f.path / revision
+            folder.mkdir()
+            (folder / "index.html").write_text(revision)
+            spec = {"runtime": "native", "description": revision, "workloads": [{
+                "name": "app", "script": sys.executable, "cwd": str(folder),
+                "args": ["-m", "http.server", str(port), "--bind", "127.0.0.1"],
+                "port": port, "host": "stack.localhost"
+            }]}
+            status, detail, _ = f.request("stacks/rehearsal", spec, "PUT")
+            self.assertEqual(status, 200, detail)
+            status, detail, _ = f.request("stacks/rehearsal/apply", {})
+            self.assertEqual(status, 200, detail)
+            wait_until(lambda: f.proxied(host="stack.localhost") == (200, revision.encode()), 5)
+        apply("first")
+        apply("second")
+        status, detail, _ = f.request("stacks/rehearsal/rollback", {})
+        self.assertEqual(status, 200, detail)
+        wait_until(lambda: f.proxied(host="stack.localhost") == (200, b"first"), 5)
+        self.assertGreaterEqual(f.request("stacks/rehearsal/rollback", {})[0], 400)
+        self.assertEqual(f.proxied(host="stack.localhost"), (200, b"first"))
 
     def test_ci_rejection_and_approval(self):
         f = self.fixture
