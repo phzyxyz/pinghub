@@ -11,6 +11,8 @@ const playwright = createRequire(new URL("../ui/package.json", import.meta.url))
 
 const { chromium } = playwright;
 const BASE = process.env.PINGHUB_URL || "http://127.0.0.1:9080";
+const HTTP = process.env.PINGHUB_PROXY_URL || "http://127.0.0.1:8080";
+const HTTPS = process.env.PINGHUB_TLS_URL || "https://localhost:8443";
 const HOST = process.env.PINGHUB_HOST_URL || "http://127.0.0.1:9081";
 const PASSWORD = process.env.PINGHUB_ADMIN_PASSWORD || "pinghub-demo";
 const MARK = `e2e${Date.now().toString(36)}`;
@@ -48,14 +50,14 @@ const page = await (await browser.newContext({ ignoreHTTPSErrors: true })).newPa
 const work = await mkdtemp(join(tmpdir(), "pinghub-e2e-"));
 
 await check("plain HTTP redirects to the TLS listener", async () => {
-  const response = await page.request.get("http://127.0.0.1:8080/e2e", { maxRedirects: 0 });
+  const response = await page.request.get(HTTP + "/e2e", { maxRedirects: 0 });
   if (![301, 308].includes(response.status())) throw new Error(String(response.status()));
   const location = response.headers().location || "";
   if (!location.startsWith("https://")) throw new Error(location || "no location");
 });
 
 await check("HTTPS whoami answers through the proxy", async () => {
-  const response = await page.request.get("https://localhost:8443/e2e", { headers: { host: "localhost" } });
+  const response = await page.request.get(HTTPS + "/e2e", { headers: { host: "localhost" } });
   const body = await response.text();
   if (response.status() !== 200) throw new Error(`${response.status()} ${body.slice(0, 120)}`);
   if (!body.includes("pinghub whoami")) throw new Error(body.slice(0, 160));
@@ -84,7 +86,7 @@ await check("access log records the proxied call and Why opens the router", asyn
   }
   await page.goto(`${BASE}/#/logs`);
   await page.locator(".log").waitFor();
-  await page.request.get("https://localhost:8443/e2e-log", { headers: { host: "localhost" } });
+  await page.request.get(HTTPS + "/e2e-log", { headers: { host: "localhost" } });
   const row = page.locator(".log div", { hasText: "/e2e-log" });
   await row.first().waitFor({ timeout: 10000 });
   await row.first().getByRole("button", { name: "Why" }).click();
@@ -216,7 +218,7 @@ await check("a project can be created and removed from the console", async () =>
 await check("the proxy still answers after sign-out", async () => {
   await page.getByRole("button", { name: "Sign out" }).click();
   await page.getByRole("heading", { name: "Sign in" }).waitFor();
-  const response = await page.request.get("https://localhost:8443/after-logout", { headers: { host: "localhost" } });
+  const response = await page.request.get(HTTPS + "/after-logout", { headers: { host: "localhost" } });
   const body = await response.text();
   if (response.status() !== 200 || !body.includes("pinghub whoami")) throw new Error(body.slice(0, 120));
   const hidden = await (await browser.newContext()).request.get(`${BASE}/api/pipelines`);

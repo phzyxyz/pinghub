@@ -106,10 +106,10 @@ async fn create(State(state): State<Arc<Admin>>, Json(body): Json<CreateBody>) -
     }
 }
 
-async fn run_pipeline(State(state): State<Arc<Admin>>, Path(name): Path<String>, Json(body): Json<RunBody>) -> Response {
+async fn run_pipeline(State(state): State<Arc<Admin>>, Path(name): Path<String>, headers: HeaderMap, Json(body): Json<RunBody>) -> Response {
     let workflow = none_if_empty(&body.workflow);
     let branch = none_if_empty(&body.branch);
-    match state.cicd.enqueue(&name, workflow.as_deref(), branch.as_deref()) {
+    match state.cicd.enqueue_once(&name, workflow.as_deref(), branch.as_deref(), headers.get("idempotency-key").and_then(|h| h.to_str().ok())) {
         Ok(id) => Json(json!({ "id": id })).into_response(),
         Err(error) => fail(error),
     }
@@ -222,7 +222,9 @@ fn none_if_empty(value: &str) -> Option<String> {
 }
 
 fn fail(error: String) -> Response {
-    let status = if error == RUNS_DISABLED {
+    let status = if error.starts_with("CI storage unavailable") {
+        StatusCode::SERVICE_UNAVAILABLE
+    } else if error == RUNS_DISABLED {
         StatusCode::CONFLICT
     } else if error.contains("bad signature") {
         StatusCode::UNAUTHORIZED

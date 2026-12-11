@@ -1,5 +1,6 @@
 """Run control-plane regressions against an isolated native Pinghub daemon."""
 import contextlib
+import gzip
 import http.client
 import http.server
 import json
@@ -23,10 +24,17 @@ PASSWORD = "pinghub-reliability-fixture"
 
 class Origin(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
-        self.send_response(200)
-        self.send_header("Content-Length", "2")
+        data = b"ok"
+        if self.path == "/variant" and "gzip" in self.headers.get("Accept-Encoding", ""):
+            data = gzip.compress(data)
+        self.send_response(503 if self.path == "/down" else 200)
+        if self.path == "/variant":
+            self.send_header("Vary", "Accept-Encoding")
+            if data != b"ok":
+                self.send_header("Content-Encoding", "gzip")
+        self.send_header("Content-Length", str(len(data)))
         self.end_headers()
-        self.wfile.write(b"ok")
+        self.wfile.write(data)
 
     def log_message(self, *_args):
         pass
@@ -114,8 +122,12 @@ http:
 {extra}
 """
 
-    def request(self, path, payload=None, method=None, auth=True):
+    def request(self, path, payload=None, method=None, auth=True, revision=None):
         headers = {"Content-Type": "application/json"}
+        if revision is not None:
+            headers["If-Match"] = json.dumps(revision)
+        elif path in ("config/apply", "config/nginx/apply", "config/diff", "config/nginx/diff") or (path.startswith("history/") and method == "POST"):
+            headers["If-Match"] = '"' + self.request("config")[1]["revision"] + '"'
         if auth and self.cookie:
             headers["Cookie"] = self.cookie
         request = urllib.request.Request(self.base + "/api/" + path,
@@ -134,7 +146,7 @@ http:
                 return error.code, body, error.headers
 
     def start(self, log):
-        self.daemon = subprocess.Popen([BIN, "--config", str(self.path / "config.yaml")],
+        self.daemon = subprocess.Popen([BIN, "--config", str(self.path / getattr(self, "filename", "config.yaml"))],
             stdout=log, stderr=log, env={
                 **os.environ, "PINGHUB_CICD_ENABLED": "false", "PINGHUB_ADMIN_PASSWORD": PASSWORD,
                 "PINGHUB_HOST_ADDRESS": f"127.0.0.1:{self.host}",
@@ -184,6 +196,139 @@ class ReliabilityTest(unittest.TestCase):
         (path / "config.yaml").write_text(self.fixture.config(self.fixture.listener), encoding="utf-8")
         self.fixture.start(self.log)
         wait_until(lambda: self.fixture.proxied() == (200, b"ok"))
+
+    def test_stale_edits_and_generated_route_ownership(self):
+        f = self.fixture
+        before = f.request("config")[1]
+        site = {"name": "sample", "host": "sample.localhost"}
+        self.assertEqual(f.request("sites", site)[0], 200)
+        view = f.request("config")[1]
+        self.assertIn("site-sample", view["config"]["http"]["routers"])
+        self.assertEqual(f.request("config/apply", {"yaml": before["yaml"]}, revision=before["revision"])[0], 412)
+        self.assertEqual(f.request("config")[1]["revision"], view["revision"])
+        self.assertEqual(f.request("middlewares/cached", {"responseCache": {"ttlSeconds": 90}}, "PUT", revision=view["revision"])[0], 200)
+        view = f.request("config")[1]
+        route = view["config"]["http"]["routers"]["site-sample"]
+        route["middlewares"] = ["cached"]
+        self.assertEqual(f.request("routers/site-sample", route, "PUT", revision=view["revision"])[0], 200)
+        self.assertEqual(f.request("sites", {**site, "note": "new note"})[0], 200)
+        self.assertEqual(f.request("config")[1]["config"]["http"]["routers"]["site-sample"]["middlewares"], ["cached"])
+        self.assertEqual(f.request("sites", {**site, "host": ""})[0], 200)
+        last = f.request("config")[1]
+        self.assertNotIn("site-sample", last["config"]["http"]["routers"])
+        f.stop(abrupt=True)
+        f.start(self.log)
+        self.assertEqual(f.request("config/apply", {"yaml": last["yaml"]}, revision=last["revision"])[0], 412)
+
+    def test_preview_and_nginx_round_trip(self):
+        f = self.fixture
+        doc = f.config(f.listener, "observe:\n  requestInspector: true\n  workloadRoutes:\n    alpha/backend: [fixture]\n")
+        self.assertEqual(f.request("config/apply", {"yaml": doc})[0], 200)
+        changed = doc.replace(":" + str(f.admin), ":9102")
+        self.assertTrue(f.request("config/diff", {"yaml": changed})[1]["changed"])
+        self.assertEqual(f.request("config/apply", {"yaml": changed})[0], 409)
+        before = f.request("config")[1]["config"]
+        export = f.request("config/nginx")[1]
+        self.assertEqual(f.request("config/nginx/apply", {"nginx": export["nginx"]})[0], 200)
+        self.assertEqual(f.request("config")[1]["config"], before)
+
+    def test_shared_origin_health_and_removed_service(self):
+        f = self.fixture
+        original = f.config(f.listener).replace("        servers:", "        healthCheck: {path: /ready, interval: 1s, timeout: 500ms, fails: 1}\n        servers:")
+        extra = original.split("  services:\n")[1].replace("fixture:", "second:").replace("/ready", "/down")
+        self.assertEqual(f.request("config/apply", {"yaml": original + extra})[0], 200)
+        def status():
+            return {row["service"]: row["healthy"] for row in f.request("overview")[1]["upstreams"]}
+        wait_until(lambda: status() == {"fixture": True, "second": False}, 10)
+        self.assertEqual(f.request("config/apply", {"yaml": original})[0], 200)
+        wait_until(lambda: status() == {"fixture": True}, 10)
+
+    def test_certificate_storage_and_identity(self):
+        f = self.fixture
+        cert, key = f.path / "pub.crt", f.path / "key.pem"
+        subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", str(key), "-out", str(cert),
+                        "-days", "1", "-subj", "/CN=review.test", "-addext", "subjectAltName=DNS:review.test"],
+                       check=True, stderr=subprocess.DEVNULL)
+        pair = {"name": "review.test", "certPem": cert.read_text(), "keyPem": key.read_text()}
+        self.assertEqual(f.request("certificates", {**pair, "name": "other.test"})[0], 400)
+        blocked = f.path / "certs/names/review.test"
+        blocked.write_text("simulated storage failure")
+        self.assertEqual(f.request("certificates", pair)[0], 500)
+        self.assertFalse(any(row["name"] == "review.test" for row in f.request("certificates")[1]))
+        blocked.unlink()
+        self.assertEqual(f.request("certificates", pair)[0], 200)
+        f.stop(abrupt=True)
+        f.start(self.log)
+        self.assertTrue(any(row["name"] == "review.test" for row in f.request("certificates")[1]))
+
+    def test_cache_generation_and_variants(self):
+        f = self.fixture
+        doc = f.config(f.listener).replace("  routers:", "  middlewares:\n    cached:\n      responseCache:\n        ttlSeconds: 90\n  routers:").replace("      service: fixture", "      middlewares: [cached]\n      service: fixture")
+        self.assertEqual(f.request("config/apply", {"yaml": doc})[0], 200)
+        def get(encoding):
+            client = http.client.HTTPConnection("127.0.0.1", f.listener, timeout=4)
+            try:
+                client.request("GET", "/variant", headers={"Accept-Encoding": encoding})
+                response = client.getresponse()
+                return response.getheader("x-cache"), response.read()
+            finally:
+                client.close()
+        self.assertEqual(gzip.decompress(get("gzip")[1]), b"ok")
+        self.assertEqual(get("identity")[1], b"ok")
+        self.assertEqual(get("identity"), ("HIT", b"ok"))
+        self.assertEqual(f.request("config/apply", {"yaml": doc + "observe:\n  requestInspector: true\n"})[0], 200)
+        self.assertEqual(get("identity"), ("MISS", b"ok"))
+
+    def test_cli_honors_custom_config_file(self):
+        f = self.fixture
+        f.stop(abrupt=True)
+        with reserve() as port:
+            other = port.getsockname()[1]
+        f.filename = "different.yaml"
+        (f.path / f.filename).write_text(f.config(other))
+        f.start(self.log)
+        wait_until(lambda: f.proxied(other) == (200, b"ok"))
+        self.assertEqual(f.request("config/apply", {"yaml": f.config(other, "observe:\n  requestInspector: true\n")})[0], 200)
+        self.assertIn("requestInspector: true", (f.path / f.filename).read_text())
+        self.assertNotIn("requestInspector: true", (f.path / "config.yaml").read_text())
+
+    def test_stack_rollback_and_revision_boundary(self):
+        f = self.fixture
+        for name in ["A", "B"]:
+            self.assertEqual(f.request("stacks/sample", {"description": name, "runtime": "native", "workloads": []}, "PUT")[0], 200)
+            self.assertEqual(f.request("stacks/sample/apply", {})[0], 200)
+        self.assertEqual(f.request("stacks/sample/rollback", {})[1]["stacks"][0]["description"], "A")
+        self.assertGreaterEqual(f.request("stacks/sample/rollback", {})[0], 400)
+
+    def test_ci_rejection_and_approval(self):
+        f = self.fixture
+        self.assertEqual(f.request("cicd", {"enabled": True}, "PUT")[0], 200)
+        for d in ("A", "B"):
+            (f.path / d).mkdir()
+        def save(folder, approval):
+            jobs = [{"name": "finish", "steps": [{"run": {"command": "echo completed > receipt"}}]}]
+            if approval:
+                jobs[0]["requires"] = ["hold"]
+                jobs.insert(0, {"name": "hold", "kind": "approval"})
+            doc = {"source": {"kind": "path", "path": str(f.path / folder)}, "triggers": ["manual"],
+                   "workflows": [{"name": "ship", "jobs": jobs}]}
+            return f.request("pipelines/review", {"yaml": json.dumps(doc)}, "PUT")[0]
+        self.assertEqual(save("A", False), 200)
+        blocked = f.path / "cicd/next-run-id.tmp"
+        blocked.mkdir()
+        self.assertEqual(f.request("pipelines/review/run", {})[0], 503)
+        time.sleep(2.1)
+        self.assertFalse((f.path / "A/receipt").exists())
+        blocked.rmdir()
+        self.assertEqual(save("A", True), 200)
+        run = "runs/" + f.request("pipelines/review/run", {})[1]["id"]
+        wait_until(lambda: f.request(run)[1]["jobs"][0]["status"] == "holding")
+        self.assertEqual(f.request("cicd", {"enabled": False}, "PUT")[0], 200)
+        self.assertGreaterEqual(save("B", True), 400)
+        self.assertEqual(f.request(run + "/jobs/hold/approve", {})[0], 200)
+        wait_until(lambda: f.request(run)[1]["status"] == "success")
+        self.assertTrue((f.path / "A/receipt").is_file())
+        self.assertFalse((f.path / "B/receipt").exists())
 
     def test_rejected_apply_leaves_current_listener_and_history(self):
         fixture = self.fixture

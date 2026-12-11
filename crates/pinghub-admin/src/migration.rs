@@ -1335,7 +1335,14 @@ fn stage_certificates(
 }
 
 async fn stage(state: &Admin, job: &Job, imported: &Config) -> Result<(), String> {
-    let mut candidate = imported.clone();
+    // Exercise the very same merged rules, precedence and middleware that will go live.
+    let mut candidate = job.candidate.clone().ok_or("Missing merged candidate.")?;
+    let public = map_addresses(imported)?;
+    let mapped = map_addresses(&candidate)?;
+    let names: BTreeMap<_, _> = public.iter().map(|(name, target)| {
+        mapped.iter().find(|(_, listener)| listener.address == target.address && listener.tls == target.tls)
+            .map(|(key, _)| (name.clone(), key.clone())).ok_or("A reviewed listener is missing from the merged candidate.")
+    }).collect::<Result<_, _>>()?;
     candidate.admin.address = reserve_address()?.to_string();
     candidate.certificates_resolvers.clear();
     let mut sockets = Vec::new();
@@ -1348,7 +1355,8 @@ async fn stage(state: &Admin, job: &Job, imported: &Config) -> Result<(), String
             .to_string();
         sockets.push(reservation);
     }
-    let addresses = map_addresses(&candidate)?;
+    let staged = map_addresses(&candidate)?;
+    let addresses = names.into_iter().map(|(name, key)| (name, staged[&key])).collect();
     let path = directory(state).join(format!("{}-stage", job.id));
     std::fs::create_dir(&path).map_err(|_| "Could not create isolated staging data.")?;
     let result = async {
@@ -1364,7 +1372,6 @@ async fn stage(state: &Admin, job: &Job, imported: &Config) -> Result<(), String
             write_atomic(&directory.join("meta.json"), &data)
                 .map_err(|_| "Could not save the staging certificate.")?;
         }
-        let public = map_addresses(imported)?;
         let ca = job
             .source
             .as_ref()
@@ -1414,6 +1421,9 @@ async fn stage_with_config(
         .arg(config_path)
         .env_remove("PINGHUB_CONFIG")
         .env_remove("PINGHUB_READY_FILE")
+        .env_remove("PINGHUB_ADMIN_PASSWORD_FILE")
+        .env_remove("PINGHUB_ENGINE_SOCKET")
+        .env_remove("PINGHUB_DOCKER_DISCOVERY_HOST")
         .env("PINGHUB_CICD_ENABLED", "false")
         .env("PINGHUB_HOST_ADDRESS", host_address)
         .env("PINGHUB_ADMIN_PASSWORD", fresh_token())

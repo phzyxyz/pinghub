@@ -1,9 +1,9 @@
 //! A certificate and key the operator already has. Renewal does not replace it.
 
 use anyhow::Context;
-use rcgen::KeyPair;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, pem::PemObject};
 use x509_parser::extensions::{GeneralName, ParsedExtension};
-use x509_parser::pem::parse_x509_pem;
+use x509_parser::prelude::parse_x509_certificate;
 
 use crate::store::CertRecord;
 
@@ -22,16 +22,38 @@ pub fn import(name: &str, cert_pem: &str, key_pem: &str) -> anyhow::Result<CertR
     if !key_pem.contains("PRIVATE KEY") {
         anyhow::bail!("paste a PEM private key, including the BEGIN PRIVATE KEY line");
     }
-    let key = KeyPair::from_pem(key_pem).context("the private key PEM could not be read")?;
-    let (_, pem) = parse_x509_pem(cert_pem.as_bytes()).context("the certificate PEM could not be read")?;
-    let cert = pem.parse_x509().context("the certificate could not be parsed")?;
-    if !key_matches(cert.public_key().subject_public_key.data.as_ref(), key.public_key_raw()) {
-        anyhow::bail!("the private key does not match this certificate");
+    let chain = CertificateDer::pem_slice_iter(cert_pem.as_bytes())
+        .collect::<Result<Vec<_>, _>>().context("the certificate PEM could not be read")?;
+    let key = PrivateKeyDer::from_pem_slice(key_pem.as_bytes()).context("the private key PEM could not be read")?;
+    let pair = rustls::sign::CertifiedKey::from_der(chain, key, &rustls::crypto::ring::default_provider())
+        .context("the private key does not match this certificate")?;
+    pair.keys_match().context("could not verify certificate and private key")?;
+    let leaf = pair.end_entity_cert().context("missing leaf certificate")?;
+    let certs = pair.cert.iter().map(|der| {
+        let (rest, cert) = parse_x509_certificate(der.as_ref()).map_err(|_| anyhow::anyhow!("invalid certificate"))?;
+        if !rest.is_empty() || !cert.validity().is_valid() {
+            anyhow::bail!("certificate is malformed, expired or not yet valid");
+        }
+        Ok(cert)
+    }).collect::<anyhow::Result<Vec<_>>>()?;
+    for chain in certs.windows(2) {
+        if chain[0].issuer() != chain[1].subject() || !chain[1].is_ca() {
+            anyhow::bail!("supply the leaf followed by its issuing certificates");
+        }
+        chain[0].verify_signature(Some(chain[1].public_key())).context("invalid certificate chain signature")?;
     }
-    let mut names = san_names(&cert);
-    if !names.iter().any(|item| item.eq_ignore_ascii_case(name)) {
-        names.insert(0, name.to_string());
-    }
+    let cert = &certs[0];
+    let mut names = san_names(cert);
+    let identity = if let Some(suffix) = name.strip_prefix("*.") {
+        if !names.iter().any(|n| n.eq_ignore_ascii_case(name)) {
+            anyhow::bail!("wildcard name is absent from the certificate");
+        }
+        format!("check.{suffix}")
+    } else { name.to_owned() };
+    let peer = ServerName::try_from(identity).context("invalid server name")?;
+    webpki::EndEntityCert::try_from(leaf).context("invalid server certificate")?
+        .verify_is_valid_for_subject_name(&peer).context("certificate does not cover that name")?;
+    if !names.iter().any(|n| n.eq_ignore_ascii_case(name)) { names.push(name.to_owned()); }
     Ok(CertRecord {
         name: name.to_string(),
         names,
@@ -42,12 +64,6 @@ pub fn import(name: &str, cert_pem: &str, key_pem: &str) -> anyhow::Result<CertR
         status: "valid".into(),
         error: None,
     })
-}
-
-fn key_matches(cert_key: &[u8], private_key_public: &[u8]) -> bool {
-    cert_key == private_key_public
-        || cert_key.windows(private_key_public.len()).any(|window| window == private_key_public)
-        || private_key_public.windows(cert_key.len()).any(|window| window == cert_key)
 }
 
 fn san_names(cert: &x509_parser::certificate::X509Certificate<'_>) -> Vec<String> {
@@ -80,6 +96,8 @@ mod tests {
         let issued = local::issue(&store, "app.example.com").unwrap();
         let other = local::issue(&store, "other.example.com").unwrap();
         let record = import("app.example.com", &issued.cert_pem, &issued.key_pem).unwrap();
+        assert!(import("other.example.com", &issued.cert_pem, &issued.key_pem).is_err());
+        assert!(import("*.example.com", &issued.cert_pem, &issued.key_pem).is_err());
         assert_eq!(record.issuer, ISSUER);
         assert!(record.names.iter().any(|name| name == "app.example.com"));
         assert!(record.not_after_unix > 0);

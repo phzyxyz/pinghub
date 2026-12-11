@@ -338,3 +338,13 @@ accessPolicy:
     requestsPerSecond: 20
     burst: 30
 ```
+
+## Stabilization and recovery
+
+Read [release notes](../CHANGELOG.md) before upgrading. Obtain `revision` from `GET /api/config` and send its quoted value as `If-Match` on config diff and Apply, Nginx diff and Apply, router/service/middleware/entrypoint edits and deletions, access log, traces, traffic protection, history diff and restore. Preview a restore by posting to `/api/history/{id}/diff`. Re-read and compare on HTTP 412. Never retry an old document automatically. Hostname ownership lives in `managedRoutes`. When a manual route collides, review and rename the conflicting objects or explicitly migrate the binding with a reviewed YAML change. The Nginx editor preserves fields outside its scope or refuses lossy conversions.
+
+CI manual submission accepts `Idempotency-Key`. Reuse a key only for the same pipeline and inputs while its history is retained. A storage refusal returns 503. At most four jobs run concurrently and up to 128 active or queued runs can be tracked. Approval freezes the selected definition and context. Local workspaces remain mutable. Verify your checkout before accepting a promotion. Never grant run access to an untrusted party.
+
+Workloads supports `?offset=0&profile=http` with total and pages of up to 200 rows. Access log drops and disk errors are cumulative since startup. Review them in Diagnostics. A configured service without an active probe has no verified health. A private database labeled TCP reachable still requires an authenticated operation to verify readiness. Archive an inactive deployment plan from its detail page. The archive retains metadata in `deployments/.archive` and never deletes data volumes.
+
+Build production console assets with `npm ci` and `npm run build` from `ui`. Set `PINGHUB_BUILD_ID` to the full clean Git commit before the locked release build. Run `python3 scripts/package-release.py OUTPUT` in that environment. The local archive includes a manifest, dependencies and available license files. Use `--signing-key` with a release-controlled signing key for distribution. The script never publishes a package. Review license and image notices before distributing.

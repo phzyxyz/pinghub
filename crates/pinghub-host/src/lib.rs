@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 pub use cdn::{Delivery, FileCdn, FileCdnView, ImageCdn, ImageCdnView, ImagePreset};
 pub use quota::{system, Book, Mode, Quota, QuotaView, SystemSample};
 pub use serve::serve;
-pub use stacks::{ApplyReport, NativeWorkload, RouteBind, RuntimeInfo, Stack, Workload};
+pub use stacks::{Runtime as StackRuntime, ApplyReport, NativeWorkload, RouteBind, RuntimeInfo, Stack, Workload};
 
 const DISK_CAP: u64 = 200 * 1024 * 1024;
 const FILE_CAP: u64 = 32 * 1024 * 1024;

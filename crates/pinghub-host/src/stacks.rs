@@ -3,7 +3,8 @@
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
@@ -23,7 +24,7 @@ impl Default for Runtime {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct Workload {
     pub name: String,
@@ -53,7 +54,7 @@ fn one() -> u32 {
     1
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct Stack {
     #[serde(default)]
@@ -75,6 +76,8 @@ pub struct StackRecord {
     pub applied: Vec<String>,
     #[serde(default)]
     pub revisions: Vec<Stack>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending: Option<Stack>,
 }
 
 impl Default for Stack {
@@ -96,6 +99,7 @@ pub struct StackView {
     pub stack: Stack,
     pub applied: Vec<String>,
     pub revisions: usize,
+    pub recovery_required: bool,
 }
 
 #[derive(Clone, Serialize)]
@@ -152,13 +156,24 @@ impl Host {
                 stack: record.stack.clone(),
                 applied: record.applied.clone(),
                 revisions: record.revisions.len(),
+                recovery_required: record.pending.is_some(),
             })
             .collect()
     }
 
     pub fn upsert_stack(&self, name: &str, stack: Stack) -> Result<(), String> {
         validate_name(name)?;
+        if !stack.project.is_empty() { validate_name(&stack.project)?; }
+        let mut names = std::collections::HashSet::new();
         for workload in &stack.workloads {
+            if !names.insert(&workload.name) { return Err("Duplicate workload name".into()); }
+            if !workload.host.is_empty() && workload.port == 0 { return Err("A routed workload needs a port.".into()); }
+            if stack.runtime == Runtime::Kubernetes && !workload.host.is_empty() {
+                return Err("A ClusterIP needs a reachable endpoint. Configure the route separately after deployment.".into());
+            }
+            if stack.runtime == Runtime::Docker && workload.replicas > 1 && workload.port != 0 {
+                return Err("A fixed host port can only serve one Compose replica.".into());
+            }
             validate_name(&workload.name)?;
             if stack.runtime == Runtime::Native && workload.script.trim().is_empty() {
                 return Err(format!("{} needs a command", workload.name));
@@ -173,14 +188,27 @@ impl Host {
         let mut state = self.lock();
         let revisions = state.stacks.get(name).map(|record| record.revisions.clone()).unwrap_or_default();
         let applied = state.stacks.get(name).map(|record| record.applied.clone()).unwrap_or_default();
-        state.stacks.insert(name.to_string(), StackRecord { stack, applied, revisions });
-        self.save(&state)
+        if state.stacks.get(name).is_some_and(|r| r.pending.is_some()) {
+            return Err("Roll back the interrupted stack before editing.".into());
+        }
+        if revisions.last().is_some_and(|old| old.runtime != stack.runtime || old.project != stack.project) {
+            return Err("Use a separate stack for a different project or runtime.".into());
+        }
+        let previous = state.stacks.insert(name.to_string(), StackRecord { stack, applied, revisions, pending: None });
+        if let Err(error) = self.save(&state) {
+            if let Some(item) = previous { state.stacks.insert(name.into(), item); } else { state.stacks.remove(name); }
+            return Err(error);
+        }
+        Ok(())
     }
 
     pub fn delete_stack(&self, name: &str) -> Result<Vec<String>, String> {
         let mut state = self.lock();
         let Some(record) = state.stacks.remove(name) else { return Err("stack not found".into()) };
-        self.save(&state)?;
+        if let Err(error) = self.save(&state) {
+            state.stacks.insert(name.into(), record);
+            return Err(error);
+        }
         Ok(record.applied)
     }
 
@@ -190,35 +218,73 @@ impl Host {
         Ok(plan_lines(name, record))
     }
 
-    pub fn apply_stack(&self, name: &str) -> Result<ApplyReport, String> {
-        let mut state = self.lock();
-        let Some(record) = state.stacks.get(name).cloned() else { return Err("stack not found".into()) };
-        let mut revisions = record.revisions.clone();
-        revisions.push(record.stack.clone());
-        if revisions.len() > 10 {
-            revisions.remove(0);
-        }
-        let report = converge(name, &record, &self.inner.root)?;
-        let applied: Vec<String> = report.native.iter().map(|item| item.name.clone()).collect();
-        state.stacks.insert(
-            name.to_string(),
-            StackRecord { stack: record.stack, applied, revisions },
-        );
-        self.save(&state)?;
-        Ok(report)
+    pub fn stack_active(&self, name: &str) -> Result<Option<Stack>, String> {
+        let state = self.lock();
+        let record = state.stacks.get(name).ok_or("stack not found")?;
+        Ok(record.revisions.last().cloned())
     }
 
-    pub fn rollback_stack(&self, name: &str) -> Result<ApplyReport, String> {
-        let previous = {
-            let mut state = self.lock();
-            let Some(record) = state.stacks.get_mut(name) else { return Err("stack not found".into()) };
-            let Some(previous) = record.revisions.pop() else { return Err("nothing to roll back".into()) };
-            record.stack = previous;
-            self.save(&state)?;
-            true
-        };
-        let _ = previous;
-        self.apply_stack(name)
+    // A pending record survives a disconnected client or an interrupted daemon.
+    pub fn stage_stack(&self, name: &str, rollback: bool) -> Result<(Stack, Option<Stack>, bool), String> {
+        let mut state = self.lock();
+        let record = state.stacks.get_mut(name).ok_or("stack not found")?;
+        if let Some(interrupted) = record.pending.clone() {
+            if !rollback { return Err("Recovery required. Roll back the pending revision first.".into()); }
+            let active = record.revisions.last().cloned().unwrap_or_else(|| Stack {
+                runtime: interrupted.runtime, project: interrupted.project.clone(), ..Stack::default()
+            });
+            return Ok((active, Some(interrupted), true));
+        }
+        let previous = record.revisions.last().cloned();
+        let target = if rollback {
+            record.revisions.iter().rev().nth(1).cloned().ok_or("No earlier healthy revision.")?
+        } else { record.stack.clone() };
+        record.pending = Some(target.clone());
+        if let Err(error) = self.save(&state) {
+            state.stacks.get_mut(name).unwrap().pending = None;
+            return Err(error);
+        }
+        Ok((target, previous, false))
+    }
+
+    pub fn finish_stack(&self, name: &str, rollback: bool, promote: bool) -> Result<(), String> {
+        let mut state = self.lock();
+        let record = state.stacks.get_mut(name).ok_or("stack not found")?;
+        let old = record.clone();
+        let target = record.pending.take().ok_or("No pending stack revision.")?;
+        if promote {
+            if rollback { record.revisions.pop(); }
+            if record.revisions.last() != Some(&target) { record.revisions.push(target.clone()); }
+            if record.revisions.len() > 10 { record.revisions.remove(0); }
+            record.applied = target.workloads.iter().map(|w| w.name.clone()).collect();
+            record.stack = target;
+        }
+        if let Err(error) = self.save(&state) {
+            state.stacks.insert(name.into(), old);
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    pub fn converge_stack(&self, name: &str, stack: Stack, previous: Option<Stack>) -> Result<ApplyReport, String> {
+        validate_name(name)?;
+        let applied = previous.as_ref().map(|old| old.workloads.iter().map(|w| w.name.clone()).collect()).unwrap_or_default();
+        let record = StackRecord { stack, applied, ..Default::default() };
+        if record.stack.workloads.is_empty() {
+            if let Some(old) = previous {
+                if old.runtime != Runtime::Native {
+                    let dir = self.inner.root.join("stacks").join(name);
+                    if old.runtime == Runtime::Docker {
+                        bounded(Command::new("docker").args(["compose", "-f"]).arg(dir.join("compose.yaml")).args(["down", "--timeout", "15"]), 30)?;
+                    } else {
+                        bounded(Command::new("kubectl").args(["delete", "--ignore-not-found", "-f"]).arg(dir.join("stack.yaml")), 60)?;
+                    }
+                }
+            }
+            return Ok(ApplyReport { runtime: runtime_name(record.stack.runtime).into(), lines: plan_lines(name, &record),
+                native: vec![], routes: vec![], remove_native: record.applied });
+        }
+        converge(name, &record, &self.inner.root)
     }
 }
 
@@ -285,17 +351,9 @@ fn converge(name: &str, record: &StackRecord, root: &PathBuf) -> Result<ApplyRep
             let dir = root.join("stacks").join(name);
             std::fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
             std::fs::write(dir.join("compose.yaml"), compose_yaml(&record.stack)?).map_err(|error| error.to_string())?;
-            let output = Command::new("docker")
-                .args(["compose", "-f"])
-                .arg(dir.join("compose.yaml"))
-                .args(["up", "-d", "--remove-orphans"])
-                .output()
-                .map_err(|error| error.to_string())?;
-            lines.push(String::from_utf8_lossy(&output.stdout).trim().to_string());
-            lines.push(String::from_utf8_lossy(&output.stderr).trim().to_string());
-            if !output.status.success() {
-                return Err(lines.join("\n"));
-            }
+            bounded(Command::new("docker").args(["compose", "-f"]).arg(dir.join("compose.yaml"))
+                .args(["up", "-d", "--wait", "--wait-timeout", "90", "--remove-orphans"]), 120)?;
+            lines.push("Compose services started.".into());
             push_routes(name, &record.stack, &mut routes);
         }
         Runtime::Kubernetes => {
@@ -305,16 +363,11 @@ fn converge(name: &str, record: &StackRecord, root: &PathBuf) -> Result<ApplyRep
             let dir = root.join("stacks").join(name);
             std::fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
             std::fs::write(dir.join("stack.yaml"), k8s_yaml(name, &record.stack)?).map_err(|error| error.to_string())?;
-            let output = Command::new("kubectl")
-                .args(["apply", "-f"])
-                .arg(dir.join("stack.yaml"))
-                .output()
-                .map_err(|error| error.to_string())?;
-            lines.push(String::from_utf8_lossy(&output.stdout).trim().to_string());
-            if !output.status.success() {
-                lines.push(String::from_utf8_lossy(&output.stderr).trim().to_string());
-                return Err(lines.join("\n"));
+            bounded(Command::new("kubectl").args(["apply", "-f"]).arg(dir.join("stack.yaml")), 60)?;
+            for workload in &record.stack.workloads {
+                bounded(Command::new("kubectl").args(["rollout", "status", &format!("deployment/{name}-{}", workload.name), "--timeout=60s"]), 65)?;
             }
+            lines.push("Deployment rollout completed.".into());
             push_routes(name, &record.stack, &mut routes);
         }
     }
@@ -344,7 +397,7 @@ fn compose_yaml(stack: &Stack) -> Result<String, String> {
             out.push_str(&format!("    deploy:\n      replicas: {}\n", workload.replicas));
         }
         if workload.port != 0 {
-            out.push_str(&format!("    ports:\n      - \"{}:{}\"\n", workload.port, workload.port));
+            out.push_str(&format!("    ports:\n      - \"127.0.0.1:{}:{}\"\n", workload.port, workload.port));
         }
         if !workload.env.is_empty() {
             out.push_str("    environment:\n");
@@ -402,14 +455,49 @@ fn runtime_name(runtime: Runtime) -> &'static str {
     }
 }
 
+fn bounded(command: &mut Command, seconds: u64) -> Result<(), String> {
+    let mut child = command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()
+        .map_err(|error| error.to_string())?;
+    let deadline = Instant::now() + Duration::from_secs(seconds);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => return Ok(()),
+            Ok(Some(status)) => return Err(format!("Stack provider exited with {status}. Check provider events.")),
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(80)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("Stack provider timed out. Check runtime state.".into());
+            }
+        }
+    }
+}
+
 fn command_ok(program: &str, args: &[&str]) -> bool {
-    Command::new(program).args(args).output().map(|output| output.status.success()).unwrap_or(false)
+    bounded(Command::new(program).args(args), 4).is_ok()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::Host;
+
+    #[test]
+    fn rollback_uses_the_previous_healthy_revision() {
+        let root = std::env::temp_dir().join(format!("pinghub-stack-rollback-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let host = Host::open(&root, "127.0.0.1:9").unwrap();
+        for description in ["A", "B"] {
+            host.upsert_stack("app", Stack { description: description.into(), ..Stack::default() }).unwrap();
+            host.stage_stack("app", false).unwrap();
+            host.finish_stack("app", false, true).unwrap();
+        }
+        assert_eq!(host.stage_stack("app", true).unwrap().0.description, "A");
+        host.finish_stack("app", true, true).unwrap();
+        assert_eq!(host.stack_active("app").unwrap().unwrap().description, "A");
+        assert!(host.stage_stack("app", true).is_err());
+        let _ = std::fs::remove_dir_all(root);
+    }
 
     #[test]
     fn a_native_plan_names_the_command() {

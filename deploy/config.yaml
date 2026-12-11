@@ -20,21 +20,5 @@ certificatesResolvers:
     acme:
       ca: internal
       storage: ./data/certs
-http:
-  routers:
-    whoami:
-      rule: Host(`localhost`)
-      entryPoints:
-        - websecure
-      service: whoami
-      tls:
-        certResolver: local
-  services:
-    whoami:
-      loadBalancer:
-        strategy: roundRobin
-        passHostHeader: true
-        servers:
-          - url: http://whoami:80
 admin:
   address: "0.0.0.0:9080"

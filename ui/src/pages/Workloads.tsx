@@ -30,6 +30,8 @@ const LABELS = { http: "HTTP", grpc: "gRPC", static: "Static delivery", database
 const ALL = Object.keys(LABELS) as Profile[];
 
 export function WorkloadsPage() {
+  const [offset, setOffset] = useState(0);
+  const [total, setTotal] = useState(0);
   const [rows, setRows] = useState<Workload[]>([]);
   const [filter, setFilter] = useState<Profile | "">("");
   const [current, setCurrent] = useState<Workload>();
@@ -43,13 +45,17 @@ export function WorkloadsPage() {
         const next = await send<Detail>("/api/workloads/" + encodeURIComponent(current.id), { signal });
         if (!signal.aborted) setDetail(next);
       } else {
-        setRows(await send<Workload[]>("/api/workloads", { signal }));
+        const page = await send<{rows: Workload[]; total: number}>("/api/workloads?offset=" + offset + "&profile=" + filter, { signal });
+        if (signal.aborted) return;
+        setRows(page.rows);
+        setTotal(page.total);
+        if (offset && !page.rows.length) setOffset(0);
       }
       setError("");
     } catch (failure) {
       if (!signal.aborted) setError((failure as Error).message);
     }
-  }, !logs, current?.id);
+  }, !logs, current?.id ?? filter + offset);
   const hasLogs = !!current && (current.id.startsWith("process:") || (current.profile !== "tcp" && current.routes.length > 0));
 
   return <>
@@ -67,10 +73,15 @@ export function WorkloadsPage() {
         process={current.id.startsWith("process:")} access={current.profile !== "tcp" && current.routes.length > 0} />
     </Suspense> : detail ? <WorkloadDetail detail={detail} /> : <p className="sub" role="status">Reading workload metrics…</p> :
       <article className="card">
-        <label className="workload-filter"><span>Workload type</span><select value={filter} onChange={(event) => setFilter(event.target.value as Profile | "")}>
+        <label className="workload-filter"><span>Workload type</span><select value={filter} onChange={(event) => { setOffset(0); setFilter(event.target.value as Profile | ""); }}>
           <option value="">All types</option>
           {ALL.map((profile) => <option key={profile} value={profile}>{LABELS[profile]}</option>)}
         </select></label>
+        {total > 200 && <div className="row">
+          <button className="btn ghost" disabled={!offset} onClick={() => setOffset(offset - 200)}>Previous</button>
+          {offset + 1}–{offset + rows.length} of {total}
+          <button className="btn ghost" disabled={offset + rows.length >= total} onClick={() => setOffset(offset + 200)}>Next</button>
+        </div>}
         <ul className="job-list">{rows.filter((row) => !filter || row.profile === filter).map((row) =>
           <li key={row.id}><button className="job-row" onClick={() => { setCurrent(row); setDetail(undefined); }}>
             <span>{row.name}<small>{row.group} · {LABELS[row.profile]}</small></span>

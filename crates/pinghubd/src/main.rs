@@ -44,11 +44,18 @@ fn boot() -> anyhow::Result<()> {
     let args = Args::from_env();
     let root = args.root.clone();
     std::fs::create_dir_all(&root)?;
-    let history = Arc::new(HistoryStore::new(&root));
+    if args.explicit && !args.config_file.is_file() {
+        bail!("configuration file {} does not exist", args.config_file.display());
+    }
+    let history = Arc::new(HistoryStore::for_file(args.config_file.clone()));
     let mut config = load_or_create(&history, &args)?;
     if let Some(address) = &args.admin_port {
         config.admin.address = address.clone();
     }
+    // Reserve management before starting any worker or handing over traffic.
+    let admin_socket = std::net::TcpListener::bind(&config.admin.address)
+        .with_context(|| format!("bind admin listener {}", config.admin.address))?;
+    admin_socket.set_nonblocking(true)?;
     let listeners = Arc::new(ListenerShare::new());
     if let Some(path) = &args.inherit {
         wait_for_file(path)?;
@@ -57,7 +64,7 @@ fn boot() -> anyhow::Result<()> {
             listeners.set_ready_file(PathBuf::from(ready));
         }
     }
-    let compiled = compile(&config, 1);
+    let compiled = compile(&config, history.list()?.last().map_or(1, |row| row.id + 1));
     let snapshot = Arc::new(ArcSwap::from_pointee(compiled));
     let cert_dir = config
         .certificates_resolvers
@@ -80,10 +87,15 @@ fn boot() -> anyhow::Result<()> {
     let chain = Arc::new(ChainEnv::new());
 
     let user = env::var("PINGHUB_ADMIN_USER").unwrap_or_else(|_| "admin".into());
-    let (password, generated) = match env::var("PINGHUB_ADMIN_PASSWORD") {
+    let (password, generated) = if let Some(path) = env::var_os("PINGHUB_ADMIN_PASSWORD_FILE") {
+        let secret = std::fs::read_to_string(path).context("read admin password file")?;
+        let secret = secret.trim_end_matches(['\r', '\n']);
+        if secret.is_empty() { bail!("admin password file is empty"); }
+        (secret.to_owned(), false)
+    } else { match env::var("PINGHUB_ADMIN_PASSWORD") {
         Ok(password) if !password.is_empty() => (password, false),
         _ => (generated_password(), true),
-    };
+    }};
 
     let bound = Arc::new(ArcSwap::from_pointee(Vec::<BoundListener>::new()));
 
@@ -210,7 +222,7 @@ fn boot() -> anyhow::Result<()> {
         HealthLoop::new(snapshot.clone(), peers, metrics, admin.applied.subscribe()),
     ));
     server.add_service(background_service("traces", TraceTask { inbox: std::sync::Mutex::new(Some(trace_inbox)) }));
-    server.add_service(background_service("admin", AdminTask { admin: admin.clone() }));
+    server.add_service(background_service("admin", AdminTask { admin: admin.clone(), socket: admin_socket }));
     server.add_service(background_service("supervisor", SupervisorTask { supervisor }));
     let host_address = host.addr();
     server.add_service(background_service("host", HostTask { host }));
@@ -311,8 +323,10 @@ mod tests {
         let container = load_yaml(include_str!("../../../deploy/config.yaml")).expect("container config");
         assert!(container.entry_points.values().any(|entry| entry.address == "0.0.0.0:80"));
         assert_eq!(container.admin.address, "0.0.0.0:9080");
+        assert!(container.http.services.is_empty());
+        let demo = load_yaml(include_str!("../../../deploy/config.demo.yaml")).expect("demo config");
         assert_eq!(
-            container.http.services["whoami"].load_balancer.servers[0].url,
+            demo.http.services["whoami"].load_balancer.servers[0].url,
             "http://whoami:80"
         );
     }
@@ -460,6 +474,7 @@ fn promote_service(supervisor: &Supervisor, project: &str, service: &str) -> Res
 }
 
 struct Args {
+    explicit: bool,
     root: PathBuf,
     config_file: PathBuf,
     demo: bool,
@@ -481,7 +496,11 @@ impl Args {
                 "--inherit" => inherit = args.next().map(PathBuf::from),
                 "--admin-port" => admin_port = args.next(),
                 "--config" => {
-                    if let Some(path) = args.next() {
+                    let Some(path) = args.next() else {
+                        eprintln!("--config requires a file path");
+                        std::process::exit(2);
+                    };
+                    {
                         let path = PathBuf::from(path);
                         root = path.parent().unwrap_or(path.as_path()).to_path_buf();
                         if root.as_os_str().is_empty() {
@@ -489,6 +508,10 @@ impl Args {
                         }
                         config_file = Some(path);
                     }
+                }
+                "--version" | "-V" => {
+                    println!("pinghubd {} ({})", env!("CARGO_PKG_VERSION"), pinghub_admin::BUILD_ID);
+                    std::process::exit(0);
                 }
                 "--help" | "-h" => {
                     println!("pinghubd [--config data/config.yaml] [--demo]");
@@ -501,13 +524,12 @@ impl Args {
                 }
             }
         }
-        if let Ok(path) = env::var("PINGHUB_CONFIG") {
-            let path = PathBuf::from(path);
-            root = path.parent().unwrap_or(path.as_path()).to_path_buf();
-            config_file = Some(path);
-        }
+        let config_file = config_file.or_else(|| env::var_os("PINGHUB_CONFIG").map(PathBuf::from));
+        let explicit = config_file.is_some();
         let config_file = config_file.unwrap_or_else(|| root.join("config.yaml"));
-        Self { root, config_file, demo, inherit, admin_port }
+        root = config_file.parent().filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| std::path::Path::new(".")).to_path_buf();
+        Self { explicit, root, config_file, demo, inherit, admin_port }
     }
 }
 
@@ -560,11 +582,13 @@ fn spawn_replacement(listeners: Arc<ListenerShare>, config: PathBuf, demo: bool,
             pinghub_proxy::close_inherited(*fd);
         }
     }
-    let child = spawned.map_err(|error| error.to_string())?;
+    let mut child = spawned.map_err(|error| error.to_string())?;
     let pid = child.id();
     let started = std::time::Instant::now();
     while !ready.exists() {
-        if started.elapsed() > std::time::Duration::from_secs(40) {
+        if child.try_wait().ok().flatten().is_some() || started.elapsed() > std::time::Duration::from_secs(40) {
+            let _ = child.kill();
+            let _ = child.wait();
             for (_, fd) in &inherited {
                 pinghub_proxy::close_inherited(*fd);
             }
@@ -574,6 +598,13 @@ fn spawn_replacement(listeners: Arc<ListenerShare>, config: PathBuf, demo: bool,
     }
     for (_, fd) in &inherited {
         pinghub_proxy::close_inherited(*fd);
+    }
+    let management = std::net::SocketAddr::from(([127, 0, 0, 1], admin));
+    if child.try_wait().ok().flatten().is_some() ||
+        std::net::TcpStream::connect_timeout(&management, std::time::Duration::from_secs(2)).is_err() {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err("Replacement failed management readiness. Original listeners retained.".into());
     }
     listeners.release();
     Ok(format!("child {pid} is serving the listeners, admin http://127.0.0.1:{admin}"))
@@ -609,17 +640,28 @@ fn spawn_replacement(listeners: Arc<ListenerShare>, config: PathBuf, demo: bool,
         .env("PINGHUB_READY_FILE", &ready)
         .stdout(std::process::Stdio::from(log.try_clone().map_err(|error| error.to_string())?))
         .stderr(std::process::Stdio::from(log));
-    let child = command.spawn().map_err(|error| error.to_string())?;
+    let mut child = command.spawn().map_err(|error| error.to_string())?;
     let pid = child.id();
     if let Err(error) = listeners.save_handoff(&sockets, pid) {
+        let _ = child.kill();
+        let _ = child.wait();
         return Err(format!("{error}\n{}", log_tail(&log_path)));
     }
     let started = std::time::Instant::now();
     while !ready.exists() {
-        if started.elapsed() > std::time::Duration::from_secs(40) {
+        if child.try_wait().ok().flatten().is_some() || started.elapsed() > std::time::Duration::from_secs(40) {
+            let _ = child.kill();
+            let _ = child.wait();
             return Err(format!("child {pid} did not take the listeners\n{}", log_tail(&log_path)));
         }
         std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let management = std::net::SocketAddr::from(([127, 0, 0, 1], admin));
+    if child.try_wait().ok().flatten().is_some() ||
+        std::net::TcpStream::connect_timeout(&management, std::time::Duration::from_secs(2)).is_err() {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err("Replacement failed management readiness. Original listeners retained.".into());
     }
     listeners.release();
     Ok(format!("child {pid} is serving the listeners, admin http://127.0.0.1:{admin}"))
@@ -637,6 +679,7 @@ fn log_tail(path: &std::path::Path) -> String {
 }
 
 struct AdminTask {
+    socket: std::net::TcpListener,
     admin: Arc<Admin>,
 }
 
@@ -644,7 +687,7 @@ struct AdminTask {
 impl BackgroundService for AdminTask {
     async fn start(&self, shutdown: ShutdownWatch) {
         let keys = pinghub_admin::watch_access_keys(self.admin.clone(), shutdown.clone());
-        let serve = serve_admin(self.admin.clone(), wait_for_shutdown(shutdown.clone()));
+        let serve = serve_admin(self.admin.clone(), self.socket.try_clone().expect("reserved admin socket"), wait_for_shutdown(shutdown.clone()));
         let pipelines = self.admin.cicd.serve(wait_for_shutdown(shutdown));
         tokio::join!(keys, serve, pipelines);
     }

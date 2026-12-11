@@ -1,4 +1,7 @@
 fn main() {
+    println!("cargo:rerun-if-env-changed=PINGHUB_BUILD_ID");
+    let id = std::env::var("PINGHUB_BUILD_ID").unwrap_or_else(|_| "local".into());
+    println!("cargo:rustc-env=PINGHUB_BUILD_ID={id}");
     println!("cargo:rerun-if-changed=../../ui/dist");
     println!("cargo:rerun-if-changed=../../Cargo.lock");
     let lock = include_str!("../../Cargo.lock");

@@ -1,0 +1,26 @@
+name: pinghub-demo
+
+services:
+  pinghub:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    ports:
+      # Defaults are the server ports. Override the host side when 80, 443,
+      # or 9080 is already taken. The process inside still listens on 80, 443, and 9080.
+      - "127.0.0.1:${PINGHUB_HTTP_PORT:-8080}:80"
+      - "127.0.0.1:${PINGHUB_HTTPS_PORT:-8443}:443"
+      - "127.0.0.1:${PINGHUB_HTTPS_PORT:-8443}:443/udp"
+      - "127.0.0.1:${PINGHUB_ADMIN_PORT:-9080}:9080"
+    environment:
+      PINGHUB_ADMIN_USER: admin
+      PINGHUB_DEMO: "true"
+    volumes:
+      - pinghub-data:/app/data
+  whoami:
+    image: traefik/whoami
+    expose:
+      - "80"
+
+volumes:
+  pinghub-data:

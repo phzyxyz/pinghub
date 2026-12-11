@@ -80,10 +80,10 @@ export function StacksPage() {
         {stacks.map((stack) => (
           <article className="card" key={stack.name}>
             <div className="svc-head">
-              <div><h2>{stack.name}</h2><p className="hint">{stack.runtime} · {stack.workloads.map((item) => item.name).join(", ") || "no workloads"} · {stack.revisions} revisions</p></div>
+              <div><h2>{stack.name}</h2>{stack.recoveryRequired && <p role="alert">Interrupted change. Roll back to the last healthy revision.</p>}<p className="hint">{stack.runtime} · {stack.workloads.map((item) => item.name).join(", ") || "no workloads"} · {stack.revisions} revisions</p></div>
               <div className="actions">
-                <button className="btn" type="button" onClick={() => api.applyStack(stack.name).then((body) => setPlan(body.lines)).catch((reason: Error) => setError(reason.message))}>Apply</button>
-                <button className="btn ghost" type="button" onClick={() => api.rollbackStack(stack.name).then((body) => { setPlan(body.lines); load(); }).catch((reason: Error) => setError(reason.message))}>Rollback</button>
+                <button className="btn" type="button" disabled={stack.recoveryRequired} onClick={() => api.applyStack(stack.name).then((body) => { setPlan(body.lines); load(); }).catch((reason: Error) => setError(reason.message))}>Apply</button>
+                <button className="btn ghost" type="button" disabled={!stack.recoveryRequired && stack.revisions < 2} onClick={() => api.rollbackStack(stack.name).then((body) => { setPlan(body.lines); load(); }).catch((reason: Error) => setError(reason.message))}>Rollback</button>
                 <button className="btn danger" type="button" onClick={() => { if (window.confirm(`Delete stack ${stack.name}?`)) api.deleteStack(stack.name).then(load).catch((reason: Error) => setError(reason.message)); }}>Delete</button>
               </div>
             </div>

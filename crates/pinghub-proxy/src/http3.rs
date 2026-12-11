@@ -874,7 +874,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("pinghub-h3-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let store = CertStore::open(&dir).unwrap();
-        store.put(issue_local(&store, "localhost").unwrap());
+        store.put(issue_local(&store, "localhost").unwrap()).unwrap();
         let resolver = Arc::new(CertResolver::new());
         resolver.publish(&store);
         let storage = dir.display().to_string().replace('\\', "/");
@@ -1050,7 +1050,7 @@ http:
         let dir = std::env::temp_dir().join(format!("pinghub-h3-cap-{}", listen_addr.port()));
         let _ = std::fs::remove_dir_all(&dir);
         let store = CertStore::open(&dir).unwrap();
-        store.put(issue_local(&store, "localhost").unwrap());
+        store.put(issue_local(&store, "localhost").unwrap()).unwrap();
         let resolver = Arc::new(CertResolver::new());
         resolver.publish(&store);
         let snapshot = Arc::new(ArcSwap::from_pointee(pinghub_config::compile(&pinghub_config::Config::default(), 1)));
@@ -1121,7 +1121,7 @@ http:
         let dir = std::env::temp_dir().join(format!("pinghub-h3-drain-{}", listen_addr.port()));
         let _ = std::fs::remove_dir_all(&dir);
         let store = CertStore::open(&dir).unwrap();
-        store.put(issue_local(&store, "localhost").unwrap());
+        store.put(issue_local(&store, "localhost").unwrap()).unwrap();
         let resolver = Arc::new(CertResolver::new());
         resolver.publish(&store);
         let snapshot = Arc::new(ArcSwap::from_pointee(pinghub_config::compile(&pinghub_config::Config::default(), 1)));
@@ -1177,7 +1177,7 @@ http:
         let dir = std::env::temp_dir().join(format!("pinghub-h3-req-{}", listen_addr.port()));
         let _ = std::fs::remove_dir_all(&dir);
         let store = CertStore::open(&dir).unwrap();
-        store.put(issue_local(&store, "localhost").unwrap());
+        store.put(issue_local(&store, "localhost").unwrap()).unwrap();
         let resolver = Arc::new(CertResolver::new());
         resolver.publish(&store);
         let storage = dir.display().to_string().replace('\\', "/");
@@ -1278,7 +1278,7 @@ http:
         let dir = std::env::temp_dir().join(format!("pinghub-h3-{}-{}", std::process::id(), listen_addr.port()));
         let _ = std::fs::remove_dir_all(&dir);
         let store = CertStore::open(&dir).unwrap();
-        store.put(issue_local(&store, "localhost").unwrap());
+        store.put(issue_local(&store, "localhost").unwrap()).unwrap();
         let resolver = Arc::new(CertResolver::new());
         resolver.publish(&store);
         let storage = dir.display().to_string().replace('\\', "/");

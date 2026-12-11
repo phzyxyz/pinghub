@@ -301,7 +301,12 @@ fn compile_with_registry(
                                 parse_upstream(&server.url).map(|target| CompiledServer {
                                     url: server.url.clone(),
                                     weight: server.weight.max(1),
-                                    tls_slot: lb.tls.as_ref().filter(|_| target.tls).map(|tls| tls_slot(&server.url, tls)),
+                                    // Health, thresholds and in-flight counts belong to the service.
+                                    // Compute this once, outside the request path.
+                                    tls_slot: Some(format!("{name:?}|{:?}|{}|{}",
+                                        lb.health_check, lb.proxy_protocol,
+                                        lb.tls.as_ref().filter(|_| target.tls)
+                                            .map(|tls| tls_slot(&server.url, tls)).unwrap_or_else(|| server.url.clone()))),
                                     target,
                                 })
                             })
@@ -461,7 +466,7 @@ fn header_plan(middlewares: &[(String, Middleware)], services: &HashMap<String, 
                 add(&mut names, name);
             }
             Middleware::ResponseCache { .. } => {
-                for name in ["authorization", "cookie", "cache-control", "pragma", "if-none-match", "if-modified-since", "range", "if-range"] {
+                for name in ["authorization", "cookie", "accept-encoding", "cache-control", "pragma", "if-none-match", "if-modified-since", "range", "if-range"] {
                     add(&mut names, name);
                 }
             }

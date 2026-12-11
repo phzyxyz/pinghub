@@ -28,16 +28,23 @@ pub struct HistoryAudit {
 }
 
 pub struct HistoryStore {
+    file: PathBuf,
     root: PathBuf,
 }
 
 impl HistoryStore {
     pub fn new(root: impl Into<PathBuf>) -> Self {
-        Self { root: root.into() }
+        let root = root.into();
+        Self { file: root.join("config.yaml"), root }
+    }
+
+    pub fn for_file(file: PathBuf) -> Self {
+        let root = file.parent().filter(|dir| !dir.as_os_str().is_empty()).unwrap_or(Path::new(".")).to_path_buf();
+        Self { root, file }
     }
 
     pub fn config_path(&self) -> PathBuf {
-        self.root.join("config.yaml")
+        self.file.clone()
     }
 
     pub fn root(&self) -> &Path {
@@ -124,7 +131,13 @@ impl HistoryStore {
     }
 
     fn history_dir(&self) -> PathBuf {
-        self.root.join("history")
+        if self.file.file_name().is_some_and(|name| name == "config.yaml") {
+            self.root.join("history")
+        } else {
+            let mut name = self.file.file_name().unwrap_or_default().to_owned();
+            name.push(".history");
+            self.root.join(name)
+        }
     }
 
     fn next_id(&self) -> std::io::Result<u64> {

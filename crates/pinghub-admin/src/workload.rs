@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
@@ -84,6 +84,11 @@ async fn requests(State(state): State<Arc<Admin>>, Path(id): Path<String>) -> Re
 fn inventory(state: &Admin) -> Vec<Workload> {
     let snapshot = state.snapshot.load_full();
     let mut rows = Vec::new();
+    let mut health = HashMap::new();
+    for peer in state.metrics.overview().upstreams {
+        let ready = health.entry(peer.service).or_insert(true);
+        *ready &= peer.healthy;
+    }
     for (name, routes) in snapshot.config.http.routers.iter() {
         let protocol = snapshot
             .config
@@ -125,7 +130,11 @@ fn inventory(state: &Admin) -> Vec<Workload> {
                 name: name.clone(),
                 group: "Proxy route".into(),
                 profile,
-                state: "configured".into(),
+                state: if snapshot.services.get(&routes.service).is_some_and(|s| s.health_check.is_some()) {
+                    match health.get(&routes.service) {
+                        Some(true) => "healthy", Some(false) => "degraded", None => "checking",
+                    }
+                } else { "configured" }.into(),
                 routes: vec![name.clone()],
             });
         }
@@ -184,7 +193,6 @@ fn inventory(state: &Admin) -> Vec<Workload> {
             routes,
         });
     }
-    rows.truncate(MAX_ROWS);
     rows
 }
 
@@ -204,9 +212,25 @@ async fn sample_index(state: &Arc<Admin>, sampling: &mut Sampling) -> Vec<Worklo
     rows
 }
 
-async fn index(State(state): State<Arc<Admin>>) -> Json<Vec<Workload>> {
+#[derive(serde::Deserialize)]
+struct Page {
+    offset: Option<usize>,
+    profile: Option<String>,
+}
+
+async fn index(State(state): State<Arc<Admin>>, Query(page): Query<Page>) -> Response {
     let mut sampling = state.workloads.lock().await;
-    Json(sample_index(&state, &mut sampling).await)
+    let mut rows = sample_index(&state, &mut sampling).await;
+    if let Some(profile) = page.profile.filter(|v| !v.is_empty()) {
+        rows.retain(|row| row.profile == profile);
+    }
+    if let Some(offset) = page.offset {
+        let total = rows.len();
+        let rows: Vec<_> = rows.into_iter().skip(offset).take(MAX_ROWS).collect();
+        return Json(json!({"total": total, "rows": rows})).into_response();
+    }
+    rows.truncate(MAX_ROWS);
+    Json(rows).into_response()
 }
 
 async fn detail(State(state): State<Arc<Admin>>, Path(id): Path<String>) -> Response {
@@ -223,6 +247,11 @@ async fn detail(State(state): State<Arc<Admin>>, Path(id): Path<String>) -> Resp
         .find(|row| row.id == id)
     else {
         return (StatusCode::NOT_FOUND, Json(msg("Workload not found."))).into_response();
+    };
+    drop(sampling);
+    let _permit = match state.sample_limit.try_acquire() {
+        Ok(p) => p,
+        Err(_) => return (StatusCode::TOO_MANY_REQUESTS, Json(msg("Workload sampling busy. Retry shortly."))).into_response(),
     };
     let hosts: Vec<_> = row.routes.iter().map(String::as_str).collect();
     let proxy =
@@ -243,6 +272,7 @@ async fn detail(State(state): State<Arc<Admin>>, Path(id): Path<String>) -> Resp
             tokio::task::spawn_blocking(move || inspect_processes(&source, &owned.0, &owned.1))
                 .await;
         if let Ok((mut roots, children, last_exit)) = result {
+            let mut sampling = state.workloads.lock().await;
             sampling
                 .process
                 .retain(|_, previous| previous.at.elapsed() < Duration::from_secs(20));
@@ -278,7 +308,9 @@ async fn detail(State(state): State<Arc<Admin>>, Path(id): Path<String>) -> Resp
         .get(&exporter_key)
         .cloned();
     let exported = if let Some(config) = config {
-        workload_exporter::read(&config).await.map(|value| {
+        let reading = workload_exporter::read(&config).await;
+        let mut sampling = state.workloads.lock().await;
+        reading.map(|value| {
             sampling.exporter.retain(|_, (last, _)| last.elapsed() < Duration::from_secs(60));
             let now = Instant::now();
             let previous = sampling.exporter.get(&row.id);
@@ -306,7 +338,9 @@ async fn detail(State(state): State<Arc<Admin>>, Path(id): Path<String>) -> Resp
     };
     let database = if row.profile == "database" && exported.is_none() {
         if let Some(name) = row.id.strip_prefix("deployment:") {
-            deployment::database_counters(&state, name).await.map(|(connections, transactions)| {
+            let counters = deployment::database_counters(&state, name).await;
+            let mut sampling = state.workloads.lock().await;
+            counters.map(|(connections, transactions)| {
                 let now = Instant::now();
                 let rate = sampling.database.insert(name.to_owned(), (now, transactions))
                     .filter(|(_, last)| *last <= transactions)
@@ -324,6 +358,7 @@ async fn detail(State(state): State<Arc<Admin>>, Path(id): Path<String>) -> Resp
         "sessions": sessions, "sessionTotals": session_totals, "protocols": state.metrics.protocol_view(Some(&hosts)), "lastExit": exit, "database": database, "exported": exported, "assetCache": asset_cache,
         "inspector": state.metrics.inspector_enabled() && !hosts.is_empty() && row.profile != "tcp",
     }));
+    let mut sampling = state.workloads.lock().await;
     if sampling.details.len() < MAX_ROWS {
         sampling.details.insert(id, (Instant::now(), view.clone()));
     }

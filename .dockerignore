@@ -3,3 +3,8 @@ target
 data
 ui/node_modules
 ui/dist
+
+.env
+*.pem
+*.key
+secrets

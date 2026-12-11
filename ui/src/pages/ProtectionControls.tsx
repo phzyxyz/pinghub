@@ -100,7 +100,7 @@ export function ProtectionSettings({ view, onApply }: { view: ConfigView; onAppl
       setNote("");
       setPending(true);
       try {
-        const next = await api.setTrafficProtection(draft);
+        const next = await api.setTrafficProtection(view.revision, draft);
         onApply(next);
         setDraft(next.config.trafficProtection ?? {});
         setNote("Traffic protection updated.");

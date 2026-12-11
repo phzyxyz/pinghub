@@ -22,6 +22,7 @@ const PROBE_TIMEOUT: Duration = Duration::from_millis(800);
 #[serde(rename_all = "camelCase")]
 pub(crate) struct About {
     pinghub: &'static str,
+    revision: &'static str,
     pingora: &'static str,
     platform: &'static str,
     architecture: &'static str,
@@ -29,6 +30,7 @@ pub(crate) struct About {
 
 fn build() -> About {
     About {
+        revision: crate::BUILD_ID,
         pinghub: env!("CARGO_PKG_VERSION"),
         pingora: env!("PINGHUB_PINGORA_VERSION"),
         platform: std::env::consts::OS,
@@ -85,11 +87,24 @@ pub(crate) async fn run(State(state): State<Arc<Admin>>) -> Response {
         disk_check(state.history.root()),
         state.docker_discovery.diagnostic(),
     );
+    let (dropped, errors, last) = state.logs.write_health();
+    let log_status = if errors > 0 || dropped > 0 { "warning" } else if last == 0 { "skipped" } else { "pass" };
+    let config = state.history.config_path();
+    let writable = config.parent().is_some_and(|root| {
+        let probe = root.join(format!(".write-check-{}", crate::fresh_token()));
+        pinghub_config::write_atomic(&probe, b"").is_ok() && std::fs::remove_file(&probe).is_ok()
+    });
+    let pending = state.host.list_stacks().iter().filter(|record| record.recovery_required).count();
     Json(Report {
         build: build(),
         at_unix: now,
         checks: vec![
             listeners,
+            check("Configuration storage", if writable { "pass" } else { "fail" },
+                format!("{} · live revision {}", config.display(), snapshot.version)),
+            check("Stack recovery", if pending == 0 { "pass" } else { "warning" }, format!("{pending} interrupted changes")),
+            check("Access log", log_status,
+                format!("{dropped} dropped · {errors} write errors · last recorded event (Unix ms) {last}")),
             certificates,
             upstreams,
             disk,

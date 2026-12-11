@@ -14,6 +14,10 @@ fn main() {
 
 fn run() -> Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
+    if args.first().is_some_and(|arg| arg == "--version" || arg == "-V") {
+        println!("pinghubctl {} ({})", env!("CARGO_PKG_VERSION"), option_env!("PINGHUB_BUILD_ID").unwrap_or("local"));
+        return Ok(());
+    }
     if args
         .first()
         .is_none_or(|arg| arg == "--help" || arg == "migrate" && args.len() == 1)

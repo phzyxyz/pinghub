@@ -40,7 +40,7 @@ Download the local CA from the Certificates page and trust it if you want the br
 - Access log tail and a 15 minute status overview.
 - Projects: a process manager for grouped frontend, backend, database, worker, and cron services. The catalog is `data/projects.yaml`. Pinghubd resurrects services left online.
 
-TLS uses rustls, including on Windows. Tokio is pinned to 1.47.1 because Pingora 0.9 accepts a connection with a zero-capacity buffer that later Tokio releases reject. Keep CMake on `PATH` for Pingora's zlib-ng build. Run `npm ci` and `npm run build` from `ui/` before `cargo build --locked`. The daemon serves the embedded `ui/dist` assets.
+TLS uses rustls, including on Windows. The lockfile includes Pingora 0.9.1 with the zero-capacity read fix. Keep CMake on `PATH` for Pingora's zlib-ng build. Run `npm ci` and `npm run build` from `ui/` before `cargo build --locked`. The daemon serves the embedded `ui/dist` assets.
 
 ## Admin
 
@@ -48,7 +48,7 @@ Set `PINGHUB_ADMIN_USER` and `PINGHUB_ADMIN_PASSWORD`. The password is not read 
 
 Basic-auth users are stored as `name:password`. The API returns `name:***`. Applying that redacted value keeps the stored password.
 
-The Config page also shows the same proxy as an nginx file: `listen`, `server_name`, `location`, `upstream`, and `proxy_pass`. Applying that file replaces the live snapshot, and the forms edit that snapshot too. A `pinghub_*` directive keeps a Pinghub field nginx does not name.
+The Config page offers YAML and Nginx views. Preview before Apply. Unsafe Nginx conversions are refused. External clients should follow the [revision contract and upgrade notes](CHANGELOG.md).
 
 ## Migration and deployments
 
@@ -107,9 +107,9 @@ Linux reads `/proc` for process and host counters, including Alpine. Clock ticks
 
 ## Docker
 
-`deploy/compose.yaml` builds the console and the binary. The builder image is Rust 1.99, because the lockfile does not compile on 1.85. The image uses `tini` so the process is not PID 1. Inside the container the proxy listens on 80 and 443 and the console on 9080. The first start copies `deploy/config.yaml`. The sample upstream is `http://whoami:80`.
+Production Compose starts without a demo route. Set `PINGHUB_ADMIN_SECRET` to an absolute path outside the build context containing a unique password, readable by container UID 10001. Run `docker compose -f deploy/compose.yaml up -d --build`. Keep this network dedicated to trusted services. Administration is on the host loopback at 9080. Containers on the bridge can also reach the admin port. Use a private management network or local forwarding. Verify volume permissions before upgrading a root-owned data directory.
 
-Host ports default to `80`, `443`, and `127.0.0.1:9080`. Set `PINGHUB_HTTP_PORT`, `PINGHUB_HTTPS_PORT`, and `PINGHUB_ADMIN_PORT` when those host ports are already taken. `podman compose` and `docker compose` both run this file. On this machine the Docker client talks to Podman, because that is the engine listening on the Docker pipe. Caddy owns host 80 and 443 and the demo owns 9080, so the checked run published `18080`, `18443`, and `127.0.0.1:19080`.
+For a disposable demo run `docker compose -f deploy/compose.demo.yaml up -d --build`. The demo maps loopback 8080 and 8443, includes a sample backend and generates a password on startup. Keep logs private. Set `PINGHUB_HTTP_PORT`, `PINGHUB_HTTPS_PORT` and `PINGHUB_ADMIN_PORT` to change host ports. The minimal image supports Compose export. Managed deployments require a separately installed and configured provider. Discovery also requires explicit engine access.
 
 ## Layout
 
@@ -125,6 +125,6 @@ Host ports default to `80`, `443`, and `127.0.0.1:9080`. Set `PINGHUB_HTTP_PORT`
 | `crates/pinghub-middleware` | Middleware steps |
 | `ui` | React console |
 
-## Later
+## Access policies
 
 Routers can require JWTs, named API keys, and per-caller rate limits. See [Per-route access policies](docs/operations.md#per-route-access-policies). Later gateway features include on-demand TLS, Kubernetes discovery, OIDC browser sign-in, WAF, and shared rate limits.

@@ -40,8 +40,16 @@ pub struct AccessEvent {
     pub bytes_out: u64,
 }
 
+#[derive(Default)]
+struct LogCounters {
+    drops: AtomicU64,
+    errors: AtomicU64,
+    last_ms: AtomicU64,
+}
+
 #[derive(Clone)]
 pub struct LogHub {
+    counters: Arc<LogCounters>,
     tx: broadcast::Sender<AccessEvent>,
     enabled: Arc<AtomicBool>,
     #[cfg_attr(not(test), allow(dead_code))]
@@ -68,17 +76,32 @@ impl LogHub {
             file: None,
             bytes: 0,
         }));
+        let counters = Arc::new(LogCounters::default());
+        let stats = counters.clone();
         let writer = Arc::clone(&file);
         let _ = std::thread::Builder::new().name("pinghub-access".into()).spawn(move || {
             while let Ok(event) = incoming.recv() {
-                match writer.try_lock() {
+                let written = match writer.try_lock() {
                     Ok(mut guard) => guard.write(&event),
                     Err(TryLockError::Poisoned(poison)) => poison.into_inner().write(&event),
-                    Err(TryLockError::WouldBlock) => {}
+                    Err(TryLockError::WouldBlock) => {
+                        stats.drops.fetch_add(1, Ordering::Relaxed);
+                        continue;
+                    }
+                };
+                if written {
+                    stats.last_ms.store(event.at_unix_ms, Ordering::Relaxed);
+                } else {
+                    stats.errors.fetch_add(1, Ordering::Relaxed);
                 }
             }
         });
-        Self { tx, enabled: Arc::new(AtomicBool::new(false)), file, disk }
+        Self { tx, enabled: Arc::new(AtomicBool::new(false)), file, disk, counters }
+    }
+
+    pub fn write_health(&self) -> (u64, u64, u64) {
+        let read = |c: &AtomicU64| c.load(Ordering::Relaxed);
+        (read(&self.counters.drops), read(&self.counters.errors), read(&self.counters.last_ms))
     }
 
     pub fn set_enabled(&self, enabled: bool) {
@@ -96,7 +119,9 @@ impl LogHub {
     /// of holding the request.
     pub fn publish(&self, event: AccessEvent) {
         if self.enabled.load(Ordering::Acquire) {
-            let _ = self.disk.try_send(event.clone());
+            if self.disk.try_send(event.clone()).is_err() {
+                self.counters.drops.fetch_add(1, Ordering::Relaxed);
+            }
         }
         let _ = self.tx.send(event);
     }
@@ -127,10 +152,10 @@ const ACCESS_MAX: u64 = 10 * 1024 * 1024;
 const ACCESS_KEEP: usize = 5;
 
 impl AccessFile {
-    fn write(&mut self, event: &AccessEvent) {
+    fn write(&mut self, event: &AccessEvent) -> bool {
         if self.bytes >= ACCESS_MAX {
             self.file = None;
-            rotate_access(&self.path);
+            if rotate_access(&self.path).is_err() { return false; }
             self.bytes = 0;
         }
         if self.file.is_none() {
@@ -140,22 +165,27 @@ impl AccessFile {
             self.file = OpenOptions::new().create(true).append(true).open(&self.path).ok();
             self.bytes = std::fs::metadata(&self.path).map(|meta| meta.len()).unwrap_or(0);
         }
-        let Some(file) = self.file.as_mut() else { return };
-        let Ok(line) = serde_json::to_string(event) else { return };
+        let Some(file) = self.file.as_mut() else { return false };
+        let Ok(line) = serde_json::to_string(event) else { return false };
         if writeln!(file, "{line}").is_ok() {
             self.bytes += line.len() as u64 + 1;
+            true
         } else {
             self.file = None;
+            false
         }
     }
 }
 
-fn rotate_access(path: &Path) {
-    let _ = std::fs::remove_file(numbered(path, ACCESS_KEEP));
+fn rotate_access(path: &Path) -> std::io::Result<()> {
+    let ignore_absent = |error: std::io::Error| {
+        if error.kind() == std::io::ErrorKind::NotFound { Ok(()) } else { Err(error) }
+    };
+    std::fs::remove_file(numbered(path, ACCESS_KEEP)).or_else(ignore_absent)?;
     for index in (1..ACCESS_KEEP).rev() {
-        let _ = std::fs::rename(numbered(path, index), numbered(path, index + 1));
+        std::fs::rename(numbered(path, index), numbered(path, index + 1)).or_else(ignore_absent)?;
     }
-    let _ = std::fs::rename(path, numbered(path, 1));
+    std::fs::rename(path, numbered(path, 1)).or_else(ignore_absent)
 }
 
 fn numbered(path: &Path, index: usize) -> PathBuf {
@@ -810,7 +840,7 @@ impl Metrics {
     }
 
     pub fn retain_upstreams(&self, live: &std::collections::HashSet<String>) {
-        lock(&self.upstreams).retain(|_, stat| live.contains(&stat.url));
+        lock(&self.upstreams).retain(|key, _| live.contains(key));
     }
 
     pub fn retain_routers(&self, live: &std::collections::HashSet<String>) {
@@ -1430,7 +1460,7 @@ mod tests {
         metrics.set_upstream(UpstreamStat { service: "app".into(), url: "http://old".into(), healthy: true, in_flight: 0, fails: 0 });
         metrics.set_upstream(UpstreamStat { service: "app".into(), url: "http://new".into(), healthy: true, in_flight: 1, fails: 0 });
         let mut live = std::collections::HashSet::new();
-        live.insert("http://new".into());
+        live.insert("app|http://new".into());
         metrics.retain_upstreams(&live);
         let upstreams = metrics.overview().upstreams;
         assert_eq!(upstreams.len(), 1);

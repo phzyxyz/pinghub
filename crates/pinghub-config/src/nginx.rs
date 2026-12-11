@@ -291,6 +291,7 @@ pub fn from_nginx(text: &str) -> Result<Config, String> {
         observe: crate::ObserveConfig::default(),
         traffic_protection: Default::default(),
         docker_discovery: Default::default(),
+        managed_routes: Default::default(),
     };
     let mut servers = Vec::new();
     let mut proxy_protocol = Vec::new();

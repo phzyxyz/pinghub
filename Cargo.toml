@@ -33,19 +33,17 @@ http = "1"
 humantime = "2"
 instant-acme = { version = "0.8", default-features = false, features = ["hyper-rustls", "rcgen", "ring"] }
 ipnet = "2"
-pingora = { version = "0.9", default-features = false }
+pingora = { version = "0.9.1", default-features = false }
 rcgen = { version = "0.14", features = ["pem", "x509-parser"] }
 regex = "1"
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = "1.0.157"
 serde_yaml = "0.9"
 sha2 = "0.10"
 subtle = "2"
 thiserror = "2"
-# Pingora 0.9 builds a placeholder `BufStream` with capacity 0 and replaces it
-# after accept. Tokio 1.48+ rejects that capacity, so the listener thread
-# panics on the first connection. 1.47 still allows it.
-tokio = { version = "=1.47.1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "io-util", "fs", "signal", "process"] }
+# Pingora 0.9.1 handles a zero capacity read buffer on newer Tokio.
+tokio = { version = "1.53.3", features = ["rt-multi-thread", "macros", "net", "time", "sync", "io-util", "fs", "signal", "process"] }
 tower-http = { version = "0.6", features = ["fs", "trace"] }
 tracing = "0.1"
 x509-parser = "0.16"

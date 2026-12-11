@@ -2,6 +2,7 @@
 name = "pinghub-proxy"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
@@ -10,7 +11,7 @@ anyhow.workspace = true
 arc-swap.workspace = true
 async-trait.workspace = true
 brotli = "3.5"
-zstd = "0.13"
+zstd = "0.13.4"
 bytes.workspace = true
 flate2.workspace = true
 h3 = "0.0.8"

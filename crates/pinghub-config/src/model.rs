@@ -29,6 +29,16 @@ pub struct Config {
     pub traffic_protection: TrafficProtection,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub docker_discovery: BTreeMap<String, DockerApproval>,
+    /// Last host and destination assigned by managed route attachment.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub managed_routes: BTreeMap<String, ManagedRoute>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ManagedRoute {
+    pub host: String,
+    pub upstream: String,
 }
 
 impl Default for Config {
@@ -81,6 +91,7 @@ impl Default for Config {
             observe: ObserveConfig::default(),
             traffic_protection: TrafficProtection::default(),
             docker_discovery: BTreeMap::new(),
+            managed_routes: BTreeMap::new(),
         }
     }
 }

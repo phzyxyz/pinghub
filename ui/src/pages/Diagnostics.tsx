@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { send } from "../api";
 import "./diagnostics.css";
 
-type Build = { pinghub: string; pingora: string; platform: string; architecture: string };
+type Build = { revision: string; pinghub: string; pingora: string; platform: string; architecture: string };
 type Check = { name: string; status: "pass" | "warning" | "fail" | "skipped"; detail: string };
 type Report = { build: Build; atUnix: number; checks: Check[] };
 
@@ -57,6 +57,7 @@ export default function Diagnostics() {
         <h2>Build</h2>
         <dl className="job-summary">
           <dt>Pinghub</dt><dd className="mono">{build?.pinghub ?? "—"}</dd>
+          <dt>Revision</dt><dd className="mono">{build?.revision ?? "—"}</dd>
           <dt>Pingora</dt><dd className="mono">{build?.pingora ?? "—"}</dd>
           <dt>Platform</dt><dd className="mono">{build ? build.platform + " · " + build.architecture : "—"}</dd>
         </dl>

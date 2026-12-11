@@ -235,6 +235,10 @@ impl Hub {
             )
             .await
             {
+                if stored.headers.iter().any(|(name, _)| name.eq_ignore_ascii_case("vary") || name.eq_ignore_ascii_case("content-encoding")) {
+                    chain.cache.invalidate(&key);
+                    return;
+                }
                 if stored.status == 304 {
                     match cache_ttl(&stored.headers, plan.ttl_seconds) {
                         Some(ttl) => {
@@ -361,6 +365,8 @@ impl ProxyHttp for Hub {
             router: shared_name(),
             service: shared_name(),
             request: RequestMut {
+                generation: 0,
+                route: shared_name(),
                 method: Cow::Borrowed(""),
                 host: String::new(),
                 path: String::new(),
@@ -684,6 +690,8 @@ impl ProxyHttp for Hub {
         };
         let mut headers_rewritten = router.rewrites_request_headers;
         let mut request = RequestMut {
+            generation: snapshot.version,
+            route: router.name.clone(),
             method: std::mem::take(&mut ctx.method),
             host: std::mem::take(&mut ctx.host),
             path: std::mem::take(&mut ctx.path),
@@ -1245,7 +1253,7 @@ impl ProxyHttp for Hub {
             } else {
                 upstream.headers.get("set-cookie").is_some()
             };
-            if !ctx.error_replace && cacheable_status(status) && !has_cookie {
+            if !ctx.error_replace && ctx.request.method != "HEAD" && cacheable_status(status) && !has_cookie {
                 if let Some(ttl) = cache_ttl(&cache_decision_headers(upstream), plan.ttl_seconds) {
                     ctx.cache_key = Some(plan.key.clone());
                     ctx.cache_status = status;

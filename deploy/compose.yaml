@@ -14,13 +14,18 @@ services:
       - "127.0.0.1:${PINGHUB_ADMIN_PORT:-9080}:9080"
     environment:
       PINGHUB_ADMIN_USER: admin
-      PINGHUB_ADMIN_PASSWORD: pinghub
+      PINGHUB_ADMIN_PASSWORD_FILE: /run/secrets/admin_password
+    secrets:
+      - admin_password
+    security_opt:
+      - no-new-privileges:true
+    cap_drop: [ALL]
+    cap_add: [NET_BIND_SERVICE]
     volumes:
       - pinghub-data:/app/data
-  whoami:
-    image: traefik/whoami
-    expose:
-      - "80"
+secrets:
+  admin_password:
+    file: ${PINGHUB_ADMIN_SECRET:?Set PINGHUB_ADMIN_SECRET to a readable password file}
 
 volumes:
   pinghub-data:

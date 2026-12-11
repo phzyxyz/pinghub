@@ -29,6 +29,7 @@ impl CertRecord {
 pub struct CertStore {
     dir: PathBuf,
     records: RwLock<HashMap<String, CertRecord>>,
+    writer: std::sync::Mutex<()>,
     renew: RwLock<HashSet<String>>,
     retry_after: RwLock<HashMap<String, std::time::Instant>>,
     pub(crate) issuer: tokio::sync::Mutex<()>,
@@ -48,18 +49,23 @@ impl CertStore {
                     continue;
                 }
                 let text = fs::read_to_string(meta_path)?;
-                if let Ok(record) = serde_json::from_str::<CertRecord>(&text) {
-                    records.insert(record.name.clone(), record);
-                }
+                let record: CertRecord = serde_json::from_str(&text).map_err(|_| std::io::Error::new(
+                    std::io::ErrorKind::InvalidData, "certificate metadata is unreadable, restore the certificate store from backup"))?;
+                records.insert(record.name.clone(), record);
             }
         }
         Ok(Self {
             dir,
             records: RwLock::new(records),
+            writer: std::sync::Mutex::new(()),
             renew: RwLock::new(HashSet::new()),
             retry_after: RwLock::new(HashMap::new()),
             issuer: tokio::sync::Mutex::new(()),
         })
+    }
+
+    pub fn try_issuer(&self) -> Result<tokio::sync::MutexGuard<'_, ()>, tokio::sync::TryLockError> {
+        self.issuer.try_lock()
     }
 
     pub fn request_renew(&self, name: &str) {
@@ -103,16 +109,21 @@ impl CertStore {
         records
     }
 
-    pub fn put(&self, record: CertRecord) {
-        self.retry_after.write().expect("certificate retry").remove(&record.name);
-        let dir = self.dir.join("names").join(safe_name(&record.name));
-        let _ = fs::create_dir_all(&dir);
-        let _ = fs::write(dir.join("cert.pem"), &record.cert_pem);
-        let _ = fs::write(dir.join("key.pem"), &record.key_pem);
-        if let Ok(json) = serde_json::to_vec_pretty(&record) {
-            let _ = fs::write(dir.join("meta.json"), json);
+    pub fn put(&self, record: CertRecord) -> std::io::Result<()> {
+        let _writer = self.writer.lock().unwrap_or_else(|p| p.into_inner());
+        let component = safe_name(&record.name);
+        if component.is_empty() || component == "." || component == ".." {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid certificate name"));
         }
+        let dir = self.dir.join("names").join(component);
+        fs::create_dir_all(&dir)?;
+        // One atomic, private record contains both halves of the generation.
+        // Older stores used the same record plus redundant PEM files.
+        let data = serde_json::to_vec(&record).map_err(std::io::Error::other)?;
+        pinghub_config::write_atomic(&dir.join("meta.json"), &data)?;
+        self.retry_after.write().expect("certificate retry").remove(&record.name);
         self.records.write().expect("certs").insert(record.name.clone(), record);
+        Ok(())
     }
 
     pub fn mark(&self, name: &str, status: &str, error: Option<String>) {

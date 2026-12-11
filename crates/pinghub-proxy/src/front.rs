@@ -1290,7 +1290,7 @@ http:
         let dir = std::env::temp_dir().join(format!("pinghub-mtls-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let store = CertStore::open(&dir).unwrap();
-        store.put(issue_local(&store, "localhost").unwrap());
+        store.put(issue_local(&store, "localhost").unwrap()).unwrap();
         let resolver = Arc::new(CertResolver::new());
         resolver.publish(&store);
 

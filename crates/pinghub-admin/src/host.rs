@@ -14,7 +14,7 @@ use pinghub_supervisor::{Desired, Instances, Kind, ServiceSpec};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use crate::{mutate, Admin};
+use crate::Admin;
 
 pub fn routes(router: Router<Arc<Admin>>) -> Router<Arc<Admin>> {
     router
@@ -91,7 +91,7 @@ async fn save_site(State(state): State<Arc<Admin>>, Json(body): Json<Named<Site>
     match state.host.upsert_site(&body.name, body.item) {
         Ok(()) => {
             if let Some(site) = state.host.list_sites().into_iter().find(|site| site.name == body.name) {
-                if !site.site.host.is_empty() {
+                {
                     let attached = attach(&state, &format!("site-{}", body.name), &site.site.host, &format!("http://{}", state.host.addr())).await;
                     if !attached.status().is_success() {
                         return route_error("Site saved", attached).await;
@@ -107,7 +107,8 @@ async fn save_site(State(state): State<Arc<Admin>>, Json(body): Json<Named<Site>
 async fn delete_site(State(state): State<Arc<Admin>>, Path(name): Path<String>) -> Response {
     match state.host.delete_site(&name) {
         Ok(()) => {
-            let _ = detach(&state, &format!("site-{name}")).await;
+            let result = detach(&state, &format!("site-{name}")).await;
+            if !result.status().is_success() { return route_error("Content removed", result).await; }
             Json(state.host.list_sites()).into_response()
         }
         Err(error) => fail(error),
@@ -237,11 +238,15 @@ async fn stacks(State(state): State<Arc<Admin>>) -> impl IntoResponse {
     Json(state.host.list_stacks())
 }
 
-async fn runtimes(State(state): State<Arc<Admin>>) -> impl IntoResponse {
-    Json(state.host.runtimes())
+async fn runtimes(State(state): State<Arc<Admin>>) -> Response {
+    match tokio::task::spawn_blocking(move || state.host.runtimes()).await {
+        Ok(info) => Json(info).into_response(),
+        Err(_) => fail("Runtime detection was interrupted.".into()),
+    }
 }
 
 async fn save_stack(State(state): State<Arc<Admin>>, Path(name): Path<String>, Json(stack): Json<Stack>) -> Response {
+    let _gate = state.deployment.lock().await;
     match state.host.upsert_stack(&name, stack) {
         Ok(()) => Json(state.host.list_stacks()).into_response(),
         Err(error) => fail(error),
@@ -249,15 +254,16 @@ async fn save_stack(State(state): State<Arc<Admin>>, Path(name): Path<String>, J
 }
 
 async fn delete_stack(State(state): State<Arc<Admin>>, Path(name): Path<String>) -> Response {
+    let _gate = state.deployment.lock().await;
+    if state.host.list_stacks().iter().any(|s| s.name == name && s.recovery_required) {
+        return fail("Recover the interrupted stack before deleting it.".into());
+    }
+    if let Ok(Some(old)) = state.host.stack_active(&name) {
+        let empty = Stack { runtime: old.runtime, project: old.project.clone(), ..Stack::default() };
+        if let Err(error) = activate_stack(&state, &name, empty, Some(old)).await { return fail(error); }
+    }
     match state.host.delete_stack(&name) {
-        Ok(removed) => {
-            let project = name.clone();
-            for service in removed {
-                let _ = state.supervisor.delete_service(&project, &service);
-                let _ = detach(&state, &format!("stack-{name}-{service}")).await;
-            }
-            Json(state.host.list_stacks()).into_response()
-        }
+        Ok(_) => Json(state.host.list_stacks()).into_response(),
         Err(error) => fail(error),
     }
 }
@@ -270,37 +276,107 @@ async fn plan_stack(State(state): State<Arc<Admin>>, Path(name): Path<String>) -
 }
 
 async fn apply_stack(State(state): State<Arc<Admin>>, Path(name): Path<String>) -> Response {
-    match state.host.apply_stack(&name) {
-        Ok(report) => finish_apply(&state, &name, report).await,
-        Err(error) => fail(error),
-    }
+    change_stack(state, name, false).await
 }
 
 async fn rollback_stack(State(state): State<Arc<Admin>>, Path(name): Path<String>) -> Response {
-    match state.host.rollback_stack(&name) {
-        Ok(report) => finish_apply(&state, &name, report).await,
-        Err(error) => fail(error),
-    }
+    change_stack(state, name, true).await
 }
 
-async fn finish_apply(state: &Arc<Admin>, name: &str, report: pinghub_host::ApplyReport) -> Response {
-    for service in &report.remove_native {
-        let project = report.native.first().map(|item| item.project.as_str()).unwrap_or(name);
-        let _ = state.supervisor.delete_service(project, service);
+async fn change_stack(state: Arc<Admin>, name: String, rollback: bool) -> Response {
+    // Finish the transaction even when the browser disconnects.
+    let task = tokio::spawn(async move {
+        let _gate = state.deployment.lock().await;
+        let (target, previous, recovering) = match state.host.stage_stack(&name, rollback) {
+            Ok(pair) => pair,
+            Err(error) => return fail(error),
+        };
+        if !recovering && target.runtime == pinghub_host::StackRuntime::Native {
+            let project = if target.project.is_empty() { &name } else { &target.project };
+            for w in &target.workloads {
+                if state.supervisor.has_service(project, &w.name) &&
+                    !previous.as_ref().is_some_and(|p| p.workloads.iter().any(|active| active.name == w.name)) {
+                    if let Err(error) = state.host.finish_stack(&name, false, false) { return fail(error); }
+                    return fail(format!("A service named {} already exists outside this stack.", w.name));
+                }
+            }
+        }
+        let result = activate_stack(&state, &name, target.clone(), previous.clone()).await
+            .and_then(|lines| state.host.finish_stack(&name, rollback, !recovering).map(|_| lines));
+        match result {
+            Ok(lines) => Json(json!({"lines": lines, "stacks": state.host.list_stacks()})).into_response(),
+            Err(error) if recovering => fail(format!("Recovery required. {error}")),
+            Err(error) => {
+                let restore = previous.unwrap_or_else(|| Stack {
+                    runtime: target.runtime, project: target.project.clone(), ..Stack::default()
+                });
+                let recovery = activate_stack(&state, &name, restore, Some(target)).await
+                    .and_then(|_| state.host.finish_stack(&name, false, false));
+                match recovery {
+                    Ok(()) => fail(format!("{error} Restored the prior runtime.")),
+                    Err(reason) => fail(format!("{error} Recovery required. {reason}")),
+                }
+            }
+        }
+    });
+    task.await.unwrap_or_else(|_| fail("Stack change interrupted. Check recovery status.".into()))
+}
+
+async fn activate_stack(state: &Arc<Admin>, name: &str, target: Stack, previous: Option<Stack>) -> Result<Vec<String>, String> {
+    let host = state.host.clone();
+    let stack_name = name.to_owned();
+    let project = if target.project.is_empty() { name.to_owned() } else { target.project.clone() };
+    let native = target.runtime == pinghub_host::StackRuntime::Native;
+    let stale: Vec<_> = previous.iter().flat_map(|p| &p.workloads)
+        .filter(|old| !old.host.is_empty() && !target.workloads.iter().any(|w| w.name == old.name && !w.host.is_empty()))
+        .map(|old| format!("stack-{name}-{}", old.name)).collect();
+    let report = tokio::task::spawn_blocking(move || host.converge_stack(&stack_name, target, previous))
+        .await.map_err(|_| "Runtime task interrupted.")??;
+    if native && !report.native.is_empty() && !state.supervisor.list().iter().any(|p| p.name == project) {
+        state.supervisor.upsert_project(&project, "stack")?;
     }
-    for workload in &report.native {
-        let _ = state.supervisor.upsert_project(&workload.project, "stack");
-        if let Err(error) = state.supervisor.upsert_service(&workload.project, &workload.name, native_spec(workload)) {
-            return fail(error);
+    for w in &report.native {
+        let lookup = || state.supervisor.list().into_iter().find(|p| p.name == project)
+            .and_then(|p| p.services.into_iter().find(|s| s.name == w.name));
+        let prior: Vec<_> = lookup().into_iter().flat_map(|s| s.running).map(|i| i.pid).collect();
+        state.supervisor.upsert_service(&project, &w.name, native_spec(w))?;
+        state.supervisor.act(&project, Some(&w.name), if prior.is_empty() { "start" } else { "restart" }, None, None)?;
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        loop {
+            let ready = lookup().is_some_and(|s| s.running.len() == w.replicas as usize
+                && s.running.iter().all(|p| p.ready && p.uptime_ms >= 500 && !prior.contains(&p.pid)));
+            if ready { break; }
+            if std::time::Instant::now() >= until { return Err(format!("{} failed process readiness.", w.name)); }
+            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
         }
     }
     for route in &report.routes {
-        let attached = attach(state, &route.name, &route.host, &route.upstream).await;
-        if !attached.status().is_success() {
-            return route_error("Stack applied", attached).await;
+        let endpoint = route.upstream.trim_start_matches("http://");
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(8);
+        while !matches!(tokio::time::timeout(std::time::Duration::from_secs(1), tokio::net::TcpStream::connect(endpoint)).await, Ok(Ok(_))) {
+            if std::time::Instant::now() >= until { return Err(format!("{} did not accept connections.", route.host)); }
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
         }
     }
-    Json(json!({ "lines": report.lines, "stacks": state.host.list_stacks() })).into_response()
+    {
+        let _write = state.write.lock().await;
+        let mut candidate = state.snapshot.load().config.clone();
+        for route in stale {
+            if candidate.managed_routes.contains_key(&route) { remove_route(&mut candidate, &route)?; }
+        }
+        for route in &report.routes {
+            update_route(&mut candidate, &route.name, &route.host, &route.upstream)?;
+        }
+        if candidate != state.snapshot.load().config && !crate::commit_locked(state, candidate).await.status().is_success() {
+            return Err("Could not publish the stack routes.".into());
+        }
+    }
+    if native {
+        for service in report.remove_native {
+            if state.supervisor.has_service(&project, &service) { state.supervisor.delete_service(&project, &service)?; }
+        }
+    }
+    Ok(report.lines)
 }
 
 fn native_spec(workload: &pinghub_host::NativeWorkload) -> ServiceSpec {
@@ -317,6 +393,7 @@ fn native_spec(workload: &pinghub_host::NativeWorkload) -> ServiceSpec {
 }
 
 pub(crate) async fn attach(state: &Arc<Admin>, name: &str, host: &str, upstream: &str) -> Response {
+    if host.trim().is_empty() { return detach(state, name).await; }
     let _guard = state.write.lock().await;
     let mut config = state.snapshot.load().config.clone();
     let host = pinghub_match::normalize_host(host);
@@ -326,19 +403,55 @@ pub(crate) async fn attach(state: &Arc<Admin>, name: &str, host: &str, upstream:
     }) {
         return fail("Enter a valid hostname for the attached route.".into());
     }
+    let result = update_route(&mut config, name, &host, upstream);
+    if let Err(error) = result {
+        return (StatusCode::CONFLICT, Json(json!({"message": error}))).into_response();
+    }
+    if config == state.snapshot.load().config { return StatusCode::NO_CONTENT.into_response(); }
+    crate::commit_locked(state, config).await
+}
+
+fn owned(config: &pinghub_config::Config, name: &str) -> Result<bool, String> {
+    let route = config.http.routers.get(name);
+    let service = config.http.services.get(name);
+    let Some(owner) = config.managed_routes.get(name) else {
+        if route.is_some() || service.is_some() {
+            return Err(format!("{name} is not managed by this attachment. Resolve the name conflict first."));
+        }
+        return Ok(false);
+    };
+    let matches = route.is_some_and(|r| r.service == name && r.rule == format!("Host(`{}`)", owner.host))
+        && service.is_some_and(|s| s.weighted.is_none() && s.load_balancer.servers.len() == 1
+            && s.load_balancer.servers[0].url == owner.upstream);
+    if !matches { return Err(format!("Managed route {name} was edited. Review its host and service before continuing.")); }
+    Ok(true)
+}
+
+fn update_route(config: &mut pinghub_config::Config, name: &str, host: &str, upstream: &str) -> Result<(), String> {
+    let existing = owned(config, name)?;
     let open = |entry: &pinghub_config::EntryPoint| entry.tcp.is_none() &&
         entry.http.redirections.as_ref().and_then(|rule| rule.entry_point.as_ref()).is_none();
     let selected = config.entry_points.get_key_value("websecure").filter(|(_, entry)| open(entry) && entry.http.tls.is_some())
         .or_else(|| config.entry_points.iter().find(|(_, entry)| open(entry) && entry.http.tls.is_some()))
         .or_else(|| config.entry_points.iter().find(|(_, entry)| open(entry)));
     let Some((entry_name, entry)) = selected else {
-        return fail("Configure an HTTP or HTTPS listener before attaching a route.".into());
+        return Err("Configure an HTTP or HTTPS listener before attaching a route.".into());
     };
     let rule = format!("Host(`{host}`)");
     if config.http.routers.iter().any(|(existing, route)| {
-        existing != name && route.rule == rule && (route.entry_points.is_empty() || route.entry_points.contains(entry_name))
+        existing != name && route.rule == rule && (route.entry_points.is_empty() ||
+            config.http.routers.get(name).map_or_else(|| route.entry_points.contains(entry_name),
+                |ours| ours.entry_points.is_empty() || ours.entry_points.iter().any(|point| route.entry_points.contains(point))))
     }) {
-        return (StatusCode::CONFLICT, Json(json!({"message": "A route already claims this hostname on the selected listener."}))).into_response();
+        return Err("A route already claims this hostname on the selected listener.".into());
+    }
+    config.managed_routes.insert(name.to_owned(), pinghub_config::ManagedRoute {
+        host: host.to_owned(), upstream: upstream.to_owned(),
+    });
+    if existing {
+        config.http.routers.get_mut(name).unwrap().rule = rule;
+        config.http.services.get_mut(name).unwrap().load_balancer.servers[0].url = upstream.to_owned();
+        return Ok(());
     }
     let resolver = config.certificates_resolvers.keys().next().cloned();
     let tls = entry.http.tls.as_ref().map(|_| RouterTls { cert_resolver: resolver });
@@ -355,16 +468,25 @@ pub(crate) async fn attach(state: &Arc<Admin>, name: &str, host: &str, upstream:
         rule, entry_points: vec![entry_name.clone()], middlewares: Vec::new(),
         service: name.to_string(), priority: Some(200), tls,
     });
-    crate::commit_locked(state, config).await
+    Ok(())
+}
+
+fn remove_route(config: &mut pinghub_config::Config, name: &str) -> Result<bool, String> {
+    if !owned(config, name)? { return Ok(false); }
+    config.http.routers.remove(name);
+    config.http.services.remove(name);
+    config.managed_routes.remove(name);
+    Ok(true)
 }
 
 pub(crate) async fn detach(state: &Arc<Admin>, name: &str) -> Response {
-    let name = name.to_string();
-    mutate(state, move |config| {
-        config.http.routers.remove(&name);
-        config.http.services.remove(&name);
-    })
-    .await
+    let _guard = state.write.lock().await;
+    let mut config = state.snapshot.load().config.clone();
+    match remove_route(&mut config, name) {
+        Ok(true) => crate::commit_locked(state, config).await,
+        Ok(false) => StatusCode::NO_CONTENT.into_response(),
+        Err(error) => (StatusCode::CONFLICT, Json(json!({"message": error}))).into_response(),
+    }
 }
 
 async fn image_cdns(State(state): State<Arc<Admin>>) -> impl IntoResponse {
@@ -374,7 +496,7 @@ async fn save_image_cdn(State(state): State<Arc<Admin>>, Json(body): Json<Named<
     let _ = state.supervisor.upsert_project(&body.item.project, "image cdn");
     match state.host.upsert_image_cdn(&body.name, body.item.clone()) {
         Ok(()) => {
-            if !body.item.host.is_empty() {
+            {
                 let attached = attach(&state, &format!("img-{}", body.name), &body.item.host, &format!("http://{}", state.host.addr())).await;
                     if !attached.status().is_success() {
                         return route_error("Image CDN saved", attached).await;
@@ -387,7 +509,8 @@ async fn save_image_cdn(State(state): State<Arc<Admin>>, Json(body): Json<Named<
 }
 async fn delete_image_cdn(State(state): State<Arc<Admin>>, Path(name): Path<String>) -> Response {
     match state.host.delete_image_cdn(&name) {
-        Ok(()) => { let _ = detach(&state, &format!("img-{name}")).await; Json(state.host.list_image_cdns()).into_response() }
+        Ok(()) => { let result = detach(&state, &format!("img-{name}")).await;
+            if !result.status().is_success() { return route_error("Content removed", result).await; } Json(state.host.list_image_cdns()).into_response() }
         Err(error) => fail(error),
     }
 }
@@ -421,7 +544,7 @@ async fn save_file_cdn(State(state): State<Arc<Admin>>, Json(body): Json<Named<p
     let _ = state.supervisor.upsert_project(&body.item.project, "file cdn");
     match state.host.upsert_file_cdn(&body.name, body.item.clone()) {
         Ok(()) => {
-            if !body.item.host.is_empty() {
+            {
                 let attached = attach(&state, &format!("file-{}", body.name), &body.item.host, &format!("http://{}", state.host.addr())).await;
                     if !attached.status().is_success() {
                         return route_error("File CDN saved", attached).await;
@@ -434,7 +557,8 @@ async fn save_file_cdn(State(state): State<Arc<Admin>>, Json(body): Json<Named<p
 }
 async fn delete_file_cdn(State(state): State<Arc<Admin>>, Path(name): Path<String>) -> Response {
     match state.host.delete_file_cdn(&name) {
-        Ok(()) => { let _ = detach(&state, &format!("file-{name}")).await; Json(state.host.list_file_cdns()).into_response() }
+        Ok(()) => { let result = detach(&state, &format!("file-{name}")).await;
+            if !result.status().is_success() { return route_error("Content removed", result).await; } Json(state.host.list_file_cdns()).into_response() }
         Err(error) => fail(error),
     }
 }

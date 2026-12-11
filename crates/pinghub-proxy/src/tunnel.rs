@@ -410,7 +410,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let store = CertStore::open(&dir).unwrap();
         let record = issue_local(&store, "db.localhost").unwrap();
-        store.put(record);
+        store.put(record).unwrap();
         let resolver = Arc::new(CertResolver::new());
         resolver.publish(&store);
 
@@ -506,7 +506,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("pinghub-tunnel-cap-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let store = CertStore::open(&dir).unwrap();
-        store.put(issue_local(&store, "db.localhost").unwrap());
+        store.put(issue_local(&store, "db.localhost").unwrap()).unwrap();
         let resolver = Arc::new(CertResolver::new());
         resolver.publish(&store);
         let echo = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -585,7 +585,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("pinghub-tunnel-drain-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let store = CertStore::open(&dir).unwrap();
-        store.put(issue_local(&store, "localhost").unwrap());
+        store.put(issue_local(&store, "localhost").unwrap()).unwrap();
         let resolver = Arc::new(CertResolver::new());
         resolver.publish(&store);
         let listen_port = TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap().port();
@@ -627,7 +627,7 @@ entryPoints:
         let dir = std::env::temp_dir().join(format!("pinghub-tunnel-reload-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let store = CertStore::open(&dir).unwrap();
-        store.put(issue_local(&store, "localhost").unwrap());
+        store.put(issue_local(&store, "localhost").unwrap()).unwrap();
         let resolver = Arc::new(CertResolver::new());
         resolver.publish(&store);
 

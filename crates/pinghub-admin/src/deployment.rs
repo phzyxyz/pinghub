@@ -27,6 +27,7 @@ pub fn routes(app: Router<Arc<Admin>>) -> Router<Arc<Admin>> {
             "/api/deployments/templates/{id}/dockerfile",
             get(template_dockerfile),
         )
+        .route("/api/deployments/{name}/archive", post(archive))
         .route("/api/deployments/{name}/apply", post(apply))
         .route("/api/deployments/{name}/rollback", post(rollback))
 }
@@ -387,6 +388,12 @@ impl Record {
         json!({
             "name": self.name, "spec": self.draft, "template": template, "phase": self.phase(), "events": self.events,
             "connection": connection,
+            "canArchive": self.current.is_none() && self.pending.is_none() && !self.active() && self.phase() != "recoveryRequired",
+            "imagePolicy": template.map(|r| {
+                if !self.draft.existing.is_empty() { "Existing service" }
+                else if is_digest(&export_image(self, r)) { "Pinned digest" }
+                else { "Mutable tag in export · resolved before managed launch" }
+            }),
             "compose": compose, "secrets": secrets,
             "healthy": self.current.as_ref().filter(|_| self.phase() != "recoveryRequired").map(|revision| &revision.image),
             "canRollback": self.previous.is_some() || self.phase() == "recoveryRequired",
@@ -433,6 +440,8 @@ fn read_record(root: &Path, name: &str) -> Result<Record, String> {
     serde_json::from_slice(&data).map_err(|_| "Could not read the deployment record.".into())
 }
 
+pub(crate) fn has_records(state: &Admin) -> bool { !all(&root(state)).is_empty() }
+
 fn all(root: &Path) -> Vec<Record> {
     let mut records: Vec<_> = std::fs::read_dir(root)
         .into_iter()
@@ -450,6 +459,23 @@ async fn index(State(state): State<Arc<Admin>>) -> Json<Value> {
         "catalog": CATALOG, "executionEngine": execution_engine(),
         "deployments": records.iter().map(|record| record.view(false)).collect::<Vec<_>>()
     }))
+}
+
+async fn archive(State(state): State<Arc<Admin>>, IdPath(name): IdPath<String>) -> Response {
+    let _gate = state.deployment.lock().await;
+    let base = root(&state);
+    let Ok(record) = read_record(&base, &name) else {
+        return problem(StatusCode::NOT_FOUND, "Unknown deployment.");
+    };
+    if record.active() || record.current.is_some() || record.pending.is_some() || record.phase() == "recoveryRequired" {
+        return problem(StatusCode::CONFLICT, "Only inactive plans without a deployment can be archived.");
+    }
+    let archive = base.join(".archive");
+    if std::fs::create_dir_all(&archive).and_then(|_| std::fs::rename(base.join(&name),
+        archive.join(format!("{name}-{}", fresh_token())))).is_err() {
+        return problem(StatusCode::INTERNAL_SERVER_ERROR, "Could not archive the plan.");
+    }
+    Json(json!({"archived": name})).into_response()
 }
 
 async fn detail(State(state): State<Arc<Admin>>, IdPath(name): IdPath<String>) -> Response {
@@ -703,7 +729,7 @@ async fn save(State(state): State<Arc<Admin>>, Json(draft): Json<Draft>) -> Resp
             );
         }
         Err(_) if all(&root).len() >= 128 => {
-            return problem(StatusCode::CONFLICT, "Local deployment history is full.");
+            return problem(StatusCode::CONFLICT, "Local deployment history is full. Archive unused plans first.");
         }
         Err(_) => Record {
             name: draft.name,
@@ -875,7 +901,11 @@ async fn execute(
     let older = record.previous.clone();
     record.previous = record.current.replace(revision.clone());
     record.pending = None;
-    if let Err(error) = record.event(root, "healthy", "Readiness checks passed") {
+    let (phase, message) = if !revision.spec.existing.is_empty() &&
+        recipe(&revision.spec.recipe).is_ok_and(|r| r.private) {
+        ("reachable", "TCP connection succeeded. Database credentials and operations were not tested.")
+    } else { ("healthy", "Readiness checks passed") };
+    if let Err(error) = record.event(root, phase, message) {
         record.current = prior;
         record.previous = older;
         record.pending = Some(revision);

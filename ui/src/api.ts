@@ -182,6 +182,7 @@ export interface PingConfig {
 }
 
 export interface ConfigView {
+  revision: string;
   version: number;
   yaml: string;
   config: PingConfig;
@@ -191,6 +192,7 @@ export interface ConfigView {
 export interface Overview {
   system?: { cpuPercent: number; memoryUsed: number; memoryTotal: number };
   degraded?: number;
+  certificateAlerts?: number;
   rps: number;
   p95Ms: number;
   errorRatio: number;
@@ -255,6 +257,8 @@ export async function send<T>(path: string, init?: RequestInit): Promise<T> {
   return data as T;
 }
 
+const matchRevision = (revision: string) => ({ "If-Match": JSON.stringify(revision) });
+
 export const api = {
   session: () => send<{ authenticated: boolean; user: string; cicdEnabled: boolean }>("/api/session"),
   login: (user: string, password: string) =>
@@ -263,12 +267,12 @@ export const api = {
   overview: (signal?: AbortSignal) => send<Overview>("/api/overview", { signal }),
   config: () => send<ConfigView>("/api/config"),
   validate: (yaml: string) => send<{ ok: boolean; errors: { path: string; message: string }[] }>("/api/config/validate", { method: "POST", body: JSON.stringify({ yaml }) }),
-  diff: (yaml: string) => send<ConfigDiff>("/api/config/diff", { method: "POST", body: JSON.stringify({ yaml }) }),
-  diffNginx: (nginx: string) => send<ConfigDiff>("/api/config/nginx/diff", { method: "POST", body: JSON.stringify({ nginx }) }),
-  apply: (yaml: string) => send<ConfigView>("/api/config/apply", { method: "POST", body: JSON.stringify({ yaml }) }),
-  nginx: () => send<{ nginx: string }>("/api/config/nginx"),
+  diff: (revision: string, yaml: string) => send<ConfigDiff>("/api/config/diff", { headers: matchRevision(revision), method: "POST", body: JSON.stringify({ yaml }) }),
+  diffNginx: (revision: string, nginx: string) => send<ConfigDiff>("/api/config/nginx/diff", { headers: matchRevision(revision), method: "POST", body: JSON.stringify({ nginx }) }),
+  apply: (revision: string, yaml: string) => send<ConfigView>("/api/config/apply", { headers: matchRevision(revision), method: "POST", body: JSON.stringify({ yaml }) }),
+  nginx: () => send<{ revision: string; nginx: string }>("/api/config/nginx"),
   validateNginx: (nginx: string) => send<{ ok: boolean }>("/api/config/nginx/validate", { method: "POST", body: JSON.stringify({ nginx }) }),
-  applyNginx: (nginx: string) => send<ConfigView>("/api/config/nginx/apply", { method: "POST", body: JSON.stringify({ nginx }) }),
+  applyNginx: (revision: string, nginx: string) => send<ConfigView>("/api/config/nginx/apply", { headers: matchRevision(revision), method: "POST", body: JSON.stringify({ nginx }) }),
   explain: (body: { method: string; host: string; path: string; entryPoint?: string }) =>
     send<ExplainView>("/api/explain", { method: "POST", body: JSON.stringify(body) }),
   previewOverrides: (body: { draft: OverrideDraft; peer?: string; proxyClient?: string; forwardedFor?: string }) =>
@@ -276,24 +280,25 @@ export const api = {
   overrideStats: (offset = 0, signal?: AbortSignal) =>
     send<OverrideStatsPage>(`/api/protection/overrides?offset=${offset}`, { signal }),
   history: () => send<HistoryItem[]>("/api/history"),
-  restore: (id: number) => send<ConfigView>(`/api/history/${id}/restore`, { method: "POST" }),
+  restoreDiff: (revision: string, id: number) => send<ConfigDiff>(`/api/history/${id}/diff`, { headers: matchRevision(revision), method: "POST" }),
+  restore: (revision: string, id: number) => send<ConfigView>(`/api/history/${id}/restore`, { headers: matchRevision(revision), method: "POST" }),
   previewRouteAccess: (name: string, body: RouteAccessDraft) => send<RouteAccessPreview>(
     `/api/routers/${encodeURIComponent(name)}/access-policy/preview`, { method: "POST", body: JSON.stringify(body) }),
   applyRouteAccess: (name: string, body: RouteAccessDraft) => send<ConfigView>(
     `/api/routers/${encodeURIComponent(name)}/access-policy`, { method: "PUT", body: JSON.stringify(body) }),
-  putRouter: (name: string, body: Router) => send<ConfigView>(`/api/routers/${encodeURIComponent(name)}`, { method: "PUT", body: JSON.stringify(body) }),
-  deleteRouter: (name: string) => send<ConfigView>(`/api/routers/${encodeURIComponent(name)}`, { method: "DELETE" }),
-  putService: (name: string, body: Service) => send<ConfigView>(`/api/services/${encodeURIComponent(name)}`, { method: "PUT", body: JSON.stringify(body) }),
-  deleteService: (name: string) => send<ConfigView>(`/api/services/${encodeURIComponent(name)}`, { method: "DELETE" }),
-  putMiddleware: (name: string, body: Middleware) => send<ConfigView>(`/api/middlewares/${encodeURIComponent(name)}`, { method: "PUT", body: JSON.stringify(body) }),
+  putRouter: (revision: string, name: string, body: Router) => send<ConfigView>(`/api/routers/${encodeURIComponent(name)}`, { headers: matchRevision(revision), method: "PUT", body: JSON.stringify(body) }),
+  deleteRouter: (revision: string, name: string) => send<ConfigView>(`/api/routers/${encodeURIComponent(name)}`, { headers: matchRevision(revision), method: "DELETE" }),
+  putService: (revision: string, name: string, body: Service) => send<ConfigView>(`/api/services/${encodeURIComponent(name)}`, { headers: matchRevision(revision), method: "PUT", body: JSON.stringify(body) }),
+  deleteService: (revision: string, name: string) => send<ConfigView>(`/api/services/${encodeURIComponent(name)}`, { headers: matchRevision(revision), method: "DELETE" }),
+  putMiddleware: (revision: string, name: string, body: Middleware) => send<ConfigView>(`/api/middlewares/${encodeURIComponent(name)}`, { headers: matchRevision(revision), method: "PUT", body: JSON.stringify(body) }),
   purgeMiddleware: (name: string, host = "", path = "") =>
     send<{ removed: number }>(`/api/middlewares/${encodeURIComponent(name)}/purge`, { method: "POST", body: JSON.stringify({ host, path }) }),
-  setAccessLog: (enabled: boolean) => send<ConfigView>("/api/config/access-log", { method: "POST", body: JSON.stringify({ enabled }) }),
-  setTrafficProtection: (policy: TrafficProtection) => send<ConfigView>("/api/config/traffic-protection", { method: "POST", body: JSON.stringify(policy) }),
-  setTraces: (endpoint: string) => send<ConfigView>("/api/config/traces", { method: "POST", body: JSON.stringify({ endpoint }) }),
-  deleteMiddleware: (name: string) => send<ConfigView>(`/api/middlewares/${encodeURIComponent(name)}`, { method: "DELETE" }),
-  putEntrypoint: (name: string, body: EntryPoint) => send<ConfigView>(`/api/entrypoints/${encodeURIComponent(name)}`, { method: "PUT", body: JSON.stringify(body) }),
-  deleteEntrypoint: (name: string) => send<ConfigView>(`/api/entrypoints/${encodeURIComponent(name)}`, { method: "DELETE" }),
+  setAccessLog: (revision: string, enabled: boolean) => send<ConfigView>("/api/config/access-log", { headers: matchRevision(revision), method: "POST", body: JSON.stringify({ enabled }) }),
+  setTrafficProtection: (revision: string, policy: TrafficProtection) => send<ConfigView>("/api/config/traffic-protection", { headers: matchRevision(revision), method: "POST", body: JSON.stringify(policy) }),
+  setTraces: (revision: string, endpoint: string) => send<ConfigView>("/api/config/traces", { headers: matchRevision(revision), method: "POST", body: JSON.stringify({ endpoint }) }),
+  deleteMiddleware: (revision: string, name: string) => send<ConfigView>(`/api/middlewares/${encodeURIComponent(name)}`, { headers: matchRevision(revision), method: "DELETE" }),
+  putEntrypoint: (revision: string, name: string, body: EntryPoint) => send<ConfigView>(`/api/entrypoints/${encodeURIComponent(name)}`, { headers: matchRevision(revision), method: "PUT", body: JSON.stringify(body) }),
+  deleteEntrypoint: (revision: string, name: string) => send<ConfigView>(`/api/entrypoints/${encodeURIComponent(name)}`, { headers: matchRevision(revision), method: "DELETE" }),
   certificates: () => send<Certificate[]>("/api/certificates"),
   installCertificate: (name: string, certPem: string, keyPem: string) =>
     send<Certificate[]>("/api/certificates", { method: "POST", body: JSON.stringify({ name, certPem, keyPem }) }),
@@ -473,6 +478,8 @@ export interface RunSummary {
 }
 
 export interface PipelineRun {
+  definition?: string;
+  sourceLabel?: string;
   id: string;
   pipeline: string;
   workflow: string;
@@ -696,6 +703,7 @@ export interface StackSpec {
 }
 
 export interface StackView extends StackSpec {
+  recoveryRequired?: boolean;
   name: string;
   applied: string[];
   revisions: number;

@@ -56,13 +56,15 @@ pub async fn reconcile(
                 continue;
             }
             store.mark(name, "renewing", None);
-            let result = issue_one(&resolver.acme, name, store, challenges).await;
+            let result = issue_one(&resolver.acme, name, store, challenges).await
+                .and_then(|record| {
+                    let issuer = record.issuer.clone();
+                    store.put(record)?;
+                    Ok(issuer)
+                });
             store.clear_renew(name);
             match result {
-                Ok(record) => {
-                    info!(name, issuer = %record.issuer, "certificate ready");
-                    store.put(record);
-                }
+                Ok(issuer) => info!(name, %issuer, "certificate ready"),
                 Err(error) => {
                     store.retry_later(name);
                     warn!(name, error = %error, "certificate issuance failed");
@@ -170,7 +172,7 @@ mod tests {
             issuer: PROVIDED_ISSUER.into(),
             status: "valid".into(),
             error: None,
-        });
+        }).unwrap();
         store.request_renew("app.example.com");
         assert!(!needs_issue(&store, "app.example.com"));
         let _ = std::fs::remove_dir_all(&dir);

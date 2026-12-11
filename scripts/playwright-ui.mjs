@@ -54,6 +54,7 @@ const PAGES = [
   ["middlewares", "Middlewares"],
   ["certificates", "Certificates"],
   ["config", "Config"],
+  ["diagnostics", "About & Diagnostics"],
 ];
 
 async function login(page, password = PASSWORD) {
@@ -556,7 +557,8 @@ async function deep(browserType, name) {
     await page.getByRole("heading", { name: "pwproj" }).waitFor({ state: "detached" });
 
     await page.goto(`${BASE}/#/sites`);
-    await page.getByPlaceholder("web").fill("pwsite");
+    await page.getByPlaceholder("web", { exact: true }).fill("pwsite");
+    await page.getByPlaceholder("app.example.com", {exact: true}).fill("pwsite.localhost");
     await page.getByRole("button", { name: "Create" }).click();
     await page.getByRole("heading", { name: "pwsite" }).waitFor();
     await page.locator("input[type=file]").first().setInputFiles({
@@ -565,6 +567,18 @@ async function deep(browserType, name) {
       buffer: Buffer.from("<!doctype html><title>pw</title><p>played</p>"),
     });
     await page.getByText(/1 files/).waitFor({ timeout: 10000 });
+    await page.goto(BASE + "/#/config");
+    const draft = page.getByLabel("yaml draft", { exact: true });
+    await page.waitForFunction(() => document.querySelector("textarea.yaml")?.value.includes("site-pwsite"));
+    const current = await draft.inputValue();
+    await draft.fill(current + "\n# preserve this draft\n");
+    if (!await page.getByLabel("JSON access log").isDisabled()) throw new Error("A live control can overwrite the draft.");
+    await page.getByRole("button", {name: "What will change"}).click();
+    await page.getByRole("button", {name: "Apply", exact: true}).click();
+    await page.getByText("Applied.", {exact: true}).waitFor();
+    if (!(await draft.inputValue()).includes("site-pwsite")) throw new Error("Site lost on Apply.");
+    await page.goto(BASE + "/#/sites");
+    await page.getByRole("heading", { name: "pwsite" }).waitFor();
     page.once("dialog", (dialog) => dialog.accept());
     await page.locator("article", { has: page.getByRole("heading", { name: "pwsite" }) }).getByRole("button", { name: "Delete" }).click();
     await page.getByRole("heading", { name: "pwsite" }).waitFor({ state: "detached" });
@@ -652,6 +666,7 @@ const which = [
 ].filter(([name]) => !browserFilter || name === browserFilter);
 
 await import("node:fs/promises").then((fs) => fs.mkdir(shots, { recursive: true }));
+if (!which.length) throw new Error("Unknown browser filter");
 let first = true;
 for (const [name, type] of which) {
   try {
@@ -664,7 +679,7 @@ for (const [name, type] of which) {
   } catch (error) {
     const text = error instanceof Error ? error.message : String(error);
     if (/Could not find profile folder/.test(text)) {
-      console.log(`note  ${name} did not start. Firefox headless exits before it can open a profile on this Mac.`);
+      fail(`${name} unavailable`, "Browser profile failed to open. Run this browser on a supported host.");
       continue;
     }
     fail(`${name} launch`, text.split("\n").slice(0, 6).join(" | "));

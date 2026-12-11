@@ -57,6 +57,8 @@ pub struct BoundListener {
 type InstallListeners = Box<dyn FnOnce() + Send>;
 type StageListeners = Arc<dyn Fn(&pinghub_config::CompiledSnapshot) -> Result<InstallListeners, String> + Send + Sync>;
 
+pub const BUILD_ID: &str = env!("PINGHUB_BUILD_ID");
+
 pub struct Admin {
     pub snapshot: Arc<ArcSwap<pinghub_config::CompiledSnapshot>>,
     pub history: Arc<HistoryStore>,
@@ -68,6 +70,7 @@ pub struct Admin {
     pub chain: Arc<ChainEnv>,
     pub user: String,
     pub password: String,
+    revision_epoch: String,
     pub bound: Arc<ArcSwap<Vec<BoundListener>>>,
     pub publish: Arc<dyn Fn() + Send + Sync>,
     pub supervisor: Supervisor,
@@ -82,6 +85,7 @@ pub struct Admin {
     migration: tokio::sync::Mutex<()>,
     deployment: tokio::sync::Mutex<()>,
     dashboard: tokio::sync::Mutex<Option<(Instant, Arc<Dash>)>>,
+    sample_limit: tokio::sync::Semaphore,
     workloads: tokio::sync::Mutex<workload::Sampling>,
     docker_discovery: docker_discovery::Discovery,
     diagnostic_run: tokio::sync::Mutex<()>,
@@ -120,6 +124,7 @@ impl Admin {
             chain,
             user,
             password,
+            revision_epoch: fresh_token(),
             bound,
             publish,
             supervisor,
@@ -133,6 +138,7 @@ impl Admin {
             migration: tokio::sync::Mutex::new(()),
             deployment: tokio::sync::Mutex::new(()),
             dashboard: tokio::sync::Mutex::new(None),
+            sample_limit: tokio::sync::Semaphore::new(4),
             workloads: tokio::sync::Mutex::new(workload::Sampling::default()),
             docker_discovery: docker_discovery::Discovery::from_env(),
             diagnostic_run: tokio::sync::Mutex::new(()),
@@ -210,22 +216,10 @@ impl LoginAttempts {
 // The binary embeds ui/dist. Listeners follow Apply. A TLS listener can require a client certificate.
 struct Assets;
 
-pub async fn serve(state: Arc<Admin>, shutdown: impl std::future::Future<Output = ()> + Send + 'static) {
-    let address = state
-        .snapshot
-        .load()
-        .config
-        .admin
-        .address
-        .clone();
+pub async fn serve(state: Arc<Admin>, socket: std::net::TcpListener, shutdown: impl std::future::Future<Output = ()> + Send + 'static) {
+    let address = state.snapshot.load().config.admin.address.clone();
     let app = router(state.clone());
-    let listener = match tokio::net::TcpListener::bind(&address).await {
-        Ok(listener) => listener,
-        Err(error) => {
-            tracing::error!(%address, %error, "admin listener failed");
-            return;
-        }
-    };
+    let listener = tokio::net::TcpListener::from_std(socket).expect("register reserved admin listener");
     tracing::info!(%address, "admin console listening");
     migration::reconcile(state.clone()).await;
     deployment::reconcile(state.clone()).await;
@@ -265,6 +259,7 @@ fn router(state: Arc<Admin>) -> Router {
         .route("/api/explain", post(explain_request))
         .route("/api/history", get(history_list))
         .route("/api/history/{id}/restore", post(history_restore))
+        .route("/api/history/{id}/diff", post(history_diff))
         .route("/api/routers/{name}", put(put_router).delete(delete_router))
         .route("/api/routers/{name}/access-policy", put(access::apply))
         .route("/api/routers/{name}/access-policy/preview", post(access::preview))
@@ -375,7 +370,7 @@ async fn overview(State(state): State<Arc<Admin>>) -> Response {
 
 fn dashboard(state: &Admin) -> Dash {
     let now = pinghub_acme::now_unix_public();
-    let certificates: Vec<CertHealth> = state.certs.list().into_iter().take(100).map(|record| {
+    let mut certificates: Vec<CertHealth> = state.certs.list().into_iter().map(|record| {
         let days_left = (record.not_after_unix - now) / 86_400;
         let attention = days_left < 14 || record.status == "failed" || record.error.as_ref().is_some_and(|error| !error.is_empty());
         CertHealth {
@@ -386,6 +381,9 @@ fn dashboard(state: &Admin) -> Dash {
             attention,
         }
     }).collect();
+    let certificate_alerts = certificates.iter().filter(|row| row.attention).count();
+    certificates.sort_by_key(|row| (!row.attention, row.days_left));
+    certificates.truncate(100);
     let mut metrics = state.metrics.overview();
     let degraded = metrics.upstreams.iter().filter(|upstream| !upstream.healthy).count();
     metrics.upstreams.truncate(100);
@@ -394,6 +392,7 @@ fn dashboard(state: &Admin) -> Dash {
         metrics,
         system: pinghub_host::system(),
         certificates,
+        certificate_alerts,
         degraded,
     }
 }
@@ -405,6 +404,7 @@ struct Dash {
     metrics: pinghub_observe::Overview,
     system: pinghub_host::SystemSample,
     certificates: Vec<CertHealth>,
+    certificate_alerts: usize,
     degraded: usize,
 }
 
@@ -458,6 +458,22 @@ async fn explain_request(State(state): State<Arc<Admin>>, Json(body): Json<Expla
     Json(ExplainView { winner: rows.iter().find(|row| row.winner).map(|row| row.name.clone()), routers: rows })
 }
 
+// A boot nonce prevents an old client from reusing a revision after a restart.
+fn revision(state: &Admin, version: u64) -> String {
+    format!("{}-{version}", state.revision_epoch)
+}
+
+fn check_revision(state: &Admin, headers: &HeaderMap) -> Result<(), Response> {
+    let Some(value) = headers.get(header::IF_MATCH) else {
+        return Err((StatusCode::PRECONDITION_REQUIRED, Json(msg("Read the current configuration and supply If-Match."))).into_response());
+    };
+    let expected = revision(state, state.snapshot.load().version);
+    if value.as_bytes() != format!("\"{expected}\"").as_bytes() {
+        return Err((StatusCode::PRECONDITION_FAILED, Json(msg("Configuration changed. Reload and review your edits before applying."))).into_response());
+    }
+    Ok(())
+}
+
 async fn config_view(State(state): State<Arc<Admin>>) -> Json<ConfigView> {
     Json(view(&state))
 }
@@ -473,7 +489,9 @@ async fn validate_only(Json(body): Json<YamlBody>) -> Response {
     }
 }
 
-async fn diff_yaml(State(state): State<Arc<Admin>>, Json(body): Json<YamlBody>) -> Response {
+async fn diff_yaml(State(state): State<Arc<Admin>>, headers: HeaderMap, Json(body): Json<YamlBody>) -> Response {
+    let _guard = state.write.lock().await;
+    if let Err(response) = check_revision(&state, &headers) { return response; }
     let mut next = match load_yaml(&body.yaml) {
         Ok(config) => config,
         Err(errors) => return (StatusCode::UNPROCESSABLE_ENTITY, Json(ValidateView { ok: false, errors: field_errors(errors) })).into_response(),
@@ -483,23 +501,38 @@ async fn diff_yaml(State(state): State<Arc<Admin>>, Json(body): Json<YamlBody>) 
     Json(pinghub_config::diff_configs(&current, &next)).into_response()
 }
 
-async fn diff_nginx(State(state): State<Arc<Admin>>, Json(body): Json<NginxBody>) -> Response {
-    let mut next = match pinghub_config::from_nginx(&body.nginx) {
-        Ok(config) => config,
-        Err(error) => return (StatusCode::UNPROCESSABLE_ENTITY, Json(msg(error))).into_response(),
+async fn diff_nginx(State(state): State<Arc<Admin>>, headers: HeaderMap, Json(body): Json<NginxBody>) -> Response {
+    let _guard = state.write.lock().await;
+    if let Err(response) = check_revision(&state, &headers) { return response; }
+    let current = state.snapshot.load();
+    match nginx_candidate(&body.nginx, &current.config) {
+        Ok(next) => Json(pinghub_config::diff_configs(&current.config, &next)).into_response(),
+        Err(error) => (StatusCode::UNPROCESSABLE_ENTITY, Json(msg(error))).into_response(),
+    }
+}
+
+fn nginx_candidate(text: &str, current: &Config) -> Result<Config, String> {
+    let exported = pinghub_config::to_nginx(&redact(current));
+    if text == exported { return Ok(current.clone()); }
+    let merge = |text: &str| {
+        let mut next = pinghub_config::from_nginx(text).map_err(|e| e.to_string())?;
+        preserve_traffic_protection(&mut next, current);
+        let log = next.observe.access_log;
+        next.observe = current.observe.clone();
+        next.observe.access_log = log;
+        next.managed_routes.clone_from(&current.managed_routes);
+        restore_secrets(&mut next, current);
+        Ok::<_, String>(next)
     };
-    let current = state.snapshot.load().config.clone();
-    preserve_traffic_protection(&mut next, &current);
-    restore_secrets(&mut next, &current);
-    Json(pinghub_config::diff_configs(&current, &next)).into_response()
+    if merge(&exported)? != *current {
+        return Err("This configuration contains settings that the Nginx editor cannot preserve. Use YAML.".into());
+    }
+    merge(text)
 }
 
 async fn nginx_view(State(state): State<Arc<Admin>>) -> impl IntoResponse {
-    let mut config = state.snapshot.load().config.clone();
-    for middleware in config.http.middlewares.values_mut() {
-        *middleware = middleware.redacted();
-    }
-    Json(NginxView { nginx: pinghub_config::to_nginx(&config) })
+    let snapshot = state.snapshot.load();
+    Json(NginxView { revision: revision(&state, snapshot.version), nginx: pinghub_config::to_nginx(&redact(&snapshot.config)) })
 }
 
 async fn validate_nginx(Json(body): Json<NginxBody>) -> Response {
@@ -532,26 +565,26 @@ fn preserve_traffic_protection(next: &mut Config, current: &Config) {
     }
 }
 
-async fn apply_nginx(State(state): State<Arc<Admin>>, Json(body): Json<NginxBody>) -> Response {
-    let mut config = match pinghub_config::from_nginx(&body.nginx) {
-        Ok(config) => config,
-        Err(error) => return (StatusCode::UNPROCESSABLE_ENTITY, Json(msg(error))).into_response(),
-    };
+async fn apply_nginx(State(state): State<Arc<Admin>>, headers: HeaderMap, Json(body): Json<NginxBody>) -> Response {
     let _guard = state.write.lock().await;
+    if let Err(response) = check_revision(&state, &headers) { return response; }
     let current = state.snapshot.load_full();
-    preserve_traffic_protection(&mut config, &current.config);
-    restore_secrets(&mut config, &current.config);
-    commit_locked(&state, config).await
+    match nginx_candidate(&body.nginx, &current.config) {
+        Ok(config) => commit_locked(&state, config).await,
+        Err(error) => (StatusCode::UNPROCESSABLE_ENTITY, Json(msg(error))).into_response(),
+    }
 }
 
-async fn apply_body(State(state): State<Arc<Admin>>, Json(body): Json<YamlBody>) -> Response {
+async fn apply_body(State(state): State<Arc<Admin>>, headers: HeaderMap, Json(body): Json<YamlBody>) -> Response {
+    let _guard = state.write.lock().await;
+    if let Err(response) = check_revision(&state, &headers) { return response; }
     let old = state.snapshot.load().config.clone();
     let mut config = match load_yaml(&body.yaml) {
         Ok(config) => config,
         Err(errors) => return errors_response(errors),
     };
     restore_secrets(&mut config, &old);
-    commit(&state, config).await
+    commit_locked(&state, config).await
 }
 
 async fn history_list(State(state): State<Arc<Admin>>) -> Response {
@@ -561,7 +594,26 @@ async fn history_list(State(state): State<Arc<Admin>>) -> Response {
     }
 }
 
-async fn history_restore(State(state): State<Arc<Admin>>, Path(id): Path<u64>) -> Response {
+async fn history_diff(State(state): State<Arc<Admin>>, headers: HeaderMap, Path(id): Path<u64>) -> Response {
+    let _guard = state.write.lock().await;
+    if let Err(response) = check_revision(&state, &headers) { return response; }
+    let yaml = match state.history.load_yaml(id) {
+        Ok(Some(yaml)) => yaml,
+        Ok(None) => return (StatusCode::NOT_FOUND, Json(msg("snapshot not found"))).into_response(),
+        Err(error) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(msg(error.to_string()))).into_response(),
+    };
+    let current = state.snapshot.load();
+    let mut candidate = match load_yaml(&yaml) {
+        Ok(config) => config,
+        Err(errors) => return errors_response(errors),
+    };
+    restore_secrets(&mut candidate, &current.config);
+    Json(pinghub_config::diff_configs(&current.config, &candidate)).into_response()
+}
+
+async fn history_restore(State(state): State<Arc<Admin>>, headers: HeaderMap, Path(id): Path<u64>) -> Response {
+    let _guard = state.write.lock().await;
+    if let Err(response) = check_revision(&state, &headers) { return response; }
     let yaml = match state.history.load_yaml(id) {
         Ok(Some(yaml)) => yaml,
         Ok(None) => return (StatusCode::NOT_FOUND, Json(msg("snapshot not found"))).into_response(),
@@ -573,11 +625,11 @@ async fn history_restore(State(state): State<Arc<Admin>>, Path(id): Path<u64>) -
         Err(errors) => return errors_response(errors),
     };
     restore_secrets(&mut config, &old);
-    commit(&state, config).await
+    commit_locked(&state, config).await
 }
 
-async fn put_router(State(state): State<Arc<Admin>>, Path(name): Path<String>, Json(mut body): Json<RouteSpec>) -> Response {
-    mutate(&state, |config| {
+async fn put_router(State(state): State<Arc<Admin>>, headers: HeaderMap, Path(name): Path<String>, Json(mut body): Json<RouteSpec>) -> Response {
+    edit(&state, &headers, |config| {
         if let Some(existing) = config.http.routers.get(&name) {
             body.access_policy.clone_from(&existing.access_policy);
         }
@@ -586,29 +638,29 @@ async fn put_router(State(state): State<Arc<Admin>>, Path(name): Path<String>, J
     .await
 }
 
-async fn delete_router(State(state): State<Arc<Admin>>, Path(name): Path<String>) -> Response {
-    mutate(&state, |config| {
+async fn delete_router(State(state): State<Arc<Admin>>, headers: HeaderMap, Path(name): Path<String>) -> Response {
+    edit(&state, &headers, |config| {
         config.http.routers.remove(&name);
     })
     .await
 }
 
-async fn put_service(State(state): State<Arc<Admin>>, Path(name): Path<String>, Json(body): Json<Service>) -> Response {
-    mutate(&state, |config| {
+async fn put_service(State(state): State<Arc<Admin>>, headers: HeaderMap, Path(name): Path<String>, Json(body): Json<Service>) -> Response {
+    edit(&state, &headers, |config| {
         config.http.services.insert(name, body);
     })
     .await
 }
 
-async fn delete_service(State(state): State<Arc<Admin>>, Path(name): Path<String>) -> Response {
-    mutate(&state, |config| {
+async fn delete_service(State(state): State<Arc<Admin>>, headers: HeaderMap, Path(name): Path<String>) -> Response {
+    edit(&state, &headers, |config| {
         config.http.services.remove(&name);
     })
     .await
 }
 
-async fn put_middleware(State(state): State<Arc<Admin>>, Path(name): Path<String>, Json(body): Json<Middleware>) -> Response {
-    mutate(&state, |config| {
+async fn put_middleware(State(state): State<Arc<Admin>>, headers: HeaderMap, Path(name): Path<String>, Json(body): Json<Middleware>) -> Response {
+    edit(&state, &headers, |config| {
         config.http.middlewares.insert(name, body);
     })
     .await
@@ -625,6 +677,15 @@ struct TracesBody {
 }
 
 async fn upgrade_process(State(state): State<Arc<Admin>>) -> Response {
+    let _jobs = state.deployment.lock().await;
+    let _write = state.write.lock().await;
+    let cicd = state.cicd.execution_status();
+    if cicd.enabled || cicd.active_runs != 0 || !state.supervisor.list().is_empty()
+        || state.docker_discovery.enabled() || !state.host.list_sites().is_empty()
+        || !state.host.list_stacks().is_empty() || deployment::has_records(&state)
+        || state.snapshot.load().config.entry_points.values().any(|entry| entry.tcp.is_some() || entry.http.tls.is_some()) {
+        return (StatusCode::CONFLICT, Json(msg("Listener handoff supports plain HTTP proxies without managed workloads. Use a supervised restart for this instance."))).into_response();
+    }
     let Some(handoff) = state.handoff.clone() else {
         return (StatusCode::NOT_IMPLEMENTED, Json(msg("this build cannot hand listeners to a new process"))).into_response();
     };
@@ -638,22 +699,23 @@ async fn upgrade_process(State(state): State<Arc<Admin>>) -> Response {
 
 async fn set_traffic_protection(
     State(state): State<Arc<Admin>>,
+    headers: HeaderMap,
     Json(protection): Json<pinghub_config::TrafficProtection>,
 ) -> Response {
-    mutate(&state, |config| config.traffic_protection = protection).await
+    edit(&state, &headers, |config| config.traffic_protection = protection).await
 }
 
-async fn set_traces(State(state): State<Arc<Admin>>, Json(body): Json<TracesBody>) -> Response {
+async fn set_traces(State(state): State<Arc<Admin>>, headers: HeaderMap, Json(body): Json<TracesBody>) -> Response {
     let endpoint = body.endpoint;
-    mutate(&state, move |config| {
+    edit(&state, &headers, move |config| {
         config.observe.traces = endpoint;
     })
     .await
 }
 
-async fn set_access_log(State(state): State<Arc<Admin>>, Json(body): Json<AccessLogBody>) -> Response {
+async fn set_access_log(State(state): State<Arc<Admin>>, headers: HeaderMap, Json(body): Json<AccessLogBody>) -> Response {
     let enabled = body.enabled;
-    mutate(&state, move |config| {
+    edit(&state, &headers, move |config| {
         config.observe.access_log = enabled;
     })
     .await
@@ -689,22 +751,22 @@ async fn purge_middleware(
     Json(serde_json::json!({ "removed": removed })).into_response()
 }
 
-async fn delete_middleware(State(state): State<Arc<Admin>>, Path(name): Path<String>) -> Response {
-    mutate(&state, |config| {
+async fn delete_middleware(State(state): State<Arc<Admin>>, headers: HeaderMap, Path(name): Path<String>) -> Response {
+    edit(&state, &headers, |config| {
         config.http.middlewares.remove(&name);
     })
     .await
 }
 
-async fn put_entrypoint(State(state): State<Arc<Admin>>, Path(name): Path<String>, Json(body): Json<EntryPoint>) -> Response {
-    mutate(&state, |config| {
+async fn put_entrypoint(State(state): State<Arc<Admin>>, headers: HeaderMap, Path(name): Path<String>, Json(body): Json<EntryPoint>) -> Response {
+    edit(&state, &headers, |config| {
         config.entry_points.insert(name, body);
     })
     .await
 }
 
-async fn delete_entrypoint(State(state): State<Arc<Admin>>, Path(name): Path<String>) -> Response {
-    mutate(&state, |config| {
+async fn delete_entrypoint(State(state): State<Arc<Admin>>, headers: HeaderMap, Path(name): Path<String>) -> Response {
+    edit(&state, &headers, |config| {
         config.entry_points.remove(&name);
     })
     .await
@@ -729,8 +791,14 @@ async fn install_certificate(State(state): State<Arc<Admin>>, Json(body): Json<P
         Err(error) => return (StatusCode::BAD_REQUEST, Json(msg(error.to_string()))).into_response(),
     };
     let name = record.name.clone();
+    let Ok(_guard) = state.certs.try_issuer() else {
+        return (StatusCode::CONFLICT, Json(msg("Certificate update in progress. Retry shortly."))).into_response();
+    };
+    if let Err(error) = state.certs.put(record) {
+        tracing::error!(%error, "could not save certificate");
+        return (StatusCode::INTERNAL_SERVER_ERROR, Json(msg("Could not persist the certificate. Check storage and permissions."))).into_response();
+    }
     state.certs.clear_renew(&name);
-    state.certs.put(record);
     (state.publish)();
     Json(state.certs.list().into_iter().map(|record| record.public_view()).collect::<Vec<_>>()).into_response()
 }
@@ -805,6 +873,16 @@ async fn assets(uri: axum::http::Uri) -> Response {
     (StatusCode::NOT_FOUND, "console is not built").into_response()
 }
 
+async fn edit(state: &Arc<Admin>, headers: &HeaderMap, change: impl FnOnce(&mut Config)) -> Response {
+    let _guard = state.write.lock().await;
+    if let Err(response) = check_revision(state, headers) { return response; }
+    let old = state.snapshot.load_full();
+    let mut config = old.config.clone();
+    change(&mut config);
+    restore_secrets(&mut config, &old.config);
+    commit_locked(state, config).await
+}
+
 pub(crate) async fn mutate(state: &Arc<Admin>, change: impl FnOnce(&mut Config)) -> Response {
     let _guard = state.write.lock().await;
     let mut config = state.snapshot.load().config.clone();
@@ -814,6 +892,7 @@ pub(crate) async fn mutate(state: &Arc<Admin>, change: impl FnOnce(&mut Config))
     commit_locked(state, config).await
 }
 
+#[cfg(test)]
 async fn commit(state: &Arc<Admin>, mut config: Config) -> Response {
     let _guard = state.write.lock().await;
     let latest = state.snapshot.load().config.clone();
@@ -822,7 +901,12 @@ async fn commit(state: &Arc<Admin>, mut config: Config) -> Response {
 }
 
 async fn commit_locked(state: &Arc<Admin>, config: Config) -> Response {
-    let version = state.snapshot.load().version + 1;
+    let live = state.snapshot.load_full();
+    let storage = |cfg: &Config| cfg.certificates_resolvers.values().next().map(|resolver| resolver.acme.storage.clone());
+    if config.admin != live.config.admin || storage(&config) != storage(&live.config) {
+        return (StatusCode::CONFLICT, Json(msg("Admin address and certificate storage require a restart. Edit the configuration file while stopped."))).into_response();
+    }
+    let version = live.version + 1;
     let checked = match tokio::task::spawn_blocking(move || checked_config(config)).await {
         Ok(checked) => checked,
         Err(_) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(msg("config check was interrupted"))).into_response(),
@@ -900,7 +984,7 @@ fn retain_applied(metrics: &Metrics, snapshot: &pinghub_config::CompiledSnapshot
     let mut live = HashSet::new();
     for service in snapshot.services.values() {
         for server in &service.servers {
-            live.insert(server.url.clone());
+            live.insert(format!("{}|{}", service.name, server.url));
         }
     }
     metrics.retain_upstreams(&live);
@@ -911,6 +995,7 @@ fn view(state: &Admin) -> ConfigView {
     let redacted = redact(&snapshot.config);
     let yaml = serde_yaml::to_string(&redacted).unwrap_or_default();
     ConfigView {
+        revision: revision(state, snapshot.version),
         version: snapshot.version,
         yaml,
         config: redacted,
@@ -1100,6 +1185,7 @@ struct NginxBody {
 
 #[derive(serde::Serialize)]
 struct NginxView {
+    revision: String,
     nginx: String,
 }
 
@@ -1166,6 +1252,7 @@ struct ValidateView {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct ConfigView {
+    revision: String,
     version: u64,
     yaml: String,
     config: Config,

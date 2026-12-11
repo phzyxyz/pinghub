@@ -23,11 +23,20 @@ pub use nginx::{from_nginx, from_nginx_import, nginx_certificate_references, par
 pub use pinghub_match::{Expr, ParseError};
 pub use validate::{load_yaml, parse_listen, parse_status_ranges, parse_trace_endpoint, parse_upstream, validate, UpstreamTarget, ValidationError};
 
-/// Names that Apply would add, remove, or change. Secrets are compared after redaction.
+/// Names that Apply would add, remove, or change. Compare all values but report names only, including for rotated secrets.
 pub fn diff_configs(current: &Config, next: &Config) -> ConfigDiff {
-    let current = redacted_config(current);
-    let next = redacted_config(next);
     let mut report = ConfigDiff::default();
+    if current.admin != next.admin {
+        report.changed.push("admin address (restart required)".into());
+    }
+    if current.trusted_proxies != next.trusted_proxies {
+        report.changed.push("trusted proxies".into());
+    }
+    if current.observe != next.observe {
+        report.changed.push("observation and workload settings".into());
+    }
+    push_diff("certificate resolver", &current.certificates_resolvers, &next.certificates_resolvers, &mut report);
+    push_diff("managed route", &current.managed_routes, &next.managed_routes, &mut report);
     push_diff("entrypoint", &current.entry_points, &next.entry_points, &mut report);
     if current.traffic_protection != next.traffic_protection
         || current.observe.max_in_flight != next.observe.max_in_flight

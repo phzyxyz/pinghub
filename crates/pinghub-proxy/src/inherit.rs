@@ -94,12 +94,7 @@ impl ListenerShare {
 
     fn take_pending(&self, addr: SocketAddr) -> Option<std::net::TcpListener> {
         let mut pending = self.pending.lock().unwrap_or_else(|poison| poison.into_inner());
-        let found = pending.remove(&addr);
-        if found.is_some() && pending.is_empty() {
-            drop(pending);
-            self.mark_ready();
-        }
-        found
+        pending.remove(&addr)
     }
 
     fn mark_ready(&self) {
@@ -110,7 +105,10 @@ impl ListenerShare {
     }
 
     fn track(&self, addr: SocketAddr, listener: Arc<TcpListener>, release: Arc<AtomicBool>) {
-        self.live.lock().unwrap_or_else(|poison| poison.into_inner()).push(LiveSocket { addr, listener, release });
+        let mut live = self.live.lock().unwrap_or_else(|poison| poison.into_inner());
+        live.push(LiveSocket { addr, listener, release });
+        let pending = self.pending.lock().unwrap_or_else(|p| p.into_inner());
+        if pending.is_empty() { self.mark_ready(); }
     }
 
     pub(crate) fn untrack(&self, release: &Arc<AtomicBool>) {

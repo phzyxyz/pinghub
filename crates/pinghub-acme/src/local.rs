@@ -64,9 +64,9 @@ fn load_or_create_ca(store: &CertStore) -> anyhow::Result<Issuer<'static, KeyPai
     dn.push(DnType::CommonName, "Pinghub Local CA");
     params.distinguished_name = dn;
     let cert = params.self_signed(&key).context("sign CA")?;
-    fs::write(&cert_path, cert.pem())?;
+    pinghub_config::write_atomic(&cert_path, cert.pem().as_bytes())?;
     let key_pem = key.serialize_pem();
-    fs::write(&key_path, &key_pem)?;
+    pinghub_config::write_atomic(&key_path, key_pem.as_bytes())?;
     let key = KeyPair::from_pem(&key_pem).context("reload CA key")?;
     Issuer::from_ca_cert_pem(&cert.pem(), key).context("issuer from new CA")
 }

@@ -19,12 +19,13 @@ type Spec = {
 type Deployment = {
   name: string; spec: Spec; phase: string; events: { phase: string; atUnix: number; message: string }[];
   template?: Recipe; connection?: { network: string; address: string };
+  canArchive?: boolean; imagePolicy?: string;
   compose?: string; secrets?: string[]; healthy?: string; canRollback: boolean;
 };
 type Index = { catalog: Recipe[]; deployments: Deployment[]; executionEngine?: Engine };
 const PHASES: Record<string, string> = {
   draft: "Draft", queued: "Queued", preparing: "Preparing", starting: "Checking readiness",
-  healthy: "Healthy", reverting: "Reverting", failed: "Failed", recoveryRequired: "Recovery required",
+  reachable: "TCP reachable", healthy: "Healthy", reverting: "Reverting", failed: "Failed", recoveryRequired: "Recovery required",
 };
 const ACTIVE = ["queued", "preparing", "starting", "reverting"];
 
@@ -186,6 +187,7 @@ export function DeploymentsPage() {
             <dt>Service address</dt><dd className="mono">{selected.connection.address}</dd>
           </>}
           {!!selected.secrets?.length && <><dt>Secret names</dt><dd className="mono">{selected.secrets.join(", ")}</dd></>}
+          {selected.imagePolicy && <><dt>Image selection</dt><dd>{selected.imagePolicy}</dd></>}
           {selected.healthy && <><dt>Active image</dt><dd className="mono">{selected.healthy}</dd></>}
         </dl>
         <div className="job-actions">
@@ -195,6 +197,13 @@ export function DeploymentsPage() {
           {selected.compose && <button className="btn ghost" aria-expanded={showBundle} onClick={() => setShowBundle(!showBundle)}>{showBundle ? "Hide Compose" : "Review Compose"}</button>}
           {!selected.spec.existing && selected.template?.repository === "" &&
             <IconButton icon="download" label="Download Dockerfile" onClick={() => void downloadBuild(path(selected.name))} />}
+          {selected.canArchive && <button className="btn ghost" disabled={busy} onClick={async () => {
+            if (!window.confirm("Archive this inactive plan? Data volumes are retained.")) return;
+            setBusy(true);
+            try { await send(path(selected.name) + "/archive", { method: "POST" }); select(undefined); }
+            catch (failure) { setError((failure as Error).message); }
+            finally { setBusy(false); }
+          }}>Archive plan</button>}
           {selected.canRollback && <button className="btn ghost" disabled={busy || ACTIVE.includes(selected.phase)} onClick={() => { if (window.confirm(`Restore the previous revision of ${selected.name}?`)) void apply("rollback"); }}>Restore previous revision</button>}
         </div>
         {showBundle && selected.compose && <>

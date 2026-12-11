@@ -42,9 +42,9 @@ export function SystemPage() {
   const cpu = data?.system?.cpuPercent;
   const memory = data?.system?.memoryTotal ? 100 * data.system.memoryUsed / data.system.memoryTotal : undefined;
   const certificates = data?.certificates ?? [];
-  const certificateFaults = certificates.filter((record) => record.attention);
+  const certificateFaults = data?.certificateAlerts ?? certificates.filter((record) => record.attention).length;
   const upstreamFaults = data?.degraded ?? 0;
-  const faultCount = upstreamFaults + certificateFaults.length;
+  const faultCount = upstreamFaults + certificateFaults;
   const status = error ? "Telemetry unavailable" : !data ? "Connecting" : faultCount ? "Attention needed" : "Telemetry online";
 
   return <div className="system-screen">
@@ -122,13 +122,13 @@ export function SystemPage() {
         </div>
         <dl className="health-summary">
           <div><dt>Upstreams</dt><dd><span className="signal-light" data-fault={upstreamFaults > 0} />{data ? upstreamFaults ? upstreamFaults + " degraded" : data.upstreams.length ? "Healthy" : "None" : "—"}</dd></div>
-          <div><dt>Certificates</dt><dd><span className="signal-light" data-fault={certificateFaults.length > 0} />{certificateFaults.length ? certificateFaults.length + " need review" : certificates.length || "—"}</dd></div>
+          <div><dt>Certificates</dt><dd><span className="signal-light" data-fault={certificateFaults > 0} />{certificateFaults ? certificateFaults + " need review" : certificates.length || "—"}</dd></div>
         </dl>
-        {!!certificateFaults.length && <ul className="certificate-notices">{certificateFaults.slice(0, 4).map((record) =>
+        {!!certificateFaults && <ul className="certificate-notices">{certificates.filter((record) => record.attention).slice(0, 4).map((record) =>
           <li key={record.name}>{record.name} <strong>{record.daysLeft < 0 ? "Expired" : record.daysLeft + " d"}</strong></li>
         )}</ul>}
-        <a className="instrument-link" href={certificateFaults.length ? "#/certificates" : "#/workloads"}>
-          {certificateFaults.length ? "View certificates" : "Inspect workloads"} <span aria-hidden="true">→</span>
+        <a className="instrument-link" href={certificateFaults ? "#/certificates" : "#/workloads"}>
+          {certificateFaults ? "View certificates" : "Inspect workloads"} <span aria-hidden="true">→</span>
         </a>
       </article>
     </section>

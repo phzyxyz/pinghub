@@ -53,6 +53,14 @@ pub enum Status {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StoredRun {
+    #[serde(default)]
+    pub definition: String,
+    #[serde(default)]
+    pub source_label: String,
+    #[serde(default)]
+    request_key: String,
+    #[serde(default)]
+    scheduled_minute: Option<String>,
     pub id: String,
     pub pipeline: String,
     pub workflow: String,
@@ -130,6 +138,24 @@ pub struct ContextView {
 }
 
 type Promoter = Arc<dyn Fn(&str, &str) -> Result<(), String> + Send + Sync>;
+
+const MAX_ACTIVE_JOBS: usize = 4;
+const MAX_PENDING_RUNS: usize = 128;
+
+fn definition(catalog: &Catalog, name: &str) -> Option<String> {
+    let pipeline = catalog.pipelines.get(name)?;
+    let context = catalog.contexts.get(&pipeline.context);
+    let bytes = serde_json::to_vec(&(pipeline, context)).ok()?;
+    Some(format!("{:x}", Sha256::digest(bytes)))
+}
+
+fn active(run: &StoredRun) -> bool {
+    matches!(run.status, Status::Running | Status::Queued)
+}
+
+fn busy(state: &State, name: &str) -> bool {
+    state.runs.iter().any(|run| active(run) && run.pipeline == name)
+}
 
 struct State {
     enabled: bool,
@@ -229,7 +255,8 @@ impl Hub {
         for run in &mut runs {
             let lost_worker = run.jobs.iter().any(|j| j.status == Status::Running);
             let uncertain = run.promotion.as_ref().is_some_and(|p| p.attempting && !p.applied);
-            if lost_worker || uncertain {
+            let changed = active(run) && definition(&catalog, &run.pipeline).as_ref() != Some(&run.definition);
+            if lost_worker || uncertain || changed {
                 run.status = Status::Interrupted;
                 if let Some(promotion) = run.promotion.as_mut().filter(|p| p.attempting) {
                     promotion.attempting = false;
@@ -246,7 +273,12 @@ impl Hub {
             atomic_write(&root.join("cicd/next-run-id"), next_id.to_string().as_bytes())?;
             prune_disk(&root, &mut runs);
         }
-        let schedule_mark = load_schedule(&root);
+        let mut schedule_mark = load_schedule(&root);
+        for run in &runs {
+            if let Some(mark) = &run.scheduled_minute {
+                schedule_mark.insert(run.pipeline.clone(), mark.clone());
+            }
+        }
         Ok(Self::from_parts(root, true, State { enabled, catalog, runs, next_id, schedule_mark }))
     }
 
@@ -307,10 +339,15 @@ impl Hub {
 
     async fn work(&self, mut shutdown: oneshot::Receiver<()>) {
         let mut jobs = JoinSet::new();
+        let mut prune_at = std::time::Instant::now();
         loop {
             if !matches!(shutdown.try_recv(), Err(oneshot::error::TryRecvError::Empty)) {
                 self.interrupt();
                 return;
+            }
+            if self.is_enabled() && std::time::Instant::now() >= prune_at {
+                if let Ok(mut state) = self.lock() { prune_disk(&self.inner.root, &mut state.runs); }
+                prune_at = std::time::Instant::now() + Duration::from_secs(3600);
             }
             for launch in self.prepare(Local::now()) {
                 let hub = self.clone();
@@ -366,9 +403,7 @@ impl Hub {
         if !state.enabled {
             return 0;
         }
-        let added = schedule_locked(&mut state, when);
-        let _ = persist(&self.inner.root, &state);
-        added
+        schedule_locked(&self.inner.root, &mut state, when)
     }
 
     pub fn list(&self) -> Vec<PipelineSummary> {
@@ -407,21 +442,29 @@ impl Hub {
         validate_name(name)?;
         let incoming: Pipeline = serde_yaml::from_str(yaml).map_err(|error| error.to_string())?;
         let mut state = self.lock()?;
+        if busy(&state, name) { return Err("Finish or cancel active and queued runs before editing the pipeline.".into()); }
         let previous = state.catalog.pipelines.get(name).cloned();
         let pipeline = merge_pipeline(previous.as_ref(), incoming)?;
         if !pipeline.context.is_empty() && !state.catalog.contexts.contains_key(&pipeline.context) {
             return Err(format!("context `{}` is missing", pipeline.context));
         }
-        state.catalog.pipelines.insert(name.to_string(), pipeline);
-        save_catalog(&self.inner.root, &state.catalog)
+        let mut catalog = state.catalog.clone();
+        catalog.pipelines.insert(name.to_string(), pipeline);
+        save_catalog(&self.inner.root, &catalog)?;
+        state.catalog = catalog;
+        Ok(())
     }
 
     pub fn delete_pipeline(&self, name: &str) -> Result<(), String> {
         let mut state = self.lock()?;
-        if state.catalog.pipelines.remove(name).is_none() {
+        if busy(&state, name) { return Err("Finish or cancel active and queued runs before deletion.".into()); }
+        let mut catalog = state.catalog.clone();
+        if catalog.pipelines.remove(name).is_none() {
             return Err("pipeline not found".into());
         }
-        save_catalog(&self.inner.root, &state.catalog)
+        save_catalog(&self.inner.root, &catalog)?;
+        state.catalog = catalog;
+        Ok(())
     }
 
     pub fn create_starter(&self, name: &str, description: &str, source: Source, project: &str, service: &str) -> Result<(), String> {
@@ -431,14 +474,32 @@ impl Hub {
         if state.catalog.pipelines.contains_key(name) {
             return Err("pipeline already exists".into());
         }
-        state.catalog.pipelines.insert(name.to_string(), pipeline);
-        save_catalog(&self.inner.root, &state.catalog)
+        let mut catalog = state.catalog.clone();
+        catalog.pipelines.insert(name.to_string(), pipeline);
+        save_catalog(&self.inner.root, &catalog)?;
+        state.catalog = catalog;
+        Ok(())
     }
 
     pub fn enqueue(&self, name: &str, workflow: Option<&str>, branch: Option<&str>) -> Result<String, String> {
+        self.enqueue_once(name, workflow, branch, None)
+    }
+
+    pub fn enqueue_once(&self, name: &str, workflow: Option<&str>, branch: Option<&str>, key: Option<&str>) -> Result<String, String> {
         let mut state = self.lock()?;
-        let id = enqueue_locked(&mut state, name, workflow, branch, None)?;
-        persist(&self.inner.root, &state)?;
+        if !state.enabled { return Err(RUNS_DISABLED.into()); }
+        let request_key = if let Some(key) = key {
+            if key.is_empty() || key.len() > 128 { return Err("Invalid idempotency key".into()); }
+            let digest = format!("{:x}", Sha256::digest(key.as_bytes()));
+            if let Some(run) = state.runs.iter().find(|r| r.pipeline == name && r.request_key == digest) {
+                if workflow.is_some_and(|v| v != run.workflow) || branch.is_some_and(|v| v != run.branch) {
+                    return Err("The idempotency key was used for another request.".into());
+                }
+                return Ok(run.id.clone());
+            }
+            digest
+        } else { String::new() };
+        let id = enqueue_locked(&self.inner.root, &mut state, name, workflow, branch, None, request_key, None)?;
         drop(state);
         self.inner.notify.notify_one();
         Ok(id)
@@ -453,8 +514,7 @@ impl Hub {
         };
         let from = if from_failed { Some(id) } else { None };
         let branch = if branch.is_empty() { None } else { Some(branch.as_str()) };
-        let new_id = enqueue_locked(&mut state, &pipeline, Some(&workflow), branch, from)?;
-        persist(&self.inner.root, &state)?;
+        let new_id = enqueue_locked(&self.inner.root, &mut state, &pipeline, Some(&workflow), branch, from, String::new(), None)?;
         drop(state);
         self.inner.notify.notify_one();
         Ok(new_id)
@@ -477,8 +537,7 @@ impl Hub {
             return Err("bad signature".into());
         }
         let branch = hook_branch(body)?;
-        let id = enqueue_locked(&mut state, name, None, branch.as_deref(), None)?;
-        persist(&self.inner.root, &state)?;
+        let id = enqueue_locked(&self.inner.root, &mut state, name, None, branch.as_deref(), None, String::new(), None)?;
         drop(state);
         self.inner.notify.notify_one();
         Ok(id)
@@ -519,10 +578,11 @@ impl Hub {
         if found.kind != JobKind::Approval || found.status != Status::Holding {
             return Err("that job is not waiting for approval".into());
         }
-        found.status = Status::Success;
-        settle(run);
-        let snapshot = run.clone();
-        save_run(&self.inner.root, &snapshot)?;
+        let mut candidate = run.clone();
+        candidate.jobs.iter_mut().find(|item| item.name == job).unwrap().status = Status::Success;
+        settle(&mut candidate);
+        save_run(&self.inner.root, &candidate)?;
+        *run = candidate;
         drop(state);
         self.inner.notify.notify_one();
         Ok(())
@@ -541,10 +601,16 @@ impl Hub {
     pub fn save_context(&self, name: &str, env: BTreeMap<String, String>) -> Result<(), String> {
         validate_name(name)?;
         let mut state = self.lock()?;
+        if state.catalog.pipelines.iter().any(|(id, pipeline)| pipeline.context == name && busy(&state, id)) {
+            return Err("Finish or cancel the runs using this context before editing it.".into());
+        }
         let previous = state.catalog.contexts.get(name).cloned().unwrap_or_default();
         let merged = merge_env(&previous.env, env)?;
-        state.catalog.contexts.insert(name.to_string(), Context { env: merged });
-        save_catalog(&self.inner.root, &state.catalog)
+        let mut catalog = state.catalog.clone();
+        catalog.contexts.insert(name.to_string(), Context { env: merged });
+        save_catalog(&self.inner.root, &catalog)?;
+        state.catalog = catalog;
+        Ok(())
     }
 
     pub fn delete_context(&self, name: &str) -> Result<(), String> {
@@ -552,10 +618,13 @@ impl Hub {
         if state.catalog.pipelines.values().any(|pipeline| pipeline.context == name) {
             return Err("a pipeline still uses this context".into());
         }
-        if state.catalog.contexts.remove(name).is_none() {
+        let mut catalog = state.catalog.clone();
+        if catalog.contexts.remove(name).is_none() {
             return Err("context not found".into());
         }
-        save_catalog(&self.inner.root, &state.catalog)
+        save_catalog(&self.inner.root, &catalog)?;
+        state.catalog = catalog;
+        Ok(())
     }
 
     pub fn artifact(&self, id: &str, job: &str, path: &str) -> Result<Vec<u8>, String> {
@@ -667,7 +736,9 @@ impl Hub {
             }
             let snapshot = run.clone();
             if let Err(error) = save_run(&self.inner.root, &snapshot) {
-                tracing::error!(%error, "pipeline outcome could not be saved");
+                run.status = Status::Interrupted;
+                settle(run);
+                tracing::error!(%error, "pipeline outcome could not be saved, execution interrupted");
                 return;
             }
         }
@@ -706,11 +777,13 @@ impl Hub {
         if !state.enabled && !state.runs.iter().any(|run| run.status == Status::Running) {
             return Vec::new();
         }
-        let before = snapshot(&state);
-        if state.enabled {
-            schedule_locked(&mut state, now);
-            start_queued(&mut state);
-        }
+        if state.enabled { schedule_locked(&self.inner.root, &mut state, now); }
+        let before: Vec<_> = state.runs.iter().enumerate().filter(|(_, run)| active(run))
+            .map(|(index, run)| (index, run.clone())).collect();
+        if before.is_empty() { return Vec::new(); }
+        if state.enabled { start_queued(&mut state); }
+        let mut free = MAX_ACTIVE_JOBS.saturating_sub(before.iter().map(|(_, run)|
+            run.jobs.iter().filter(|job| job.status == Status::Running).count()).sum());
         let mut plans = Vec::new();
         for run in &mut state.runs {
             if run.status != Status::Running {
@@ -726,7 +799,7 @@ impl Hub {
                 .map(|job| job.name.clone())
                 .collect();
             for name in ready {
-                if slots == 0 {
+                if slots == 0 || free == 0 {
                     break;
                 }
                 let Some(job) = run.jobs.iter_mut().find(|job| job.name == name) else { continue };
@@ -736,6 +809,7 @@ impl Hub {
                 }
                 job.status = Status::Running;
                 slots -= 1;
+                free -= 1;
                 plans.push((run.id.clone(), name));
             }
         }
@@ -759,8 +833,16 @@ impl Hub {
                 settle(run);
             }
         }
-        if snapshot(&state) != before {
-            let _ = persist(&self.inner.root, &state);
+        for (index, old) in before {
+            let run = &mut state.runs[index];
+            if old.status == run.status && old.jobs.iter().map(|job| job.status).eq(run.jobs.iter().map(|job| job.status)) {
+                continue;
+            }
+            if let Err(error) = save_run(&self.inner.root, run) {
+                launches.retain(|launch| launch.run_id != old.id);
+                *run = old;
+                tracing::error!(%error, "could not persist job claim, no work launched for this run");
+            }
         }
         launches
     }
@@ -774,10 +856,11 @@ impl Hub {
         if run.promotion.as_ref().is_some_and(|promotion| promotion.attempting) {
             return Err("deployment promotion is in progress; verify its outcome from the run".into());
         }
-        run.status = status;
-        settle(run);
-        let snapshot = run.clone();
-        save_run(&self.inner.root, &snapshot)?;
+        let mut candidate = run.clone();
+        candidate.status = status;
+        settle(&mut candidate);
+        save_run(&self.inner.root, &candidate)?;
+        *run = candidate;
         drop(state);
         self.kill_run(id);
         self.inner.notify.notify_one();
@@ -846,7 +929,7 @@ fn start_queued(state: &mut State) {
     }
 }
 
-fn schedule_locked(state: &mut State, now: DateTime<Local>) -> usize {
+fn schedule_locked(root: &Path, state: &mut State, now: DateTime<Local>) -> usize {
     let key = cron::minute_key(now);
     let names: Vec<String> = state.catalog.pipelines.keys().cloned().collect();
     let mut added = 0;
@@ -859,15 +942,19 @@ fn schedule_locked(state: &mut State, now: DateTime<Local>) -> usize {
         if !due || state.schedule_mark.get(&name) == Some(&key) {
             continue;
         }
-        state.schedule_mark.insert(name.clone(), key.clone());
-        if enqueue_locked(state, &name, None, None, None).is_ok() {
-            added += 1;
+        match enqueue_locked(root, state, &name, None, None, None, String::new(), Some(key.clone())) {
+            Ok(_) => {
+                state.schedule_mark.insert(name.clone(), key.clone());
+                added += 1;
+            }
+            Err(error) => tracing::error!(%error, "scheduled admission failed"),
         }
     }
     added
 }
 
-fn enqueue_locked(state: &mut State, name: &str, workflow: Option<&str>, branch: Option<&str>, from_run: Option<&str>) -> Result<String, String> {
+fn enqueue_locked(root: &Path, state: &mut State, name: &str, workflow: Option<&str>, branch: Option<&str>,
+    from_run: Option<&str>, request_key: String, scheduled_minute: Option<String>) -> Result<String, String> {
     if !state.enabled {
         return Err(RUNS_DISABLED.into());
     }
@@ -891,9 +978,13 @@ fn enqueue_locked(state: &mut State, name: &str, workflow: Option<&str>, branch:
             Source::Path { .. } => String::new(),
         },
     };
-    let previous = from_run.and_then(|id| state.runs.iter().find(|run| run.id == id).cloned());
+    if state.runs.iter().filter(|r| active(r)).count() >= MAX_PENDING_RUNS {
+        return Err("The CI/CD queue is full.".into());
+    }
+    let definition = definition(&state.catalog, name).ok_or("Cannot bind the pipeline definition")?;
+    let previous = from_run.and_then(|id| state.runs.iter().find(|run| run.id == id && run.definition == definition).cloned());
     let id = format!("r{}", state.next_id);
-    state.next_id += 1;
+    let next_id = state.next_id.checked_add(1).ok_or("Run counter exhausted")?;
     let public_id = id.clone();
     let mut jobs = Vec::new();
     for job in &chosen.jobs {
@@ -909,8 +1000,12 @@ fn enqueue_locked(state: &mut State, name: &str, workflow: Option<&str>, branch:
         let status = if skipped { Status::Skipped } else { Status::Queued };
         jobs.push(stored_job(job, status));
     }
-    state.runs.push(StoredRun {
-        id,
+    let run = StoredRun {
+        id, definition, request_key, scheduled_minute,
+        source_label: match &pipeline.source {
+            Source::Path { path } => format!("Local workspace · {path}"),
+            Source::Git { .. } => format!("Git · {branch}"),
+        },
         pipeline: name.into(),
         workflow: chosen.name,
         status: Status::Queued,
@@ -918,7 +1013,12 @@ fn enqueue_locked(state: &mut State, name: &str, workflow: Option<&str>, branch:
         created_unix: now_unix(),
         jobs,
         promotion: None,
-    });
+    };
+    // The run file is the commit point. A skipped counter is harmless.
+    atomic_write(&root.join("cicd/next-run-id"), next_id.to_string().as_bytes())?;
+    save_run(root, &run)?;
+    state.next_id = next_id;
+    state.runs.push(run);
     Ok(public_id)
 }
 
@@ -1065,29 +1165,6 @@ fn prune_disk(root: &Path, runs: &mut Vec<StoredRun>) {
     });
 }
 
-fn snapshot(state: &State) -> String {
-    let mut text = String::new();
-    for (name, mark) in &state.schedule_mark {
-        text.push_str(name);
-        text.push('=');
-        text.push_str(mark);
-        text.push('\n');
-    }
-    for run in &state.runs {
-        text.push_str(&run.id);
-        text.push(':');
-        text.push_str(&format!("{:?}", run.status));
-        for job in &run.jobs {
-            text.push(' ');
-            text.push_str(&job.name);
-            text.push('=');
-            text.push_str(&format!("{:?}", job.status));
-        }
-        text.push('\n');
-    }
-    text
-}
-
 fn summary_of(run: &StoredRun) -> RunSummary {
     RunSummary {
         id: run.id.clone(),
@@ -1097,15 +1174,6 @@ fn summary_of(run: &StoredRun) -> RunSummary {
         branch: run.branch.clone(),
         created_unix: run.created_unix,
     }
-}
-
-fn persist(root: &Path, state: &State) -> Result<(), String> {
-    atomic_write(&root.join("cicd/next-run-id"), state.next_id.to_string().as_bytes())?;
-    save_catalog(root, &state.catalog)?;
-    for run in &state.runs {
-        save_run(root, run)?;
-    }
-    save_schedule(root, &state.schedule_mark)
 }
 
 fn load_catalog(root: &Path) -> Result<Catalog, String> {
@@ -1156,23 +1224,41 @@ fn load_schedule(root: &Path) -> BTreeMap<String, String> {
     serde_json::from_str(&text).unwrap_or_default()
 }
 
-fn save_schedule(root: &Path, marks: &BTreeMap<String, String>) -> Result<(), String> {
-    let text = serde_json::to_vec(marks).map_err(|error| error.to_string())?;
-    atomic_write(&root.join("cicd/schedule.json"), &text)
-}
-
 fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|error| error.to_string())?;
     }
+    use std::io::Write;
     let tmp = path.with_extension("tmp");
-    fs::write(&tmp, bytes).map_err(|error| error.to_string())?;
-    fs::rename(&tmp, path).map_err(|error| error.to_string())
+    let result = (|| -> std::io::Result<()> {
+        let mut options = fs::OpenOptions::new();
+        options.create(true).truncate(true).write(true);
+        #[cfg(unix)] {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&tmp)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&tmp, path)?;
+        #[cfg(unix)]
+        if let Some(dir) = path.parent() {
+            let _ = fs::File::open(dir).and_then(|d| d.sync_all());
+        }
+        Ok(())
+    })();
+    result.map_err(|error| format!("CI storage unavailable: {error}"))
 }
 
 fn tail_file(path: &Path, lines: usize) -> String {
-    let Ok(text) = fs::read_to_string(path) else { return String::new() };
-    let text = if text.len() > 64 * 1024 { text[text.len() - 64 * 1024..].to_string() } else { text };
+    use std::io::{Read, Seek, SeekFrom};
+    let Ok(mut file) = fs::File::open(path) else { return String::new() };
+    let offset = file.metadata().map_or(0, |m| m.len().saturating_sub(65536));
+    if file.seek(SeekFrom::Start(offset)).is_err() { return String::new(); }
+    let mut data = Vec::new();
+    if file.take(65536).read_to_end(&mut data).is_err() { return String::new(); }
+    let text = String::from_utf8_lossy(&data);
     let all: Vec<&str> = text.lines().collect();
     let skip = all.len().saturating_sub(lines.max(1));
     all[skip..].join("\n")

@@ -82,6 +82,7 @@ impl HealthLoop {
         let snapshot = self.snapshot.load_full();
         let now = Instant::now();
         let mut live = HashSet::new();
+        let mut rows = HashSet::new();
         let mut pause = Duration::from_secs(2);
         let mut probes = Vec::new();
         {
@@ -92,6 +93,7 @@ impl HealthLoop {
                 pause = pause.min(health.interval);
             }
             for server in &service.servers {
+                rows.insert(format!("{}|{}", service.name, server.url));
                 live.insert(server.slot_key().to_owned());
                 let slot = self.peers.slot(server, limit);
                 let queued = service.health_check.as_ref().is_some_and(|health| claim_due(&mut due, server.slot_key(), now, health.interval));
@@ -123,6 +125,9 @@ impl HealthLoop {
         self.peers.retain_services(&services);
         self.peers.retain(&live);
         let probed = run_probes(probes).await;
+        if self.snapshot.load().version != snapshot.version {
+            return Duration::ZERO;
+        }
         for (service, slot, ok) in probed {
             if ok {
                 self.peers.note_ok(&slot);
@@ -137,7 +142,7 @@ impl HealthLoop {
                 fails: slot.fails.load(std::sync::atomic::Ordering::Relaxed),
             });
         }
-        self.metrics.retain_upstreams(&live);
+        self.metrics.retain_upstreams(&rows);
         let routers: HashSet<String> = snapshot.routers.iter().map(|router| router.name.to_string()).collect();
         self.metrics.retain_routers(&routers);
         pause.max(Duration::from_millis(200))

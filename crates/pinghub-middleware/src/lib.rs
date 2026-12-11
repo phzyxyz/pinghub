@@ -19,6 +19,8 @@ use subtle::ConstantTimeEq;
 
 #[derive(Debug, Clone)]
 pub struct RequestMut {
+    pub generation: u64,
+    pub route: Arc<str>,
     pub method: Cow<'static, str>,
     pub host: String,
     pub path: String,
@@ -489,7 +491,14 @@ fn cache_step(request: &RequestMut, env: &ChainEnv, spec: &ResponseCache) -> Ste
     if client_bypasses_cache(header(request, "cache-control"), header(request, "pragma")) {
         return go();
     }
-    let key = format!("{}\n{}\n{}", request.host, request.path, request.query);
+    // Include every encoding field, including duplicates, absent vs empty and q-values.
+    // The same key also scopes miss coalescing and late fills after Apply.
+    let mut key = format!("{}\n{}\n{}\n{}\n{}\n{}", request.host, request.path, request.query,
+        request.scheme, request.generation, request.route);
+    for (_, value) in request.headers.iter().filter(|(name, _)| name.eq_ignore_ascii_case("accept-encoding")) {
+        key.push('\n');
+        key.push_str(value);
+    }
     if let Some(hit) = env.cache.get(&key) {
         let mut reply = cached_reply(hit, &request.method, &request.headers);
         reply.cache_key = Some(key);
@@ -2037,6 +2046,8 @@ mod tests {
 
     fn request() -> RequestMut {
         RequestMut {
+            generation: 0,
+            route: Arc::from(""),
             method: "GET".into(),
             host: "app.example.com".into(),
             path: "/api/v1".into(),
@@ -2548,8 +2559,9 @@ http:
         let env = ChainEnv::new();
         let mut req = request();
         assert!(matches!(apply_expanded(&chain, &mut req, &env), ChainOutcome::Continue(effects) if effects.cache.is_some()));
+        let Step::Continue { cache: Some(plan), .. } = cache_step(&req, &env, &ResponseCache::default()) else { panic!("cache miss"); };
         env.cache.insert(
-            "app.example.com\n/api/v1\n".into(),
+            plan.key,
             200,
             vec![("content-type".into(), "text/plain".into())],
             b"hello".to_vec(),
@@ -2564,6 +2576,11 @@ http:
             }
             other => panic!("expected hit, got {other:?}"),
         }
+        req.headers.push(("accept-encoding".into(), "identity".into()));
+        assert!(matches!(apply_expanded(&chain, &mut req, &env), ChainOutcome::Continue(_)));
+        req.headers.pop();
+        req.generation += 1;
+        assert!(matches!(apply_expanded(&chain, &mut req, &env), ChainOutcome::Continue(_)));
         req.headers.push(("cookie".into(), "session=1".into()));
         assert!(matches!(apply_expanded(&chain, &mut req, &env), ChainOutcome::Continue(effects) if effects.cache.is_none()));
     }

@@ -103,15 +103,26 @@ export function App() {
   }, []);
 
   useEffect(() => {
-    const onHash = () => { setRoute(readRoute()); setNavGroup(""); };
+    const onHash = () => {
+      if (readRoute() === route) return;
+      if (document.querySelector("[data-unsaved=true]") && !window.confirm("Discard the unsaved configuration draft?")) {
+        window.history.replaceState(null, "", `#/${route}`);
+        return;
+      }
+      setRoute(readRoute());
+      setNavGroup("");
+    };
     window.addEventListener("hashchange", onHash);
     return () => window.removeEventListener("hashchange", onHash);
-  }, []);
+  }, [route]);
 
   useEffect(() => {
     if (!authed) return;
-    api.config().then(setView).catch((reason: Error) => setError(reason.message));
-  }, [authed]);
+    if (view && !["config", "routers", "services", "entrypoints", "middlewares"].includes(route)) return;
+    let active = true;
+    api.config().then((next) => { if (active) setView(next); }).catch((reason: Error) => { if (active) setError(reason.message); });
+    return () => { active = false; };
+  }, [authed, route]);
 
   useEffect(() => {
     if (!navGroup) return;
@@ -321,7 +332,7 @@ function Entrypoints({ view, setView }: { view: ConfigView | null; setView: (vie
   if (!view || !draft) return <p className="sub">No entrypoints yet.</p>;
   const save = () => {
     setError("");
-    api.putEntrypoint(name, draft).then(setView).catch((reason: Error) => setError(reason.message));
+    api.putEntrypoint(view?.revision ?? "", name, draft).then(setView).catch((reason: Error) => setError(reason.message));
   };
   return (
     <Editor title="Entrypoints" lede="HTTP, HTTPS, and TCP listeners." names={names} selected={selected} onSelect={setSelected} onCreate={() => { setSelected(""); setName("web"); setDraft({ address: "127.0.0.1:8080", tcp: null, proxyProtocol: null, http: { maxBodyBytes: 32 * 1024 * 1024, tls: null, redirections: null } }); }}>
@@ -351,7 +362,7 @@ function Entrypoints({ view, setView }: { view: ConfigView | null; setView: (vie
       }} />
       <div className="row">
         <button className="btn" onClick={save}>Save</button>
-        {selected && <button className="btn danger" onClick={() => { if (window.confirm(`Delete entrypoint ${selected}?`)) api.deleteEntrypoint(selected).then((next) => { setView(next); setSelected(Object.keys(next.config.entryPoints)[0] ?? ""); }).catch((reason: Error) => setError(reason.message)); }}>Delete</button>}
+        {selected && <button className="btn danger" onClick={() => { if (window.confirm(`Delete entrypoint ${selected}?`)) api.deleteEntrypoint(view?.revision ?? "", selected).then((next) => { setView(next); setSelected(Object.keys(next.config.entryPoints)[0] ?? ""); }).catch((reason: Error) => setError(reason.message)); }}>Delete</button>}
       </div>
     </Editor>
   );
@@ -401,9 +412,9 @@ function Routers({ view, setView }: { view: ConfigView | null; setView: (view: C
             </select>
           </label>
           <div className="row">
-            <button className="btn" onClick={() => api.putRouter(name, draft).then((next) => { setView(next); setSelected(name); }).catch((reason: Error) => setError(reason.message))}>Save</button>
+            <button className="btn" onClick={() => api.putRouter(view?.revision ?? "", name, draft).then((next) => { setView(next); setSelected(name); }).catch((reason: Error) => setError(reason.message))}>Save</button>
             {selected && config.http.routers[selected] && <button className="btn" aria-expanded={accessOpen} onClick={() => setAccessOpen(!accessOpen)}>Access policy{config.http.routers[selected].accessPolicy ? " · On" : ""}</button>}
-            {selected && <button className="btn danger" onClick={() => { if (window.confirm(`Delete router ${selected}?`)) api.deleteRouter(selected).then((next) => { setView(next); setSelected(Object.keys(next.config.http.routers)[0] ?? ""); }).catch((reason: Error) => setError(reason.message)); }}>Delete</button>}
+            {selected && <button className="btn danger" onClick={() => { if (window.confirm(`Delete router ${selected}?`)) api.deleteRouter(view?.revision ?? "", selected).then((next) => { setView(next); setSelected(Object.keys(next.config.http.routers)[0] ?? ""); }).catch((reason: Error) => setError(reason.message)); }}>Delete</button>}
           </div>
           {accessOpen && view && config.http.routers[selected] && <Suspense fallback={<p role="status">Opening access policy…</p>}>
             <RouteAccess key={selected} name={selected} version={view.version} initial={config.http.routers[selected].accessPolicy} onSave={setView} />
@@ -593,10 +604,10 @@ function Services({ view, setView }: { view: ConfigView | null; setView: (view: 
           <div className="row">
             <button className="btn" onClick={() => {
               const weighted = draft.weighted && !draft.weighted.pin?.header ? { ...draft.weighted, pin: null } : draft.weighted;
-              api.putService(name, { ...draft, weighted }).then((next) => { setView(next); setSelected(name); }).catch((reason: Error) => setError(reason.message));
+              api.putService(view?.revision ?? "", name, { ...draft, weighted }).then((next) => { setView(next); setSelected(name); }).catch((reason: Error) => setError(reason.message));
             }}>Save</button>
             {selected && <button className="btn danger" onClick={() => {
-              if (window.confirm("Delete service " + selected + "?")) api.deleteService(selected).then((next) => {
+              if (window.confirm("Delete service " + selected + "?")) api.deleteService(view?.revision ?? "", selected).then((next) => {
                 setView(next); setSelected(Object.keys(next.config.http.services)[0] ?? "");
               }).catch((reason: Error) => setError(reason.message));
             }}>Delete</button>}
@@ -665,9 +676,9 @@ function Middlewares({ view, setView }: { view: ConfigView | null; setView: (vie
           <MiddlewareFields key={selected || kind} draft={draft} setDraft={setDraft} names={Object.keys(config.http.middlewares)}
             current={selected} entryPoints={config.entryPoints} />
           <div className="row">
-            <button className="btn" onClick={() => api.putMiddleware(name, draft).then((next) => { setView(next); setSelected(name); }).catch((reason: Error) => setError(reason.message))}>Save</button>
+            <button className="btn" onClick={() => api.putMiddleware(view?.revision ?? "", name, draft).then((next) => { setView(next); setSelected(name); }).catch((reason: Error) => setError(reason.message))}>Save</button>
             {selected && <button className="btn danger" onClick={() => {
-              if (window.confirm("Delete middleware " + selected + "?")) api.deleteMiddleware(selected).then((next) => {
+              if (window.confirm("Delete middleware " + selected + "?")) api.deleteMiddleware(view?.revision ?? "", selected).then((next) => {
                 setView(next); setSelected(Object.keys(next.config.http.middlewares)[0] ?? "");
               }).catch((reason: Error) => setError(reason.message));
             }}>Delete</button>}
@@ -885,38 +896,118 @@ function ConfigPage({ view, setView }: { view: ConfigView | null; setView: (view
   const [error, setError] = useState("");
   const [note, setNote] = useState("");
   const [diff, setDiff] = useState<ConfigDiff | null>(null);
-  useEffect(() => { if (view) setYaml(view.yaml); }, [view]);
-  useEffect(() => { api.history().then(setHistory).catch(() => undefined); }, [view]);
+  const [dirty, setDirty] = useState(false);
+  const [base, setBase] = useState("");
+  const [restore, setRestore] = useState<number | null>(null);
+  const [busy, setBusy] = useState(false);
+  const generation = useRef(0);
+  const edited = () => {
+    generation.current++;
+    setDirty(true);
+    setNote("");
+    setError("");
+    setDiff(null);
+    setRestore(null);
+  };
   useEffect(() => {
+    if (!dirty) return;
+    const guard = (event: BeforeUnloadEvent) => { event.preventDefault(); event.returnValue = ""; };
+    window.addEventListener("beforeunload", guard);
+    return () => window.removeEventListener("beforeunload", guard);
+  }, [dirty]);
+  useEffect(() => {
+    generation.current++;
+    setDiff(null);
+    setRestore(null);
+    if (!view || dirty) return;
+    setBase(view.revision);
+    setYaml(view.yaml);
     if (mode !== "nginx") return;
-    api.nginx().then((body) => setNginx(body.nginx)).catch((reason: Error) => setError(reason.message));
-  }, [mode, view?.version]);
+    let active = true;
+    setNginx("");
+    api.nginx().then((body) => {
+      if (!active) return;
+      if (body.revision !== view.revision) throw new Error("Configuration changed. Reload the current version.");
+      setNginx(body.nginx);
+    }).catch((reason: Error) => { if (active) setError(reason.message); });
+    return () => { active = false; };
+  }, [mode, view, dirty]);
+  useEffect(() => {
+    let active = true;
+    api.history().then((items) => { if (active) setHistory(items); }).catch(() => undefined);
+    return () => { active = false; };
+  }, [view]);
+  const preview = async (id: number | null) => {
+    const request = ++generation.current;
+    setError("");
+    setDiff(null);
+    try {
+      const result = id !== null ? await api.restoreDiff(base, id)
+        : mode === "yaml" ? await api.diff(base, yaml) : await api.diffNginx(base, nginx);
+      if (generation.current === request) {
+        setRestore(id);
+        setNote(id !== null ? `Review snapshot #${id} before restoring.` : "Review the changes below.");
+        setDiff(result);
+      }
+    } catch (err) { if (generation.current === request) setError((err as Error).message); }
+  };
+  const accept = (next: ConfigView) => {
+    setDirty(false);
+    setError("");
+    setView(next);
+  };
+  const apply = async () => {
+    if (!diff || busy) return;
+    if (restore !== null && !window.confirm(`Replace the live configuration with snapshot #${restore}?`)) return;
+    setBusy(true);
+    setError("");
+    try {
+      const next = restore !== null ? await api.restore(base, restore)
+        : mode === "yaml" ? await api.apply(base, yaml) : await api.applyNginx(base, nginx);
+      accept(next);
+      setNote(restore !== null ? `Restored #${restore}.` : "Applied.");
+    } catch (err) { setError((err as Error).message); }
+    finally { setBusy(false); }
+  };
+  const stale = base !== view?.revision;
+  const unavailable = !view || stale || busy || (mode === "nginx" && !nginx && !dirty);
   return (
     <>
       <header className="top">
         <div>
           <h1>Config</h1>
-          <p className="lede">Version {view?.version ?? "—"}. Apply updates the live proxy. Keep masked passwords as ***.</p>
+          <p className="lede">Live revision {view?.version ?? "—"}{dirty ? " · Unsaved draft" : ""}. Keep masked passwords as ***.</p>
         </div>
         <div className="themes" role="group" aria-label="Config format">
-          <button className={mode === "yaml" ? "on" : ""} aria-pressed={mode === "yaml"} type="button" onClick={() => setMode("yaml")}>YAML</button>
-          <button className={mode === "nginx" ? "on" : ""} aria-pressed={mode === "nginx"} type="button" onClick={() => setMode("nginx")}>nginx</button>
+          <button className={mode === "yaml" ? "on" : ""} aria-pressed={mode === "yaml"} type="button" disabled={dirty || busy} onClick={() => setMode("yaml")}>YAML</button>
+          <button className={mode === "nginx" ? "on" : ""} aria-pressed={mode === "nginx"} type="button" disabled={dirty || busy} onClick={() => setMode("nginx")}>nginx</button>
         </div>
       </header>
       {error && <p className="error" role="alert">{error}</p>}
       {note && <p className="sub" role="status">{note}</p>}
-      <div className="cluster">
+      <div className="cluster" data-unsaved={dirty}>
       <article className="card">
+        <h2>Live settings</h2>
+        <p className="hint">These changes take effect immediately. Finish your draft first.</p>
         <div className="form-grid">
-          <label><span>Traces endpoint</span><input defaultValue={view?.config.observe?.traces ?? ""} placeholder="http://127.0.0.1:4318/v1/traces" onBlur={(event) => { if (event.target.value !== (view?.config.observe?.traces ?? "")) api.setTraces(event.target.value).then(setView).catch((reason: Error) => setError(reason.message)); }} /></label>
-          <label className="check"><input type="checkbox" checked={!!view?.config.observe?.accessLog} onChange={(event) => api.setAccessLog(event.target.checked).then(setView).catch((reason: Error) => setError(reason.message))} /> JSON access log</label>
+          <label><span>Traces endpoint</span><input key={view?.revision} disabled={dirty || !view || busy} defaultValue={view?.config.observe?.traces ?? ""} placeholder="http://127.0.0.1:4318/v1/traces" onBlur={(event) => { if (event.target.value !== (view?.config.observe?.traces ?? "")) api.setTraces(view?.revision ?? "", event.target.value).then(setView).catch((reason: Error) => setError(reason.message)); }} /></label>
+          <label className="check"><input type="checkbox" disabled={dirty || !view || busy} checked={!!view?.config.observe?.accessLog} onChange={(event) => api.setAccessLog(view?.revision ?? "", event.target.checked).then(setView).catch((reason: Error) => setError(reason.message))} /> JSON access log</label>
         </div>
       </article>
-      {view && <ProtectionSettings view={view} onApply={setView} />}
+      {view && <fieldset style={{padding:0,border:0,margin:0,minWidth:0}} disabled={dirty || busy}><ProtectionSettings view={view} onApply={setView} /></fieldset>}
+      <div className="row">
+        <h2>Configuration draft</h2>
+        <button className="btn ghost" disabled={busy} onClick={() => {
+          if (!dirty || window.confirm("Discard your draft and load the latest version?")) {
+            api.config().then((next) => { accept(next); setNote(""); }).catch((err: Error) => setError(err.message));
+          }
+        }}>Reload live</button>
+      </div>
+      {dirty && stale && <p className="error">The live version changed. Copy your draft before reloading.</p>}
       {mode === "yaml" ? (
-        <textarea className="yaml" value={yaml} onChange={(event) => setYaml(event.target.value)} spellCheck={false} />
+        <textarea className="yaml" disabled={unavailable && !dirty || busy} aria-label="yaml draft" value={yaml} onChange={(event) => { edited(); setYaml(event.target.value); }} spellCheck={false} />
       ) : (
-        <textarea className="yaml" value={nginx} onChange={(event) => setNginx(event.target.value)} spellCheck={false} />
+        <textarea className="yaml" disabled={unavailable && !dirty || busy} aria-label="nginx draft" value={nginx} onChange={(event) => { edited(); setNginx(event.target.value); }} spellCheck={false} />
       )}
       <div className="row">
         <button className="btn ghost" onClick={() => {
@@ -924,21 +1015,13 @@ function ConfigPage({ view, setView }: { view: ConfigView | null; setView: (view
           const work = mode === "yaml" ? api.validate(yaml) : api.validateNginx(nginx);
           work.then(() => setNote("Valid.")).catch((reason: Error) => setError(reason.message));
         }}>Validate</button>
-        <button className="btn ghost" onClick={() => {
-          setError("");
-          const work = mode === "yaml" ? api.diff(yaml) : api.diffNginx(nginx);
-          work.then((next) => { setDiff(next); setNote("Changes below. Apply replaces the live snapshot."); }).catch((reason: Error) => setError(reason.message));
-        }}>What will change</button>
-        <button className="btn" onClick={() => {
-          setError("");
-          const work = mode === "yaml" ? api.apply(yaml) : api.applyNginx(nginx);
-          work.then((next) => { setView(next); setNote("Applied."); }).catch((reason: Error) => setError(reason.message));
-        }}>Apply</button>
+        <button disabled={unavailable} className="btn ghost" onClick={() => preview(null)}>What will change</button>
+        <button disabled={unavailable || !diff} className="btn" onClick={apply}>{restore !== null ? `Restore #${restore}` : "Apply"}</button>
       </div>
       {diff && (
         <article className="card">
           <h2>Changes</h2>
-          {!diff.added.length && !diff.removed.length && !diff.changed.length && <p className="hint">Nothing in routers, services, or middlewares changes.</p>}
+          {!diff.added.length && !diff.removed.length && !diff.changed.length && <p className="hint">No configuration changes.</p>}
           {diff.added.map((item) => <p key={`a-${item}`}>add {item}</p>)}
           {diff.removed.map((item) => <p key={`r-${item}`}>remove {item}</p>)}
           {diff.changed.map((item) => <p key={`c-${item}`}>change {item}</p>)}
@@ -954,7 +1037,7 @@ function ConfigPage({ view, setView }: { view: ConfigView | null; setView: (view
                 <td>{item.savedAtUnix ? new Date(item.savedAtUnix * 1000).toLocaleString() : ""}
                   {item.audit && <div className="sub" title={item.audit.sourceScopes.join(", ")}>Source overrides edited by {item.audit.actor}</div>}
                 </td>
-                <td><button className="btn ghost" onClick={() => api.restore(item.id).then((next) => { setView(next); setNote(`Restored #${item.id}.`); }).catch((reason: Error) => setError(reason.message))}>Restore</button></td>
+                <td><button className="btn ghost" disabled={dirty || unavailable} onClick={() => preview(item.id)}>Preview restore</button></td>
               </tr>
             ))}
           </tbody>
