@@ -420,23 +420,39 @@ struct CertHealth {
     attention: bool,
 }
 
-async fn explain_request(State(state): State<Arc<Admin>>, Json(body): Json<ExplainBody>) -> impl IntoResponse {
+async fn explain_request(State(state): State<Arc<Admin>>, Json(body): Json<ExplainBody>) -> Response {
     let snapshot = state.snapshot.load_full();
     let host = pinghub_match::normalize_host(&body.host);
-    let path = if body.path.is_empty() { "/".to_string() } else { body.path.clone() };
-    let method = if body.method.is_empty() { "GET".to_string() } else { body.method.clone() };
+    let (path, query) = body.path.split_once('?').unwrap_or((&body.path, ""));
+    let Ok(path) = pinghub_match::normalize_path(if path.is_empty() { "/" } else { path }) else {
+        return (StatusCode::BAD_REQUEST, Json(msg("Invalid request path."))).into_response();
+    };
+    if !body.entry_point.is_empty() && !snapshot.entry_points.contains_key(body.entry_point.as_str()) {
+        return (StatusCode::BAD_REQUEST, Json(msg("Choose a configured entrypoint."))).into_response();
+    }
+    if body.headers.len() > 32 || body.headers.iter().any(|(key, value)| {
+        key.len() > 128 || value.len() > 2048 ||
+            axum::http::HeaderName::from_bytes(key.as_bytes()).is_err() ||
+            axum::http::HeaderValue::from_bytes(value.as_bytes()).is_err()
+    }) {
+        return (StatusCode::BAD_REQUEST, Json(msg("Supply at most 32 valid example headers."))).into_response();
+    }
+    let Ok(client_ip) = body.client_ip.as_deref().unwrap_or("127.0.0.1").parse() else {
+        return (StatusCode::BAD_REQUEST, Json(msg("Enter a valid IPv4 or IPv6 client address."))).into_response();
+    };
+    let headers = body.headers.into_iter().collect::<Vec<_>>();
     let request = pinghub_match::Request {
         host: &host,
         path: &path,
-        method: &method,
-        query: "",
-        client_ip: std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
-        headers: &[] as &[(String, String)],
+        method: if body.method.is_empty() { "GET" } else { &body.method },
+        query,
+        client_ip,
+        headers: &headers,
     };
     let mut seen_winner = false;
     let mut rows = Vec::new();
     for router in &snapshot.routers {
-        let on_entry = body.entry_point.is_empty() || router.entry_points.iter().any(|name| name == &body.entry_point);
+        let on_entry = body.entry_point.is_empty() || router.all_entry_points || router.entry_points.iter().any(|name| name == &body.entry_point);
         let matched = on_entry && pinghub_match::matches(&router.expr, &request);
         let winner = matched && !seen_winner;
         if winner {
@@ -457,7 +473,7 @@ async fn explain_request(State(state): State<Arc<Admin>>, Json(body): Json<Expla
                 .collect(),
         });
     }
-    Json(ExplainView { winner: rows.iter().find(|row| row.winner).map(|row| row.name.clone()), routers: rows })
+    Json(ExplainView { winner: rows.iter().find(|row| row.winner).map(|row| row.name.clone()), routers: rows }).into_response()
 }
 
 // A boot nonce prevents an old client from reusing a revision after a restart.
@@ -1192,6 +1208,7 @@ struct NginxView {
 }
 
 #[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct ExplainBody {
     #[serde(default)]
     method: String,
@@ -1200,6 +1217,9 @@ struct ExplainBody {
     path: String,
     #[serde(default)]
     entry_point: String,
+    client_ip: Option<String>,
+    #[serde(default)]
+    headers: std::collections::BTreeMap<String, String>,
 }
 
 #[derive(serde::Serialize)]
@@ -1209,6 +1229,7 @@ struct ExplainView {
 }
 
 #[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 struct ExplainRow {
     name: String,
     rule: String,

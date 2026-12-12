@@ -255,10 +255,15 @@ async fn runtimes(State(state): State<Arc<Admin>>) -> Response {
     }
 }
 
-async fn save_stack(State(state): State<Arc<Admin>>, Path(name): Path<String>, Json(stack): Json<Stack>) -> Response {
+async fn save_stack(State(state): State<Arc<Admin>>, Path(name): Path<String>, headers: axum::http::HeaderMap, Json(stack): Json<Stack>) -> Response {
     let _gate = state.deployment.lock().await;
-    if stack.runtime == pinghub_host::StackRuntime::Kubernetes && !state.host.list_stacks().iter().any(|s| s.name == name && s.stack.runtime == stack.runtime) {
-        return fail("Manage new Kubernetes deployments with the cluster controller.".into());
+    if headers.get("if-none-match").is_some_and(|value| value == "*")
+        && state.host.stack_inventory().iter().any(|(existing, _)| existing == &name)
+    {
+        return (StatusCode::PRECONDITION_FAILED, Json(json!({"message":"A service group with this name already exists."}))).into_response();
+    }
+    if stack.workloads.len() > 16 {
+        return fail("A service group supports up to 16 services.".into());
     }
     match state.host.upsert_stack(&name, stack) {
         Ok(()) => Json(state.host.list_stacks()).into_response(),
@@ -269,7 +274,7 @@ async fn save_stack(State(state): State<Arc<Admin>>, Path(name): Path<String>, J
 async fn delete_stack(State(state): State<Arc<Admin>>, Path(name): Path<String>) -> Response {
     let _gate = state.deployment.lock().await;
     if state.host.list_stacks().iter().any(|s| s.name == name && s.recovery_required) {
-        return fail("Recover the interrupted stack before deleting it.".into());
+        return fail("Recover the interrupted service group before deleting it.".into());
     }
     if let Ok(Some(old)) = state.host.stack_active(&name) {
         if let Err(e) = require_runtime(old.runtime) { return fail(e); }
@@ -301,8 +306,6 @@ fn require_runtime(runtime: pinghub_host::StackRuntime) -> Result<(),String> {
     match runtime {
         pinghub_host::StackRuntime::Docker if std::env::var("PINGHUB_DEPLOYMENT_ENGINE").as_deref()!=Ok("docker") =>
             Err("Docker management requires explicit host engine approval.".into()),
-        pinghub_host::StackRuntime::Kubernetes if std::env::var("PINGHUB_LEGACY_KUBERNETES").as_deref()!=Ok("true") =>
-            Err("Legacy cluster management is disabled. Use your cluster deployment pipeline.".into()),
         _ => Ok(())
     }
 }
@@ -324,7 +327,7 @@ async fn change_stack(state: Arc<Admin>, name: String, rollback: bool) -> Respon
                 if state.supervisor.has_service(project, &w.name) &&
                     !previous.as_ref().is_some_and(|p| p.workloads.iter().any(|active| active.name == w.name)) {
                     if let Err(error) = state.host.finish_stack(&name, false, false) { return fail(error); }
-                    return fail(format!("A service named {} already exists outside this stack.", w.name));
+                    return fail(format!("A service named {} already exists outside this service group.", w.name));
                 }
             }
         }
@@ -346,7 +349,7 @@ async fn change_stack(state: Arc<Admin>, name: String, rollback: bool) -> Respon
             }
         }
     });
-    task.await.unwrap_or_else(|_| fail("Stack change interrupted. Check recovery status.".into()))
+    task.await.unwrap_or_else(|_| fail("Service group change interrupted. Check recovery status.".into()))
 }
 
 async fn activate_stack(state: &Arc<Admin>, name: &str, target: Stack, previous: Option<Stack>) -> Result<Vec<String>, String> {
@@ -400,7 +403,7 @@ async fn activate_stack(state: &Arc<Admin>, name: &str, target: Stack, previous:
             update_route(&mut candidate, &route.name, &route.host, &route.upstream)?;
         }
         if candidate != state.snapshot.load().config && !crate::commit_locked(state, candidate).await.status().is_success() {
-            return Err("Could not publish the stack routes.".into());
+            return Err("Could not publish the service group routes.".into());
         }
     }
     if native {

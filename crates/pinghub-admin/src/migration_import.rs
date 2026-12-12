@@ -353,12 +353,50 @@ fn traefik(text: &str, bind: &str) -> Result<Config, String> {
     {
         for router in routers.values_mut() {
             if let Some(rule) = router.get("rule").and_then(Value::as_str) {
+                // Traefik compares the original byte length before syntax conversion.
+                let priority = match router.get("priority") {
+                    None | Some(Value::Null) => 0,
+                    Some(value) => value.as_i64().ok_or("Expected an integer Traefik priority.")?,
+                };
+                let priority = if priority == 0 { rule.len() as i64 } else { priority };
+                if priority.unsigned_abs() > (i64::MAX as u64 / 1_000_000_000) - 1 {
+                    return Err("Traefik priority exceeds Pinghub's supported range.".into());
+                }
                 router["rule"] = Value::String(traefik_rule(rule)?);
+                router["priority"] = priority.into();
             }
         }
     }
-    serde_json::from_value(value)
-        .map_err(|error| format!("Traefik option needs manual translation: {error}"))
+    let imported: Config = serde_json::from_value(value)
+        .map_err(|error| format!("Traefik option needs manual translation: {error}"))?;
+    // A tie must not silently become a decision based on Pinghub's router names.
+    let mut by_priority: BTreeMap<i64, Vec<(&str, &Router, pinghub_match::Expr)>> = BTreeMap::new();
+    for (name, router) in &imported.http.routers {
+        let expr = pinghub_match::parse(&router.rule).map_err(|e| e.to_string())?;
+        let peers = by_priority.entry(router.priority.unwrap_or_default()).or_default();
+        for (other_name, other, other_expr) in peers.iter() {
+            let same_listener = router.entry_points.is_empty() || other.entry_points.is_empty()
+                || router.entry_points.iter().any(|e| other.entry_points.contains(e));
+            if same_listener && !disjoint(&expr, other_expr) {
+                return Err(format!("Traefik routers {name} and {other_name} may overlap. Set distinct priorities before importing."));
+            }
+        }
+        peers.push((name.as_str(), router, expr));
+    }
+    Ok(imported)
+}
+
+fn disjoint(a: &pinghub_match::Expr, b: &pinghub_match::Expr) -> bool {
+    use pinghub_match::Expr::*;
+    match (a, b) {
+        (And(xs), y) | (y, And(xs)) => xs.iter().any(|x| disjoint(x, y)),
+        (Host(x), Host(y)) => !x.contains('*') && !y.contains('*') && !x.eq_ignore_ascii_case(y),
+        (Method(x), Method(y)) => !x.eq_ignore_ascii_case(y),
+        (Path(x), Path(y)) => x != y,
+        (Path(x), PathPrefix(y)) | (PathPrefix(y), Path(x)) => !x.starts_with(y),
+        (PathPrefix(x), PathPrefix(y)) => !x.starts_with(y) && !y.starts_with(x),
+        _ => false,
+    }
 }
 
 fn traefik_rule(rule: &str) -> Result<String, String> {
@@ -641,6 +679,34 @@ http:
         .unwrap();
         assert_eq!(traefik.entry_points["web"].address, "127.0.0.1:18080");
         assert!(translate("traefik", "providers:\n  docker: {}\n", "", "").is_err());
+    }
+
+    #[test]
+    fn traefik_preserves_source_ordering_before_compilation() {
+        let input = r#"
+http:
+  routers:
+    exact:
+      rule: Host("app.test") && Path("/api")
+      service: backend
+    prefix:
+      priority: 0
+      rule: Host("app.test") && PathPrefix("/api")
+      service: backend
+  services:
+    backend:
+      loadBalancer:
+        servers: [{url: "http://127.0.0.1:18081"}]
+"#;
+        let import = |source: &str| translate("traefik", source, "", "127.0.0.1:18080");
+        let first = |config: &Config| pinghub_config::compile(config, 1).routers[0].name.to_string();
+        assert_eq!(first(&import(input).unwrap()), "prefix");
+        assert_eq!(first(&import(&input.replace("priority: 0", "priority: 1")).unwrap()), "exact");
+        assert_eq!(first(&import(&input.replace("priority: 0", "priority: -1")).unwrap()), "exact");
+        assert!(import(&input.replace("priority: 0", "priority: 9223372036854775807")).is_err());
+        let tied = input.replace("PathPrefix", "Path");
+        assert!(import(&tied).unwrap_err().contains("distinct priorities"));
+        assert!(import(&tied.replacen("app.test", "api.test", 1)).is_ok());
     }
 
     #[test]

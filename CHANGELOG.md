@@ -7,7 +7,8 @@
 - Generated routes retain middleware and operator settings. Resolve legacy routes without ownership metadata manually before reattaching them. Back up the data directory first.
 - Health checks now distinguish services sharing an origin. Configuration changes start a new response cache generation. Certificate replacement validates names, time and key before committing one restricted record.
 - CI/CD remains opt-in. Finish or cancel outstanding work before changing a pipeline or its context. Stored pending work without verifiable inputs is interrupted during upgrade. Review before retrying. The runner executes trusted local code. An approval records the workspace digest and Git HEAD when present. A changed workspace blocks directly dependent jobs. The check covers up to 20,000 entries and 128 MiB. Use a dedicated workspace with stable inputs. Concurrent file changes during execution remain possible.
-- Stacks retain healthy revisions. Recover a pending change before editing. Compose publishes fixed ports on loopback. Route Kubernetes applications through a separately verified endpoint.
+- Consolidate native and Compose service groups in Deployments. Retain healthy revisions and protect externally managed projects. Remove framework recipes, the inference demo, standalone TCP checks and cluster management from the release.
+- Respect the selected listener, query, client IP and sample headers in route explanations. Keep Traefik rule priority when translating file-provider configurations.
 - The production Compose template uses a file secret, a dedicated user and no demo backend. Check existing volume ownership and secret readability by UID 10001 before upgrade. The separate demo uses its own data volume.
 - Only plain HTTP proxy configurations without managed workloads support manual socket handoff. Use supervised restarts for other configurations. Automatic updating is disabled.
 

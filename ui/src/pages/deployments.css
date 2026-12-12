@@ -18,8 +18,28 @@
 .releases [data-state="failed"], .releases [data-state="recoveryRequired"] { color: var(--bad); }
 .releases .job-timeline { max-height: min(68vh, 720px); overflow-y: auto; }
 .releases .job-advanced { margin-top: 16px; }
-.releases .job-advanced .recipe { margin: 10px 0; }
-.releases .job-heading select { max-width: 100%; width: auto; }
+.releases .cluster, .releases .form-grid > label, .releases .service-options details { min-width: 0; }
+.releases .group-fields label { margin-block: 7px; display: grid; gap: 4px; }
+.releases .group-fields label span { margin: 0; }
+.releases .group-meta { grid-template-columns: repeat(auto-fit, minmax(min(100%, 13rem), 1fr)); }
+.releases fieldset.service-fields { border-top: 1px solid var(--line); }
+.releases .service-fields legend { padding-inline-end: 10px; font-weight: 600; }
+.releases .service-entry { grid-template-columns: 1fr 1.7fr 5rem 9rem 1.35fr; }
+.releases .service-options { display: flex; align-items: start; flex-wrap: wrap; gap: 6px 16px; }
+.releases .service-options details { flex: 1 1 16rem; }
+.releases .service-options summary { cursor: pointer; color: var(--muted); font-size: .88rem; padding: 7px 0; }
+.releases .service-options .btn { margin-inline-start: auto; }
+.releases .service-options .form-grid { align-items: start; }
+@container (max-width: 820px) {
+  .releases .service-entry { grid-template-columns: repeat(6, minmax(0, 1fr)); }
+  .releases .service-entry label { grid-column: span 2; }
+  .releases .service-entry label:nth-child(-n+2) { grid-column: span 3; }
+}
+@container (max-width: 540px) {
+  .releases .service-entry { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .releases .service-entry label { grid-column: span 1; }
+  .releases .service-entry label:is(:nth-child(-n+2), :last-child) { grid-column: 1 / -1; }
+}
 @container (max-width: 690px) {
   .releases .release-grid, .releases .job-layout { grid-template-columns: minmax(0, 1fr); gap: 8px; }
   .releases .recipe { padding: 12px; gap: 10px; }

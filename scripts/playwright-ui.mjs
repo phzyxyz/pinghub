@@ -44,7 +44,6 @@ const PAGES = [
   ["files", "File CDN"],
   ["storage", "Storage"],
   ["quotas", "Quotas"],
-  ["stacks", "Stacks"],
   ["logs", "Logs"],
   ["pipelines", "Pipelines"],
   ["topology", "Topology"],
@@ -406,7 +405,7 @@ async function deep(browserType, name) {
     if (!jobs.some((job) => job.id === id && job.phase === "blocked")) throw new Error("Preview did not appear in migration history.");
   });
 
-  await check(name + " offers task-oriented deployments and optional defaults", async () => {
+  await check(name + " offers generic application deployment controls", async () => {
     await page.goto(BASE + "/#/deployments");
     await page.getByRole("button", { name: "New deployment" }).click();
     const grid = page.locator(".release-grid");
@@ -415,15 +414,48 @@ async function deep(browserType, name) {
     if (await grid.getByText(/Angular|React|Nuxt|inference/).count()) throw new Error("Framework leaked into primary choices.");
     await grid.getByRole("button", { name: /^Deploy application/ }).click();
     await grid.getByRole("button", { name: /^Container image/ }).click();
-    await page.getByLabel("Optional defaults").selectOption("streamlit");
-    if (await page.getByLabel("Readiness path").inputValue() !== "/_stcore/health") {
-      throw new Error("Streamlit should use its built-in readiness endpoint.");
-    }
-    const recipe = await page.request.get(BASE + "/api/deployments/templates/streamlit/dockerfile");
-    if (!recipe.ok() || !(await recipe.text()).includes("streamlit_app.py")) {
-      throw new Error("The Streamlit build recipe must be available before creating a deployment.");
+    await page.getByLabel("Container port").fill("9001");
+    if (await page.getByLabel("Readiness path").inputValue() !== "/" || await page.getByLabel("Optional defaults").count()) {
+      throw new Error("Expected a generic HTTP application form.");
     }
     await page.getByRole("button", { name: "All deployments", exact: true }).click();
+  });
+
+  await check(name + " reviews and reopens a service group in Deployments", async () => {
+    await page.goto(BASE + "/#/deployments");
+    await page.getByRole("button", { name: "New deployment" }).click();
+    await page.getByRole("button", { name: /^Deploy application/ }).click();
+    await page.getByRole("button", { name: /^Service group/ }).click();
+    await page.getByLabel("Group name").fill("pw-group");
+    await page.getByLabel("Command", { exact: true }).fill("never-start");
+    await page.getByText("Arguments and working directory").click();
+    await page.getByLabel("Arguments · one per line").fill("--verbose");
+    await page.getByText("Arguments and working directory").click();
+    await page.getByRole("button", {name:"Add service"}).click();
+    const second = page.getByRole("group", { name:"Service 2" });
+    await second.getByLabel("Name", {exact:true}).fill("worker");
+    await second.getByLabel("Command", {exact:true}).fill("also-inert");
+    try {
+      for (const theme of ["aurora","clean"]) {
+        await setTheme(page,theme);
+        for (const [width,height] of [[1366,768],[1024,600],[850,430],[900,900],[375,812]]) {
+          await page.setViewportSize({width,height});
+          if (await page.evaluate(() => document.documentElement.scrollWidth > innerWidth + 1)) throw new Error("Group form overflow " + width);
+          if (width === 1024) await page.screenshot({path:join(shots, name + "-group-" + theme + ".png")});
+        }
+      }
+    } finally { await page.setViewportSize({width:1440,height:900}); await setTheme(page,"aurora"); }
+    await page.getByRole("button", {name:"Save and plan"}).click();
+    await page.locator(".log.plan").getByText(/never-start/).waitFor();
+    await page.getByRole("button", {name:"All deployments"}).click();
+    await page.getByRole("button", {name:/pw-group.*Service group/}).click();
+    await page.getByRole("heading", {name:"pw-group"}).waitFor();
+    await page.locator(".log.plan").getByText(/also-inert/).waitFor();
+    await page.locator(".log.plan").getByText(/never-start --verbose/).waitFor();
+    if (!page.url().endsWith("#/deployments")) throw new Error("Group left the deployment inventory.");
+    page.once("dialog", dialog => dialog.accept());
+    await page.getByRole("button", {name:"Delete",exact:true}).click();
+    await page.getByRole("button", {name:"New deployment"}).waitFor();
   });
 
   await check(name + " reviews a PostgreSQL Compose bundle", async () => {

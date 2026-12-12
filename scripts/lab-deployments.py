@@ -110,7 +110,7 @@ class DeploymentTest(unittest.TestCase):
                         self.assertEqual(response.code, 409)
                 else:
                     api(path + "/apply", {})
-                result = until(status, 520 if recipe == "llama-cpp" else 255)
+                result = until(status, 255)
                 self.assertEqual(result["phase"], "healthy", result["events"])
                 self.assertIn("@sha256:", result["healthy"])
                 if app_image:
@@ -260,7 +260,7 @@ class DeploymentTest(unittest.TestCase):
                 api("login", {"user":"admin", "password":"pinghub-deployment-fixture"})
                 for image, expected in zip(images, ("revision-one", "revision-two")):
                     api("deployments", {"name": app, "spec": {
-                        "recipe": "express", "version": "24", "engine": "docker",
+                        "recipe": "image", "version": "image", "engine": "docker", "containerPort": 3000,
                         "image": image, "hostname": "application.fixture", "readiness": "/",
                     }})
                     api("deployments/" + app + "/apply", {})
@@ -395,26 +395,6 @@ class DeploymentTest(unittest.TestCase):
             self.assertTrue(until(persisted, 25))
 
         self.deploy("valkey", "8.1-alpine", operation, start=True)
-
-    @unittest.skipUnless(os.environ.get("PINGHUB_LAB_AI") == "true", "downloads the starter AI model")
-    def test_local_ai(self):
-        def operation(engine, _cid, job):
-            url = f"http://pinghub-{job.name}-app:8080"
-            code = engine("exec", "-T", "app", "curl", "-qsS", "-o", "/dev/null", "-w", "%{http_code}", url + "/v1/models")
-            self.assertEqual(code, "401")
-            request = json.dumps({
-                "model": "qwen2.5-0.5b-instruct", "messages": [{"role": "user", "content": "Say hello."}],
-                "max_tokens": 8, "temperature": 0,
-            })
-            result = engine(
-                "exec", "-T", "app", "sh", "-ec",
-                'exec curl -qfsS -m 30 -H "Authorization: Bearer $LLAMA_API_KEY" '
-                '-H "Content-Type: application/json" --data-binary "$1" "$2"',
-                "ai-fixture", request, url + "/v1/chat/completions",
-            )
-            self.assertTrue(json.loads(result)["choices"][0]["message"]["content"])
-
-        self.deploy("llama-cpp", "server-b12921", operation, start=True)
 
     def test_qdrant(self):
         def operation(_engine, cid, job):

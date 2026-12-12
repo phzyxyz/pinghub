@@ -70,6 +70,12 @@ await check("sign in and explain the whoami route", async () => {
   await page.getByRole("heading", { name: "Routers" }).waitFor();
   await page.getByRole("button", { name: "Explain" }).click();
   await page.getByText("Winner: whoami").waitFor();
+  await page.getByText("Client IP and example headers").click();
+  await page.getByPlaceholder("127.0.0.1", {exact: true}).fill("192.0.2.1");
+  await page.getByPlaceholder("X-Region: west").fill("X-Region: west");
+  if (await page.getByText("Winner: whoami").count()) throw new Error("Stale routing result.");
+  await page.getByRole("button", { name: "Explain" }).click();
+  await page.getByText("Winner: whoami").waitFor();
 });
 
 await check("access log records the proxied call and Why opens the router", async () => {
@@ -90,6 +96,7 @@ await check("access log records the proxied call and Why opens the router", asyn
   const row = page.locator(".log div", { hasText: "/e2e-log" });
   await row.first().waitFor({ timeout: 10000 });
   await row.first().getByRole("button", { name: "Why" }).click();
+  await page.getByText(/Access log · .*whoami/).waitFor();
   await page.getByRole("heading", { name: "Routers" }).waitFor();
   await page.getByText("Winner: whoami").waitFor();
 });

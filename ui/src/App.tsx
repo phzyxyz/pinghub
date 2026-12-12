@@ -23,7 +23,6 @@ import { Icon, IconButton } from "./icons";
 import { ProjectsPage } from "./pages/Projects";
 import { QuotasPage } from "./pages/Quotas";
 import { SitesPage } from "./pages/Sites";
-import { StacksPage } from "./pages/Stacks";
 import { StoragePage } from "./pages/Storage";
 
 const InsightsPage = lazy(() => import("./pages/Insights").then((page) => ({ default: page.InsightsPage })));
@@ -52,7 +51,6 @@ const DELIVER = [
 
 const OPERATE = [
   ["quotas", "Quotas", "Caps"],
-  ["stacks", "Stacks", "Advanced deployments"],
   ["logs", "Logs", "Access"],
   ["diagnostics", "About & Diagnostics", "Build and health"],
 ] as const;
@@ -156,7 +154,7 @@ export function App() {
 
   const active = route;
   const groups = [
-    { name: "Runtime", items: [...RUN.filter(([id]) => !PRIMARY.has(id)), ...(!pipelines ? SHIP : []), ...OPERATE.filter(([id]) => id !== "stacks")] },
+    { name: "Runtime", items: [...RUN.filter(([id]) => !PRIMARY.has(id)), ...(!pipelines ? SHIP : []), ...OPERATE] },
     { name: "Hosting", items: DELIVER },
     { name: "Proxy", items: PROXY },
   ] as const;
@@ -213,7 +211,6 @@ export function App() {
         {active === "images" && <ImagesPage />}
         {active === "storage" && <StoragePage />}
         {active === "quotas" && <QuotasPage />}
-        {active === "stacks" && <StacksPage />}
         {active === "pipelines" && <PipelinesPage onExecutionChange={setPipelines} />}
         {active === "topology" && <Topology config={view?.config} />}
         {active === "entrypoints" && <Entrypoints view={view} setView={setView} />}
@@ -432,14 +429,26 @@ function ExplainBox({ entries }: { entries: string[] }) {
   const [host, setHost] = useState("localhost");
   const [path, setPath] = useState("/");
   const [entry, setEntry] = useState("");
+  const [clientIp, setClientIp] = useState("");
+  const [headers, setHeaders] = useState("");
+  const [recorded, setRecorded] = useState("");
+  const sequence = useRef(0);
   const [result, setResult] = useState<ExplainView | null>(null);
   const [error, setError] = useState("");
+  function explain(input: Parameters<typeof api.explain>[0]) {
+    const request = ++sequence.current;
+    setResult(null);
+    setError("");
+    api.explain(input)
+      .then((value) => { if (request === sequence.current) setResult(value); })
+      .catch((reason: Error) => { if (request === sequence.current) setError(reason.message); });
+  }
   useEffect(() => {
     const raw = sessionStorage.getItem("pinghub-explain");
     if (!raw) return;
     sessionStorage.removeItem("pinghub-explain");
     try {
-      const parsed = JSON.parse(raw) as { method?: string; host?: string; path?: string; entryPoint?: string };
+      const parsed = JSON.parse(raw) as { method?: string; host?: string; path?: string; entryPoint?: string; clientIp?: string; status?: number; router?: string };
       const method = parsed.method || "GET";
       const host = parsed.host || "";
       const path = parsed.path || "/";
@@ -448,7 +457,9 @@ function ExplainBox({ entries }: { entries: string[] }) {
       setHost(host);
       setPath(path);
       setEntry(entryPoint);
-      api.explain({ method, host, path, entryPoint }).then(setResult).catch((reason: Error) => setError(reason.message));
+      setClientIp(parsed.clientIp || "");
+      setRecorded("Access log · " + parsed.status + " · " + (parsed.router || "no recorded route") + " · listener and headers unavailable");
+      explain({ method, host, path, entryPoint, clientIp: parsed.clientIp || undefined });
     } catch {
       setError("Could not read the log line.");
     }
@@ -457,14 +468,22 @@ function ExplainBox({ entries }: { entries: string[] }) {
     <article className="card">
       <div className="explain-head">
         <h2>Why this request</h2>
-        <p className="hint">Shows which clause matched. A typo in a host rule is the usual reason a call never reaches the app.</p>
+        <p className="hint">Simulates current routing rules. Defaults to loopback and no headers.</p>
       </div>
       <div className="cluster">
-      <form className="form-grid explain-form" onSubmit={(event) => {
+      {recorded && <p className="hint">{recorded}</p>}
+      <form onChange={() => { sequence.current++; setResult(null); setError(""); }} onSubmit={(event) => {
         event.preventDefault();
-        setError("");
-        api.explain({ method, host, path, entryPoint: entry }).then(setResult).catch((reason: Error) => setError(reason.message));
+        const sample: Record<string,string> = Object.create(null);
+        for (const line of headers.split("\n").filter((line) => line.trim())) {
+          const at = line.indexOf(":");
+          const key = line.slice(0, at).trim().toLowerCase();
+          if (at < 1 || !key || key in sample) return setError("Use a unique name and value per header line.");
+          sample[key] = line.slice(at + 1).trim();
+        }
+        explain({ method, host, path, entryPoint: entry, clientIp: clientIp.trim() || undefined, headers: sample });
       }}>
+        <div className="form-grid explain-form">
         <label><span>Method</span><input value={method} onChange={(event) => setMethod(event.target.value)} /></label>
         <label><span>Host</span><input value={host} onChange={(event) => setHost(event.target.value)} /></label>
         <label><span>Path</span><input value={path} onChange={(event) => setPath(event.target.value)} /></label>
@@ -475,14 +494,22 @@ function ExplainBox({ entries }: { entries: string[] }) {
           </select>
         </label>
         <button className="btn" type="submit">Explain</button>
+        </div>
+        <details>
+          <summary>Client IP and example headers</summary>
+          <div className="form-grid">
+            <label>Client IP<input placeholder="127.0.0.1" value={clientIp} onChange={(e) => setClientIp(e.target.value)} /></label>
+            <label>Example headers · use dummy values<textarea placeholder="X-Region: west" value={headers} onChange={(e) => setHeaders(e.target.value)} /></label>
+          </div>
+        </details>
       </form>
       {error && <p className="error" role="alert">{error}</p>}
       {result && (
         <div>
-          <p className="hint">{result.winner ? `Winner: ${result.winner}` : "No router matches. The proxy answers 404."}</p>
+          <p className="hint">{result.winner ? `Winner: ${result.winner}` : "No router matches these inputs."}</p>
           {result.routers.map((router) => (
             <div key={router.name} className="svc">
-              <strong>{router.name}</strong> <span className={`tag ${router.winner ? "online" : router.matched ? "launching" : "stopped"}`}>{router.winner ? "wins" : router.matched ? "also matches" : "miss"}</span>
+              <strong>{router.name}</strong> <span className={`tag ${router.winner ? "online" : router.matched ? "launching" : "stopped"}`}>{!router.onEntry ? "other listener" : router.winner ? "wins" : router.matched ? "also matches" : "miss"}</span>
               <div className="mono">{router.rule}</div>
               {router.clauses.map((clause) => (
                 <div key={clause.text} className="hint">{clause.matched ? "yes" : "no"} · {clause.text}</div>
@@ -880,7 +907,7 @@ function Logs() {
       <div className="log" aria-label="Access log" tabIndex={0}>
         {matches.map(({ key, line }) => (
           <div key={key} className={line.status >= 500 ? "st5" : line.status >= 400 ? "st4" : line.status >= 300 ? "st3" : "st2"}>
-            {new Date(line.atUnixMs).toLocaleTimeString()} {line.requestId} {line.status} {line.durationMs}ms {line.method} {line.host}{line.path} {line.router} {line.upstream} {line.clientIp} <IconButton icon="help" label="Why" onClick={() => { sessionStorage.setItem("pinghub-explain", JSON.stringify({ method: line.method, host: line.host, path: line.path, entryPoint: "" })); window.location.hash = "#/routers"; }} />
+            {new Date(line.atUnixMs).toLocaleTimeString()} {line.requestId} {line.status} {line.durationMs}ms {line.method} {line.host}{line.path} {line.router} {line.upstream} {line.clientIp} <IconButton icon="help" label="Why" onClick={() => { sessionStorage.setItem("pinghub-explain", JSON.stringify({ method: line.method, host: line.host, path: line.path, entryPoint: "", clientIp: line.clientIp, status: line.status, router: line.router })); window.location.hash = "#/routers"; }} />
           </div>
         ))}
         {!matches.length && <div>{lines.length ? "No requests match the filter." : "Waiting for traffic."}</div>}

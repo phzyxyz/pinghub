@@ -73,7 +73,7 @@ The hosting listener is `http://127.0.0.1:9081`.
 - Images resizes and re-encodes to JPEG, PNG, or WebP on the URL (`?w=&h=&fmt=&q=`) and caches the result.
 - Storage is buckets and objects, with public reads at `/o/{bucket}/{key}` and an S3-style API at `/s3` using a bearer token or Signature Version 4.
 - Quotas are per project. Ceiling refuses new processes, disk, and bandwidth. Hard does that and stops a process that crosses memory or CPU. Zero means unlimited.
-- Stacks plan, apply, and roll back. Native starts processes in Pinghub. Docker Compose requires host approval. Existing Kubernetes records remain available for legacy installations.
+- **Deployments → Deploy application → Service group** manages native services and dedicated Docker Compose projects together. Save a plan, apply it and roll back to a healthy revision. Connect externally managed Compose projects through discovery.
 
 The console opens on System. Its graphite Dark and warm Light themes use local assets. Workloads, Deployments, and Migration are in the main navigation.
 

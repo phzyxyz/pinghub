@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import socket
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -105,7 +106,10 @@ def proxy_config(kind, origin):
 @unittest.skipUnless(BIN, "set PINGHUB_BIN to the test daemon")
 class MigrationTest(unittest.TestCase):
     def run_migration(self, kind, scenario="cutover"):
-        gateway = subprocess.check_output(
+        # Docker Desktop and OrbStack keep the Docker bridge inside a VM.
+        # Both addresses below lead to the same loopback-only fixture origin.
+        desktop = sys.platform == "darwin"
+        gateway = "127.0.0.1" if desktop else subprocess.check_output(
             [ENGINE, "network", "inspect", "bridge", "--format", "{{(index .IPAM.Config 0).Gateway}}"],
             text=True, timeout=15,
         ).strip()
@@ -119,6 +123,8 @@ class MigrationTest(unittest.TestCase):
             cleanup.callback(origin.shutdown)
             image, filename, source, export, command, container_path, listener = proxy_config(
                 kind, f"{gateway}:{origin.server_port}")
+            if desktop:
+                source = source.replace(f"{gateway}:{origin.server_port}", f"host.docker.internal:{origin.server_port}")
             (root / filename).write_text(source, encoding="utf-8")
             (root / "effective.conf").write_text(export, encoding="utf-8")
             host_port, admin, pinghub_port, host = (free_port() for _ in range(4))

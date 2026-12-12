@@ -221,9 +221,12 @@ impl Supervisor {
     }
 
     /// The deployment inventory never needs process environment or logs.
-    pub fn process_projects(&self) -> Vec<(String, usize)> {
-        self.lock().catalog.projects.iter().filter(|(_, p)| !p.services.is_empty())
-            .map(|(name, p)| (name.clone(), p.services.len())).collect()
+    pub fn process_projects(&self, grouped: &HashMap<String, HashSet<String>>) -> Vec<(String, usize)> {
+        self.lock().catalog.projects.iter().filter_map(|(name, project)| {
+            let managed = grouped.get(name);
+            let count = project.services.keys().filter(|id| !managed.is_some_and(|set| set.contains(*id))).count();
+            (count > 0).then(|| (name.clone(), count))
+        }).collect()
     }
 
     pub fn list(&self) -> Vec<ProjectView> {
@@ -1278,7 +1281,8 @@ async fn launch(spec: &ServiceSpec, _root: &Path, id: &InstanceId, pm_id: u64) -
     for (key, _) in std::env::vars_os() {
         let upper = key.to_string_lossy().to_ascii_uppercase();
         if upper.starts_with("PINGHUB_SECRET_") || upper.starts_with("PH_SECRET_")
-            || matches!(upper.as_str(), "PINGHUB_ADMIN_PASSWORD" | "PINGHUB_PUBLISH_TOKEN" | "PINGHUB_DEPLOYMENT_MONGODB_URI") {
+            || upper.starts_with("PINGHUB_DEPLOYMENT_")
+            || matches!(upper.as_str(), "PINGHUB_ADMIN_PASSWORD" | "PINGHUB_PUBLISH_TOKEN") {
             cmd.env_remove(key);
         }
     }

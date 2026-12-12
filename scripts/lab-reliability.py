@@ -133,8 +133,10 @@ http:
 {extra}
 """
 
-    def request(self, path, payload=None, method=None, auth=True, revision=None, key=None):
+    def request(self, path, payload=None, method=None, auth=True, revision=None, key=None, create=False):
         headers = {"Content-Type": "application/json"}
+        if create:
+            headers["If-None-Match"] = "*"
         if key is not None:
             headers["Idempotency-Key"] = key
         if revision is not None:
@@ -158,10 +160,10 @@ http:
                     body = raw.decode(errors="replace")
                 return error.code, body, error.headers
 
-    def start(self, log):
+    def start(self, log, *, path=None):
         self.daemon = subprocess.Popen([BIN, "--config", str(self.path / getattr(self, "filename", "config.yaml"))],
             stdout=log, stderr=log, env={
-                **os.environ, "PINGHUB_CICD_ENABLED": "false", "PINGHUB_ADMIN_PASSWORD": PASSWORD,
+                **os.environ, **({"PATH":path} if path is not None else {}), "PINGHUB_CICD_ENABLED": "false", "PINGHUB_ADMIN_PASSWORD": PASSWORD,
                 "PINGHUB_SECRET_LAB_KEY": "fixture-only",
                 "PINGHUB_HOST_ADDRESS": f"127.0.0.1:{self.host}",
             })
@@ -227,8 +229,14 @@ class ReliabilityTest(unittest.TestCase):
         self.assertFalse((project / "package-lock.json").exists())
         self.assertGreaterEqual(f.request("projects/test/template", body)[0],400)
         recipes = [r["id"] for r in f.request("deployments")[1]["catalog"]]
-        self.assertFalse(set(recipes).intersection({"mern","mean","react","vue"}))
-        self.assertIn("image", recipes)
+        self.assertCountEqual(recipes, ["image", "worker", "mysql", "postgres", "pgvector", "qdrant", "valkey"])
+        self.assertIn(f.request("deployments/templates/streamlit/dockerfile")[0], (404, 405))
+        for options in [{"workers":2}, {"connectMongo":True}, {"recipe":"llama-cpp"},
+                        {"recipe":"postgres", "version":"17", "existing":"127.0.0.1:5432"},
+                        {"recipe":"tcp-check"}, {"recipe":"fastapi"}]:
+            removed = {"recipe":"image", "version":"image", "engine":"docker", **options}
+            for route in ("deployments", "deployments/preview-plan"):
+                self.assertIn(f.request(route, {"name":"retired","spec":removed})[0], (400, 422))
         spec = {"recipe":"image","version":"image","engine":"docker","containerPort":9001,
                 "environment":{"MODE":"production","PLAIN":"$HOME"},"secretRefs":["API_KEY"],
                 "command":["node","dist/server.js"],"storagePath":"/data","graceSeconds":25}
@@ -585,6 +593,82 @@ class ReliabilityTest(unittest.TestCase):
         self.assertEqual(f.request("config")[1]["config"]["http"], before["config"]["http"])
         self.assertEqual(f.proxied(), (200, b"ok"))
 
+    def test_explain_matches_configured_listener_path_query_and_client(self):
+        f = self.fixture
+        with contextlib.closing(reserve()) as port:
+            other = port.getsockname()[1]
+        doc = f.config(f.listener).replace("entryPoints:\n", "entryPoints:\n  second:\n    address: 127.0.0.1:" + str(other) + "\n")
+        doc = doc.replace("  routers:\n", """  routers:
+    conditional:
+      rule: Path(\x60/api\x60) && Query(\x60q\x60, \x601\x60) && Header(\x60X-Region\x60, \x60west\x60) && ClientIP(\x60192.0.2.0/24\x60)
+      priority: 25
+      service: fixture
+""")
+        code, result, _ = f.request("config/apply", {"yaml":doc})
+        self.assertEqual(code, 200, result)
+        request = {"host":"fixture.test", "entryPoint":"second", "path":"/api?q=1",
+                   "headers":{"x-region":"west"}, "clientIp":"192.0.2.7"}
+        code, result, _ = f.request("explain", request)
+        self.assertEqual(code, 200, result)
+        self.assertEqual(result["winner"], "conditional")
+        self.assertEqual({r["name"]:r["onEntry"] for r in result["routers"]}, {"fixture":False,"conditional":True})
+        for change in [{"path":"/api"}, {"headers":{}}, {"clientIp":"127.0.0.1"}]:
+            self.assertIsNone(f.request("explain", {**request, **change})[1]["winner"])
+        self.assertEqual(f.request("explain", {**request, "headers":{}, "entryPoint":"edge"})[1]["winner"],"fixture")
+        self.assertEqual(f.request("explain", {**request, "entryPoint":"missing"})[0],400)
+        code, body, _ = f.request("explain", {**request, "clientIp":"wrong"})
+        self.assertEqual(code,400)
+        self.assertIn("IPv4",body["message"])
+        self.assertEqual(f.request("explain", {**request, "headers":{str(i):"x" for i in range(33)}})[0],400)
+
+    @unittest.skipUnless(os.name == "posix", "requires PATH isolation")
+    def test_missing_readiness_tool_is_reported_promptly(self):
+        f = self.fixture
+        f.stop()
+        f.start(self.log, path=str(f.path))
+        spec = {"recipe":"image", "version":"image", "engine":"docker",
+                "hostname":"new.localhost", "existing":f"http://127.0.0.1:{f.origin}"}
+        self.assertEqual(f.request("deployments",{"name":"missing-tool","spec":spec,"start":True})[0],202)
+        def failed():
+            view = f.request("deployments/missing-tool")[1]
+            return view["events"] if view["phase"] == "failed" else None
+        events = wait_until(failed, 8)
+        self.assertTrue(any("curl" in event["message"] for event in events))
+        self.assertNotIn("deployment-missing-tool", f.request("config")[1]["config"]["http"]["routers"])
+        self.assertEqual(f.proxied(),(200,b"ok"))
+
+    def test_unsupported_deployment_record_is_preserved(self):
+        f = self.fixture
+        request = {"name":"saved", "spec":{"recipe":"image", "version":"image", "engine":"docker"}}
+        self.assertEqual(f.request("deployments",request)[0],200)
+        f.stop()
+        path = f.path / "deployments" / "saved" / "deployment.json"
+        saved = json.loads(path.read_bytes())
+        saved["draft"]["recipe"] = "unsupported"
+        path.write_text(json.dumps(saved))
+        original = path.read_bytes()
+        f.start(self.log)
+        view = f.request("deployments?summary=true")[1]
+        self.assertEqual(view["unreadable"],1)
+        self.assertFalse(view["deployments"])
+        for route in ("deployments/preview-plan","deployments"):
+            self.assertEqual(f.request(route,request)[0],409)
+        self.assertEqual(path.read_bytes(),original)
+        self.assertEqual(f.proxied(),(200,b"ok"))
+
+    def test_service_group_ownership_and_runtime(self):
+        f = self.fixture
+        self.assertEqual(set(f.request("stacks/runtimes")[1]), {"native", "docker"})
+        spec = {"runtime":"native","workloads":[{"name":"api","script":"do-not-start"}]}
+        self.assertEqual(f.request("stacks/one",spec,"PUT",create=True)[0],200)
+        self.assertEqual(f.request("stacks/one",spec,"PUT",create=True)[0],412)
+        self.assertEqual(f.request("stacks/old",{**spec,"runtime":"kubernetes"},"PUT")[0],422)
+        self.assertEqual(f.request("stacks/one/plan",{})[0],200)
+        self.assertFalse(f.request("projects")[1])
+        groups = [row["name"] for row in f.request("deployments?summary=true")[1]["related"] if row["type"]=="stacks"]
+        self.assertEqual(groups, ["one"])
+        self.assertEqual(f.request("stacks/one",method="DELETE")[0],200)
+
     def test_stack_rollback_and_revision_boundary(self):
         f = self.fixture
         for name in ["A", "B"]:
@@ -619,6 +703,8 @@ class ReliabilityTest(unittest.TestCase):
         wait_until(lambda: f.proxied(host="stack.localhost") == (200, b"first"), 5)
         self.assertGreaterEqual(f.request("stacks/rehearsal/rollback", {})[0], 400)
         self.assertEqual(f.proxied(host="stack.localhost"), (200, b"first"))
+        related = f.request("deployments?summary=true")[1]["related"]
+        self.assertEqual([r["type"] for r in related if r["name"]=="rehearsal"], ["stacks"])
 
     def test_ci_rejection_and_approval(self):
         f = self.fixture

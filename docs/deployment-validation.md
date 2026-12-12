@@ -1,5 +1,7 @@
 # Deployment workflow validation
 
+This historical run predates the [first-release cleanup](deployment-plan.md). Compatibility observations below apply to that earlier branch.
+
 12 December 2026 · branch `deployment-workflows` · base `f3240cf`
 
 [Operator guide](operations.md#deployments) · [Implementation plan](deployment-plan.md)

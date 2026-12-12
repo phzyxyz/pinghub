@@ -273,7 +273,7 @@ export const api = {
   nginx: () => send<{ revision: string; nginx: string }>("/api/config/nginx"),
   validateNginx: (nginx: string) => send<{ ok: boolean }>("/api/config/nginx/validate", { method: "POST", body: JSON.stringify({ nginx }) }),
   applyNginx: (revision: string, nginx: string) => send<ConfigView>("/api/config/nginx/apply", { headers: matchRevision(revision), method: "POST", body: JSON.stringify({ nginx }) }),
-  explain: (body: { method: string; host: string; path: string; entryPoint?: string }) =>
+  explain: (body: { method: string; host: string; path: string; entryPoint?: string; clientIp?: string; headers?: Record<string,string> }) =>
     send<ExplainView>("/api/explain", { method: "POST", body: JSON.stringify(body) }),
   previewOverrides: (body: { draft: OverrideDraft; peer?: string; proxyClient?: string; forwardedFor?: string }) =>
     send<OverridePreview>("/api/protection/preview", { method: "POST", body: JSON.stringify(body) }),
@@ -362,7 +362,7 @@ export const api = {
   saveQuota: (body: Quota & { project: string }) => send<QuotaView[]>("/api/quotas", { method: "PUT", body: JSON.stringify(body) }),
   stacks: () => send<StackView[]>("/api/stacks"),
   runtimes: () => send<RuntimeInfo>("/api/stacks/runtimes"),
-  saveStack: (name: string, body: StackSpec) => send<StackView[]>(`/api/stacks/${encodeURIComponent(name)}`, { method: "PUT", body: JSON.stringify(body) }),
+  saveStack: (name: string, body: StackSpec, create: boolean) => send<StackView[]>(`/api/stacks/${encodeURIComponent(name)}`, { method: "PUT", headers: create ? {"If-None-Match":"*"} : {}, body: JSON.stringify(body) }),
   deleteStack: (name: string) => send<StackView[]>(`/api/stacks/${encodeURIComponent(name)}`, { method: "DELETE" }),
   planStack: (name: string) => send<{ lines: string[] }>(`/api/stacks/${encodeURIComponent(name)}/plan`, { method: "POST" }),
   applyStack: (name: string) => send<{ lines: string[] }>(`/api/stacks/${encodeURIComponent(name)}/apply`, { method: "POST" }),
@@ -703,7 +703,7 @@ export interface StackWorkload {
 
 export interface StackSpec {
   project: string;
-  runtime: "native" | "docker" | "kubernetes";
+  runtime: "native" | "docker";
   description: string;
   workloads: StackWorkload[];
 }
@@ -723,7 +723,6 @@ export interface ExplainView {
 export interface RuntimeInfo {
   native: boolean;
   docker: boolean;
-  kubernetes: boolean;
 }
 
 export interface ImagePreset {

@@ -6,12 +6,13 @@ import { download, JobTimeline } from "./Migration";
 import { Publisher } from "./Publisher";
 import "./deployments.css";
 
+const ServiceGroup = lazy(() => import("./ServiceGroup"));
 const DockerDiscovery = lazy(() => import("./DockerDiscovery"));
 type Engine = "docker" | "podman";
 type Recipe = { id: string; title: string; private: boolean; versions: string[]; repository: string; port: number; memory: number; summary: string };
 type Spec = {
   recipe: string; version: string; engine: Engine; image?: string; existing?: string; hostname?: string;
-  readiness?: string; hostPort?: number; memoryMib?: number; cpus?: number; workers?: number;
+  readiness?: string; hostPort?: number; memoryMib?: number; cpus?: number;
   containerPort?: number; environment?: Record<string,string>; command?: string[]; secretRefs?: string[];
   storagePath?: string; network?: string; graceSeconds?: number;
 };
@@ -26,13 +27,13 @@ type Summary = Pick<Deployment, "name" | "runtime" | "phase"> & {
   template: Pick<Recipe,"private" | "title">; updated?: number;
   spec: Pick<Spec,"hostname" | "existing" | "engine">;
 };
-const destinations = { sites: "Website", projects: "Processes", stacks: "Stack", discover: "Discovered container" };
+const destinations = { sites: "Website", projects: "Processes", stacks: "Service group", discover: "Discovered container" };
 type Related = { type: keyof typeof destinations; name: string; detail: number | string };
-type Index = { catalog: Recipe[]; deployments: Summary[]; related: Related[]; executionEngine?: Engine; networks: string[]; network?: string };
+type Index = { unreadable: number; catalog: Recipe[]; deployments: Summary[]; related: Related[]; executionEngine?: Engine; networks: string[]; network?: string };
 type Preview = { external: boolean; private: boolean; inPlace: boolean; exportOnly: boolean; listener?: { entry: string[]; tls: boolean; policy: boolean } };
-type Page = "home" | "new" | "connect" | "app" | "infra" | "discover" | "compose" | "form" | "detail";
+type Page = "home" | "new" | "connect" | "app" | "infra" | "discover" | "group" | "compose" | "form" | "detail";
 const PHASES: Record<string,string> = {
-  draft: "Draft", queued: "Queued", preparing: "Preparing", starting: "Checking readiness", reachable: "TCP reachable",
+  draft: "Draft", queued: "Queued", preparing: "Preparing", starting: "Checking readiness",
   healthy: "Readiness passed", reverting: "Reverting", failed: "Failed", recoveryRequired: "Recovery required",
   stopped: "Stopped", removed: "Removed", disconnected: "Disconnected", changing: "Working",
   inactive: "Inactive", deployed: "Deployed", unknown: "Check required", external: "External",
@@ -42,7 +43,7 @@ const base = "/api/deployments";
 const path = (name: string) => base + "/" + encodeURIComponent(name);
 const start = (recipe: Recipe, engine?: Engine): Spec => ({
   recipe: recipe.id, version: recipe.versions[0], engine: engine || "docker",
-  readiness: recipe.id === "streamlit" ? "/_stcore/health" : "/",
+  readiness: "/",
 });
 function Choice({ icon, label, hint, click }: { icon: IconName; label: string; hint: string; click: () => void }) {
   return <button className="recipe" type="button" onClick={click}>
@@ -58,6 +59,7 @@ function owner(d: Deployment | Summary) {
 
 export function DeploymentsPage() {
   const [page, go] = useState<Page>("home");
+  const [group, setGroup] = useState("");
   const [data, setData] = useState<Index>();
   const [item, select] = useState<Deployment>();
   const [spec, setSpec] = useState<Spec>();
@@ -84,7 +86,7 @@ export function DeploymentsPage() {
   function choose(id: string, connection = false) {
     const r = data!.catalog.find((t) => t.id === id)!;
     open("form");
-    rename(connection || !r.private ? "" : id === "llama-cpp" ? "local-ai" : id);
+    rename(connection || !r.private ? "" : id);
     setSpec({ ...start(r, data?.executionEngine), existing: connection ? "" : undefined });
   }
   async function request<T,>(fn: () => Promise<T>, ok: (value:T) => void) {
@@ -118,10 +120,10 @@ export function DeploymentsPage() {
   }
   const records = data?.deployments || [];
   const related = (data?.related || []).filter((r) => filter === "All" ||
-    (filter === "External" ? r.type === "discover" : filter === "Applications" && r.type !== "sites" || filter === "Websites" && r.type === "sites"));
+    (filter === "External" ? r.type === "discover" : filter === "Applications" && (r.type === "projects" || r.type === "stacks") || filter === "Websites" && r.type === "sites"));
   const hasInventory = records.length > 0 || !!data?.related.length;
   const visible = records.filter((d) => filter === "All" || (filter === "Infrastructure" ? d.template.private :
-    filter === "Applications" ? !d.template.private : filter === "External" && !!d.spec.existing));
+    filter === "Applications" ? !d.template.private && !d.spec.existing : filter === "External" && !!d.spec.existing));
   const actions = <div className="release-grid">
     <Choice label="Connect existing service" icon="branch" hint="Running endpoint or containers" click={() => open("connect")} />
     <Choice label="Deploy application" icon="box" hint="Image, worker or native process" click={() => open("app")} />
@@ -138,6 +140,7 @@ export function DeploymentsPage() {
     {error && <p role="alert" className="error">{error}</p>}
     {!data ? <p role="status">Reading inventory…</p> : <>
       {page === "home" && <>
+        {data.unreadable > 0 && <p role="alert" className="error">Unreadable deployment records · {data.unreadable}. Check the data directory. The original files are unchanged.</p>}
         {!hasInventory && actions}
         {hasInventory && <article className="card">
           <div className="job-heading"><h2>Releases</h2>
@@ -147,7 +150,7 @@ export function DeploymentsPage() {
           </div>
           <ul className="job-list">{visible.map((d) => <li key={d.name}>
             <button className="release-row" disabled={busy} onClick={() => load(d)}>
-              <span><strong>{d.name}</strong><small>{owner(d)} · {d.spec.existing && !d.template.private ? "HTTP endpoint" : d.template.title}</small></span>
+              <span><strong>{d.name}</strong><small>{owner(d)} · {d.spec.existing ? "HTTP endpoint" : d.template.title}</small></span>
               <span>{d.spec.hostname || d.spec.existing || (d.template.private ? "Private" : "No public route")}</span>
               <span><b>{PHASES[d.runtime]}</b><small data-state={d.phase}>{PHASES[d.phase]}{d.updated && " · " + new Date(d.updated*1000).toLocaleDateString()}</small></span>
               <Icon name="next" />
@@ -155,6 +158,7 @@ export function DeploymentsPage() {
           </li>)}{related.map((r) => <li key={r.type + ":" + r.name}>
             <button className="release-row" onClick={() => {
               if (r.type === "discover") open("discover");
+              else if (r.type === "stacks") { setGroup(r.name); open("group"); }
               else location.hash = "/" + r.type;
             }}>
               <span><strong>{r.name}</strong><small>{destinations[r.type]}</small></span>
@@ -168,30 +172,25 @@ export function DeploymentsPage() {
         <nav className="release-links" aria-label="Related resources">
           <button onClick={() => open("discover")}><Icon name="branch" /> Container discovery</button>
           <a href="#/sites"><Icon name="image" /> Sites</a><a href="#/projects"><Icon name="terminal" /> Processes</a>
-          <a href="#/stacks"><Icon name="box" /> Advanced stacks</a>
         </nav>
       </>}
       {page === "new" && actions}
       {page === "connect" && <div className="release-grid">
         <Choice icon="branch" label="HTTP or HTTPS" hint="Route a running application" click={() => choose("image",true)} />
         <Choice icon="box" label="Container discovery" hint="Docker or Podman · preview routes" click={() => open("discover")} />
-        <Choice icon="database" label="Private endpoint" hint="TCP reachability only" click={() => choose("tcp-check",true)} />
-        <Choice icon="terminal" label="Upstream pools" hint="Load balancing and health checks" click={() => location.hash = "/services"} />
-        <Choice icon="tag" label="TLS tunnels" hint="Configure a TCP listener" click={() => location.hash = "/entrypoints"} />
+        <Choice icon="branch" label="Existing Compose project" hint="Connect selected services" click={() => open("compose")} />
       </div>}
       {page === "app" && <div className="release-grid">
         <Choice icon="box" label="Container image" hint="Any HTTP app · registry digest" click={() => choose("image")} />
         <Choice icon="terminal" label="Background worker" hint="Image without a route" click={() => choose("worker")} />
-        <Choice icon="branch" label="Compose project" hint="Connect existing services" click={() => open("compose")} />
+        <Choice icon="branch" label="Service group" hint="Native or Docker Compose services" click={() => { setGroup(""); open("group"); }} />
         <Choice icon="rocket" label="Native process" hint="Run a prepared command" click={() => location.hash = "/projects"} />
       </div>}
       {page === "infra" && <>
-        <div className="release-grid">{data.catalog.filter((r) => r.private && !["pgvector","llama-cpp","tcp-check"].includes(r.id)).map((r) =>
+        <div className="release-grid">{data.catalog.filter((r) => r.private && r.id !== "pgvector").map((r) =>
           <Choice key={r.id} label={r.title} hint={r.id === "postgres" ? "SQL · optional pgvector" : r.summary} icon="database" click={() => choose(r.id)} />)}</div>
-        <details className="job-advanced"><summary>Examples</summary>
-          <Choice icon="box" label="Local inference demo" hint="Qwen2.5 0.5B · CPU only" click={() => choose("llama-cpp")} />
-        </details>
       </>}
+      {page === "group" && <Suspense fallback={<p>Loading group…</p>}><ServiceGroup name={group} close={() => open("home")} /></Suspense>}
       {page === "compose" && <ComposeRoute discover={() => open("discover")} />}
       {page === "discover" && <Suspense fallback={<p>Loading discovery…</p>}><DockerDiscovery /></Suspense>}
       {page === "form" && spec && <Plan key={name + ":" + (item?.generation || 0)} data={data} initial={spec} name={name} item={item}
@@ -218,16 +217,14 @@ function Plan({data, initial, name: initialName, item, done, cancel}: {
   const http = !recipe.private && spec.recipe !== "worker";
   const pg = ["postgres","pgvector"].includes(spec.recipe);
   const app = !external && !recipe.private;
-  const demo = spec.recipe === "llama-cpp";
   const engine = spec.engine === "docker" ? "Docker" : "Podman";
   const update = (fields: Partial<Spec>) => change((s) => ({ ...s, ...fields }));
   const pick = (id: string) => {
     const next = data.catalog.find((r) => r.id === id)!;
-    const preset = start(next,spec.engine);
-    change({ ...spec, ...preset, containerPort: undefined, workers: undefined, image: undefined });
+    change({ ...spec, ...start(next, spec.engine), image: undefined });
     if (!external && pg && (name === "postgres" || name === "pgvector")) rename(id);
   };
-  const field = (title:string, key: "memoryMib" | "cpus" | "hostPort" | "workers" | "containerPort" | "graceSeconds", fallback: number, min: number, max: number, step = 1) =>
+  const field = (title:string, key: "memoryMib" | "cpus" | "hostPort" | "containerPort" | "graceSeconds", fallback: number, min: number, max: number, step = 1) =>
     <label><span>{title}</span><input type="number" value={spec[key] ?? ""} placeholder={String(fallback)} min={min} max={max} step={step}
       onChange={(e) => update({[key]: e.target.value ? Number(e.target.value) : undefined})} /></label>;
   async function submit(event: FormEvent) {
@@ -251,26 +248,20 @@ function Plan({data, initial, name: initialName, item, done, cancel}: {
     } catch (e) { fail((e as Error).message); } finally { setBusy(false); }
   }
   return <form className="card job-form release-plan" onSubmit={submit}>
-    <div className="job-heading"><h2>{external ? recipe.private ? "Check private endpoint" : "Connect existing service" : recipe.title}</h2>
-      {app && !["image","worker"].includes(spec.recipe) &&
-        <a href={base + "/templates/" + spec.recipe + "/dockerfile"} download="Dockerfile" className="btn ghost"><Icon name="download" /> Dockerfile</a>}
-    </div>
+    <h2>{external ? "Connect existing service" : recipe.title}</h2>
     <fieldset disabled={busy || !!review} hidden={!!review}>
       <div className="form-pair">
         <label><span>Name</span><input required pattern="[a-z][a-z0-9\-]*" maxLength={40} value={name} readOnly={!!item} onChange={(e) => rename(e.target.value)} /></label>
-        {!item && recipe.private && !demo && (external || pg) && <label><span>{external ? "Service" : "PostgreSQL variant"}</span>
-          <select value={spec.recipe} onChange={(e) => pick(e.target.value)}>{data.catalog.filter((r) => external ? r.private && r.id !== "llama-cpp" : ["postgres","pgvector"].includes(r.id))
+        {!item && pg && <label><span>PostgreSQL variant</span>
+          <select value={spec.recipe} onChange={(e) => pick(e.target.value)}>{data.catalog.filter((r) => ["postgres","pgvector"].includes(r.id))
             .map((r) => <option value={r.id} key={r.id}>{r.title}</option>)}</select></label>}
-        {!external && recipe.private && !demo && <label><span>Version</span><select disabled={!!item?.current} value={spec.version} onChange={(e)=>update({version:e.target.value})}>
+        {recipe.private && <label><span>Version</span><select disabled={!!item?.current} value={spec.version} onChange={(e)=>update({version:e.target.value})}>
           {recipe.versions.map((v) => <option key={v}>{v}</option>)}</select></label>}
-        {app && http && !item && <label><span>Optional defaults</span><select value={spec.recipe} onChange={(e) => pick(e.target.value)}>
-          {data.catalog.filter((r) => !r.private && r.id !== "worker").map((r) => <option key={r.id} value={r.id}>{r.id === "image" ? "Custom HTTP service" : r.title}</option>)}
-        </select></label>}
       </div>
       {external ? <>
-        <label><span>{http ? "Service URL" : "Private service IP and port"}</span><input required value={spec.existing || ""} placeholder={http ? "http://127.0.0.1:8000" : "127.0.0.1:" + recipe.port}
+        <label><span>Service URL</span><input required value={spec.existing || ""} placeholder="http://127.0.0.1:8000"
           onChange={(e) => update({existing:e.target.value})} /></label>
-        <p className="hint">{http ? "Your existing deployment tool keeps control of the application." : "This checks TCP reachability only. It does not verify credentials or create a public route."}</p>
+        <p className="hint">Your existing deployment tool keeps control of the application.</p>
       </> : <>
         <div className="form-pair">
           <label><span>Engine</span><select disabled={!!item?.current} value={spec.engine} onChange={(e) => update({engine:e.target.value as Engine})}>
@@ -282,7 +273,6 @@ function Plan({data, initial, name: initialName, item, done, cancel}: {
           <small className="hint">The image supplies its runtime. Authenticate private registries on the engine host. Leave blank for a draft.</small></label>}
         {recipe.private && <p className="hint">Private network · persistent volume · no published port. Back up data separately.</p>}
         {spec.recipe === "pgvector" && <p className="hint">Enable the vector extension in each database that needs it.</p>}
-        {demo && <p className="hint">Prototype · Qwen2.5 0.5B · 491 MB model download · CPU only</p>}
       </>}
       {http && <div className="form-pair">
         <label><span>Route hostname</span><input value={spec.hostname || ""} placeholder="Optional · app.example.com" onChange={(e) => update({hostname:e.target.value})} /></label>
@@ -291,9 +281,8 @@ function Plan({data, initial, name: initialName, item, done, cancel}: {
       {!external && <details className="job-advanced"><summary>Advanced settings</summary>
         <div className="form-pair">
           {field("Memory limit (MiB)","memoryMib",recipe.memory,64,32768)}
-          {field("CPU limit (cores)","cpus",demo ? 2 : 1,0.25,32,0.25)}
+          {field("CPU limit (cores)","cpus",1,0.25,32,0.25)}
           {http && !data.network && field("Loopback port","hostPort",Math.min(65535, recipe.port+10000),1024,65535)}
-          {spec.recipe === "fastapi" && field("Workers · WEB_CONCURRENCY","workers",1,1,32)}
           {app && field("Shutdown grace (seconds)","graceSeconds",15,1,90)}
         </div>
         {app ? <>
@@ -312,7 +301,7 @@ function Plan({data, initial, name: initialName, item, done, cancel}: {
         </> : <label><span>Image digest override</span><input placeholder={recipe.repository} value={spec.image || ""} onChange={(e) => update({image:e.target.value})} /></label>}
       </details>}
     </fieldset>
-    {!external && <p className="hint">{engine} · {spec.memoryMib || recipe.memory} MiB · {spec.cpus || (demo ? 2 : 1)} CPU
+    {!external && <p className="hint">{engine} · {spec.memoryMib || recipe.memory} MiB · {spec.cpus || 1} CPU
       {spec.engine !== data.executionEngine && " · Export only"}</p>}
     {review && <section aria-label="Deployment preview">
       <h3>Review {name}</h3>
@@ -352,7 +341,7 @@ function Release({item:d, data, action, busy, result, edit, reload}: { item: Dep
       <div className="job-heading"><h2>{d.name}</h2><span className="state-tag" data-state={d.runtime}>{PHASES[d.runtime]}</span></div>
       <dl className="job-summary">
         <dt>Ownership</dt><dd>{external ? "External · connection only" : active ? "Pinghub · " + owner(d) : owner(d) + " plan"}</dd>
-        <dt>Service</dt><dd>{external ? d.template.private ? "TCP endpoint" : "HTTP endpoint" : d.template.title}{!external && d.template.private && " · " + d.spec.version}</dd>
+        <dt>Service</dt><dd>{external ? "HTTP endpoint" : d.template.title}{!external && d.template.private && " · " + d.spec.version}</dd>
         {external && <><dt>Endpoint</dt><dd>{d.current?.existing || d.spec.existing}</dd></>}
         {d.current?.hostname && <><dt>Route</dt><dd>{d.current.hostname}{stopped || d.retired ? " · detached" : ""}</dd></>}
         {d.connection && <><dt>Network</dt><dd>{d.connection.network}</dd><dt>Service address</dt><dd>{d.connection.address}</dd></>}

@@ -258,7 +258,8 @@ async fn run_process(
     for (key, _) in std::env::vars_os() {
         let upper = key.to_string_lossy().to_ascii_uppercase();
         if upper.starts_with("PINGHUB_SECRET_") || upper.starts_with("PH_SECRET_")
-            || matches!(upper.as_str(), "PINGHUB_ADMIN_PASSWORD" | "PINGHUB_PUBLISH_TOKEN" | "PINGHUB_DEPLOYMENT_MONGODB_URI") {
+            || upper.starts_with("PINGHUB_DEPLOYMENT_")
+            || matches!(upper.as_str(), "PINGHUB_ADMIN_PASSWORD" | "PINGHUB_PUBLISH_TOKEN") {
             command.env_remove(key);
         }
     }

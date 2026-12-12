@@ -207,16 +207,6 @@ async fn observe(state: &Admin, name: &str, current: &Revision) -> Result<&'stat
     let s = &current.spec;
     let r = recipe(&s.recipe)?;
     let endpoint = if !s.existing.is_empty() {
-        if r.private {
-            tokio::time::timeout(
-                Duration::from_secs(3),
-                tokio::net::TcpStream::connect(&s.existing),
-            )
-            .await
-            .map_err(|_| "Connection timed out.")?
-            .map_err(|_| "Connection failed.")?;
-            return Ok("TCP reachable");
-        }
         s.existing.clone()
     } else {
         if execution_engine() != Some(s.engine) {
@@ -245,19 +235,9 @@ async fn observe(state: &Admin, name: &str, current: &Revision) -> Result<&'stat
             .upstream
             .clone()
     };
-    let mut cmd = Command::new("curl");
-    cmd.args([
-        "-q",
-        "--noproxy",
-        "*",
-        "-fsS",
-        "--max-time",
-        "3",
-        "--output",
-        if cfg!(windows) { "NUL" } else { "/dev/null" },
-        "--",
-        &format!("{}{}", endpoint.trim_end_matches('/'), s.readiness),
-    ]);
-    run(cmd, 4, "Readiness failed.").await?;
+    let url = format!("{}{}", endpoint.trim_end_matches('/'), s.readiness);
+    if !http_ready(&url, 3).await? {
+        return Err("Readiness failed.".into());
+    }
     Ok("HTTP ready")
 }

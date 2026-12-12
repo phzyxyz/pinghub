@@ -1,4 +1,4 @@
-//! A stack is a small deployment: native processes, Docker Compose, or Kubernetes.
+//! A service group runs native processes or a dedicated Docker Compose project.
 //! Plan shows the diff. Apply converges. Rollback reapplies the previous revision.
 
 use std::collections::BTreeMap;
@@ -15,7 +15,6 @@ use crate::{validate_name, Host};
 pub enum Runtime {
     Native,
     Docker,
-    Kubernetes,
 }
 
 impl Default for Runtime {
@@ -139,17 +138,27 @@ pub struct RouteBind {
 pub struct RuntimeInfo {
     pub native: bool,
     pub docker: bool,
-    pub kubernetes: bool,
 }
 
 impl Host {
     pub fn runtimes(&self) -> RuntimeInfo {
         RuntimeInfo { native: true, docker: std::env::var("PINGHUB_DEPLOYMENT_ENGINE").as_deref()==Ok("docker") && command_ok("docker", &["version"]) && command_ok("docker", &["compose", "version"]),
-            kubernetes: std::env::var("PINGHUB_LEGACY_KUBERNETES").as_deref()==Ok("true") && command_ok("kubectl", &["cluster-info", "--request-timeout=3s"]) }
+        }
     }
 
     pub fn stack_inventory(&self) -> Vec<(String, usize)> {
         self.lock().stacks.iter().map(|(name, r)| (name.clone(), r.stack.workloads.len())).collect()
+    }
+
+    pub fn grouped_processes(&self) -> std::collections::HashMap<String, std::collections::HashSet<String>> {
+        let mut groups = std::collections::HashMap::<String, std::collections::HashSet<String>>::new();
+        for (name, record) in &self.lock().stacks {
+            if let Some(active) = record.revisions.last().filter(|stack| stack.runtime == Runtime::Native) {
+                let key = if active.project.is_empty() { name } else { &active.project };
+                groups.entry(key.clone()).or_default().extend(record.applied.iter().cloned());
+            }
+        }
+        groups
     }
 
     pub fn list_stacks(&self) -> Vec<StackView> {
@@ -173,9 +182,6 @@ impl Host {
         for workload in &stack.workloads {
             if !names.insert(&workload.name) { return Err("Duplicate workload name".into()); }
             if !workload.host.is_empty() && workload.port == 0 { return Err("A routed workload needs a port.".into()); }
-            if stack.runtime == Runtime::Kubernetes && !workload.host.is_empty() {
-                return Err("A ClusterIP needs a reachable endpoint. Configure the route separately after deployment.".into());
-            }
             if stack.runtime == Runtime::Docker && workload.replicas > 1 && workload.port != 0 {
                 return Err("A fixed host port can only serve one Compose replica.".into());
             }
@@ -194,10 +200,10 @@ impl Host {
         let revisions = state.stacks.get(name).map(|record| record.revisions.clone()).unwrap_or_default();
         let applied = state.stacks.get(name).map(|record| record.applied.clone()).unwrap_or_default();
         if state.stacks.get(name).is_some_and(|r| r.pending.is_some()) {
-            return Err("Roll back the interrupted stack before editing.".into());
+            return Err("Roll back the interrupted service group before editing.".into());
         }
         if revisions.last().is_some_and(|old| old.runtime != stack.runtime || old.project != stack.project) {
-            return Err("Use a separate stack for a different project or runtime.".into());
+            return Err("Use a separate service group for a different project or runtime.".into());
         }
         let previous = state.stacks.insert(name.to_string(), StackRecord { stack, applied, revisions, pending: None });
         if let Err(error) = self.save(&state) {
@@ -209,7 +215,7 @@ impl Host {
 
     pub fn delete_stack(&self, name: &str) -> Result<Vec<String>, String> {
         let mut state = self.lock();
-        let Some(record) = state.stacks.remove(name) else { return Err("stack not found".into()) };
+        let Some(record) = state.stacks.remove(name) else { return Err("Service group not found.".into()) };
         if let Err(error) = self.save(&state) {
             state.stacks.insert(name.into(), record);
             return Err(error);
@@ -219,20 +225,20 @@ impl Host {
 
     pub fn plan_stack(&self, name: &str) -> Result<Vec<String>, String> {
         let state = self.lock();
-        let Some(record) = state.stacks.get(name) else { return Err("stack not found".into()) };
+        let Some(record) = state.stacks.get(name) else { return Err("Service group not found.".into()) };
         Ok(plan_lines(name, record))
     }
 
     pub fn stack_active(&self, name: &str) -> Result<Option<Stack>, String> {
         let state = self.lock();
-        let record = state.stacks.get(name).ok_or("stack not found")?;
+        let record = state.stacks.get(name).ok_or("Service group not found.")?;
         Ok(record.revisions.last().cloned())
     }
 
     // A pending record survives a disconnected client or an interrupted daemon.
     pub fn stage_stack(&self, name: &str, rollback: bool) -> Result<(Stack, Option<Stack>, bool), String> {
         let mut state = self.lock();
-        let record = state.stacks.get_mut(name).ok_or("stack not found")?;
+        let record = state.stacks.get_mut(name).ok_or("Service group not found.")?;
         if let Some(interrupted) = record.pending.clone() {
             if !rollback { return Err("Recovery required. Roll back the pending revision first.".into()); }
             let active = record.revisions.last().cloned().unwrap_or_else(|| Stack {
@@ -254,9 +260,9 @@ impl Host {
 
     pub fn finish_stack(&self, name: &str, rollback: bool, promote: bool) -> Result<(), String> {
         let mut state = self.lock();
-        let record = state.stacks.get_mut(name).ok_or("stack not found")?;
+        let record = state.stacks.get_mut(name).ok_or("Service group not found.")?;
         let old = record.clone();
-        let target = record.pending.take().ok_or("No pending stack revision.")?;
+        let target = record.pending.take().ok_or("No pending service group revision.")?;
         if promote {
             if rollback { record.revisions.pop(); }
             if record.revisions.last() != Some(&target) { record.revisions.push(target.clone()); }
@@ -276,15 +282,9 @@ impl Host {
         let applied = previous.as_ref().map(|old| old.workloads.iter().map(|w| w.name.clone()).collect()).unwrap_or_default();
         let record = StackRecord { stack, applied, ..Default::default() };
         if record.stack.workloads.is_empty() {
-            if let Some(old) = previous {
-                if old.runtime != Runtime::Native {
-                    let dir = self.inner.root.join("stacks").join(name);
-                    if old.runtime == Runtime::Docker {
-                        bounded(stack_compose(&dir, name)?.args(["down", "--timeout", "15"]), 30)?;
-                    } else {
-                        bounded(Command::new("kubectl").args(["delete", "--ignore-not-found", "-f"]).arg(dir.join("stack.yaml")), 60)?;
-                    }
-                }
+            if previous.is_some_and(|old| old.runtime == Runtime::Docker) {
+                let dir = self.inner.root.join("stacks").join(name);
+                bounded(stack_compose(&dir, false)?.args(["down", "--timeout", "15"]), 30)?;
             }
             return Ok(ApplyReport { runtime: runtime_name(record.stack.runtime).into(), lines: plan_lines(name, &record),
                 native: vec![], routes: vec![], remove_native: record.applied });
@@ -294,7 +294,7 @@ impl Host {
 }
 
 fn plan_lines(name: &str, record: &StackRecord) -> Vec<String> {
-    let mut lines = vec![format!("stack {name} via {}", runtime_name(record.stack.runtime))];
+    let mut lines = vec![format!("service group {name} via {}", runtime_name(record.stack.runtime))];
     let project = if record.stack.project.is_empty() { name } else { &record.stack.project };
     for workload in &record.stack.workloads {
         match record.stack.runtime {
@@ -306,7 +306,6 @@ fn plan_lines(name: &str, record: &StackRecord) -> Vec<String> {
                 workload.args.join(" ")
             )),
             Runtime::Docker => lines.push(format!("docker image {} replicas {} port {}", workload.image, workload.replicas, workload.port)),
-            Runtime::Kubernetes => lines.push(format!("deployment {} image {} replicas {}", workload.name, workload.image, workload.replicas)),
         }
         if !workload.host.is_empty() && workload.port != 0 {
             lines.push(format!("route Host(`{}`) -> 127.0.0.1:{}", workload.host, workload.port));
@@ -355,25 +354,11 @@ fn converge(name: &str, record: &StackRecord, root: &PathBuf) -> Result<ApplyRep
             }
             let dir = root.join("stacks").join(name);
             std::fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
-            let mut command = stack_compose(&dir, name)?;
+            let mut command = stack_compose(&dir, true)?;
             std::fs::write(dir.join("compose.yaml"), compose_yaml(&record.stack)?).map_err(|error| error.to_string())?;
             bounded(command
                 .args(["up", "-d", "--wait", "--wait-timeout", "90", "--remove-orphans"]), 120)?;
             lines.push("Compose services started.".into());
-            push_routes(name, &record.stack, &mut routes);
-        }
-        Runtime::Kubernetes => {
-            if !command_ok("kubectl", &["version", "--client"]) {
-                return Err("kubectl is not installed on this machine".into());
-            }
-            let dir = root.join("stacks").join(name);
-            std::fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
-            std::fs::write(dir.join("stack.yaml"), k8s_yaml(name, &record.stack)?).map_err(|error| error.to_string())?;
-            bounded(Command::new("kubectl").args(["apply", "-f"]).arg(dir.join("stack.yaml")), 60)?;
-            for workload in &record.stack.workloads {
-                bounded(Command::new("kubectl").args(["rollout", "status", &format!("deployment/{name}-{}", workload.name), "--timeout=60s"]), 65)?;
-            }
-            lines.push("Deployment rollout completed.".into());
             push_routes(name, &record.stack, &mut routes);
         }
     }
@@ -395,22 +380,25 @@ fn push_routes(name: &str, stack: &Stack, routes: &mut Vec<RouteBind>) {
     }
 }
 
-// Keep the original directory-based name for stacks already provisioned
-// by an older Pinghub. Never use a new user's stack name or an inherited
-// COMPOSE_PROJECT_NAME to select an external Compose project.
-fn stack_compose(dir: &std::path::Path, name: &str) -> Result<Command, String> {
+// Never infer a project from the directory name or COMPOSE_PROJECT_NAME.
+fn stack_compose(dir: &std::path::Path, create: bool) -> Result<Command, String> {
     let marker = dir.join("compose-project");
     let file = dir.join("compose.yaml");
     let project = if marker.exists() {
         std::fs::read_to_string(&marker).map_err(|e| e.to_string())?
-    } else if file.exists() {
-        name.to_ascii_lowercase()
+    } else if file.exists() || !create {
+        return Err("Cannot verify ownership of the Compose project.".into());
     } else {
         let id = format!("ph_stack_{}", crate::token().to_ascii_lowercase());
         std::fs::write(marker, &id).map_err(|e| e.to_string())?;
         id
     };
-    validate_name(&project)?;
+    let valid = project.strip_prefix("ph_stack_").is_some_and(|id| {
+        id.len() == 48 && id.bytes().all(|b| b.is_ascii_hexdigit())
+    });
+    if !valid {
+        return Err("Invalid Compose project marker.".into());
+    }
     let mut cmd = Command::new("docker");
     cmd.args(["compose", "-p", &project, "-f"]).arg(file);
     Ok(cmd)
@@ -436,36 +424,6 @@ fn compose_yaml(stack: &Stack) -> Result<String, String> {
     Ok(out)
 }
 
-fn k8s_yaml(name: &str, stack: &Stack) -> Result<String, String> {
-    let mut out = String::new();
-    for workload in &stack.workloads {
-        out.push_str(&format!(
-            "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: {name}-{svc}\n  labels:\n    app: {name}-{svc}\nspec:\n  replicas: {replicas}\n  selector:\n    matchLabels:\n      app: {name}-{svc}\n  template:\n    metadata:\n      labels:\n        app: {name}-{svc}\n    spec:\n      containers:\n        - name: {svc}\n          image: {image}\n",
-            svc = workload.name,
-            replicas = workload.replicas,
-            image = workload.image
-        ));
-        if workload.port != 0 {
-            out.push_str(&format!("          ports:\n            - containerPort: {}\n", workload.port));
-        }
-        if !workload.env.is_empty() {
-            out.push_str("          env:\n");
-            for (key, value) in &workload.env {
-                out.push_str(&format!("            - name: {key}\n              value: {}\n", yaml_quote(value)));
-            }
-        }
-        out.push_str("---\n");
-        if workload.port != 0 {
-            out.push_str(&format!(
-                "apiVersion: v1\nkind: Service\nmetadata:\n  name: {name}-{svc}\nspec:\n  selector:\n    app: {name}-{svc}\n  ports:\n    - port: {port}\n      targetPort: {port}\n---\n",
-                svc = workload.name,
-                port = workload.port
-            ));
-        }
-    }
-    Ok(out)
-}
-
 fn yaml_quote(value: &str) -> String {
     serde_json::to_string(value).expect("strings serialize to valid YAML scalars")
 }
@@ -474,7 +432,6 @@ fn runtime_name(runtime: Runtime) -> &'static str {
     match runtime {
         Runtime::Native => "native",
         Runtime::Docker => "docker",
-        Runtime::Kubernetes => "kubernetes",
     }
 }
 
@@ -509,13 +466,16 @@ mod tests {
     fn compose_projects_are_isolated_and_survive_edits() {
         let dir = std::env::temp_dir().join(format!("ph-compose-{}", crate::token()));
         std::fs::create_dir_all(&dir).unwrap();
-        let project = || stack_compose(&dir, "shop").unwrap().get_args().nth(2).unwrap().to_os_string();
+        let project = || stack_compose(&dir, true).unwrap().get_args().nth(2).unwrap().to_os_string();
         let first = project();
         assert_ne!(first, "shop");
         std::fs::write(dir.join("compose.yaml"), "services: {}").unwrap();
         assert_eq!(project(), first);
         std::fs::remove_file(dir.join("compose-project")).unwrap();
-        assert_eq!(project(), "shop");
+        assert!(stack_compose(&dir, true).is_err());
+        assert!(stack_compose(&dir, false).is_err());
+        std::fs::write(dir.join("compose-project"), "shop").unwrap();
+        assert!(stack_compose(&dir, true).is_err());
         std::fs::remove_dir_all(dir).unwrap();
     }
 
