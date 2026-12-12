@@ -1,6 +1,63 @@
 # Deployment workflow validation
 
-This historical run predates the [first-release cleanup](deployment-plan.md). Compatibility observations below apply to that earlier branch.
+## First-release cleanup
+
+13 December 2026 · `release-deployment-cleanup` · implementation `2a9ec23` · base `e48b6eb`
+
+[Deployment scope](deployment-plan.md) · [Operator guide](operations.md#deployments)
+
+The feature freeze remains in effect. The first pass ran against an isolated source archive. The correction batch used the same revised archive on both machines. After the corrections, both machines repeated the optimized Rust workspace tests, production UI build, browser suites, eight affected reliability checks and the two HTTP rollout tests. The migration and private Docker database results below are from the full campaign. No production service was switched or upgraded.
+
+| Check | macOS 27.2.1 arm64 | Ubuntu 26.04.1 x86_64 |
+| --- | --- | --- |
+| Locked optimized daemon and CLI, TypeScript, Vite | Passed | Passed |
+| Rust workspace, optimized | 391 passed, 0 ignored | 391 passed, 0 ignored |
+| Reliability | 26 passed initially, 8 targeted checks passed after fixes | 26 passed initially, 8 targeted checks passed after fixes |
+| Dashboard | 46 Chromium, 11 end-to-end, WebKit smoke passed | 46 Firefox passed |
+| Docker deployments | 7 scenarios covered on OrbStack, both affected tests passed on rerun | 7 scenarios covered on Docker Engine, both affected tests passed on rerun |
+| Rootless Podman | Exercised on Ubuntu | 6 applicable suite tests and 2 additional lifecycle checks passed |
+| Migration | 8 passed | 8 passed |
+| Initial gzip level 6 JS and CSS | 115,833 bytes, 113.12 KiB | 115,833 bytes, 113.12 KiB |
+
+The reliability rerun included two new cases, unsupported records and a missing readiness tool. Six existing cases ran again. The combined campaign covered 28 distinct reliability cases per platform. The build still emits dead-code and test-only unused-import warnings.
+
+### What changed during validation
+
+- The Docker registry fixture still requested Express. It failed with HTTP 400 on both hosts. It now submits the same Node server as a generic image on port 3000. Both reruns exercised a revision change, rollback, failed publication, scoped external publishing, stop and restart, a worker secret reference and a two-service Compose update and rollback.
+- The first rootless Podman run could not start its DNS helper. A temporary tool path then prevented systemd health checks and omitted curl. The isolated Ubuntu installation used its own storage and helpers, direct DNS helper startup and a per-test environment for transient health checks. A standalone PostgreSQL Compose probe reached healthy before the final rerun. No system-wide Podman installation was made.
+- The missing curl exposed an unnecessary 60-second wait. HTTP readiness and manual checks now share one probe. A missing executable produces a specific diagnostic. The regression test checks the failure within eight seconds and verifies the existing route still serves.
+- The service editor used too much height at laptop widths. Command arguments and the working directory now expand on demand. The group editor and deployment preview were exercised in both themes at desktop, short, square and phone sizes. Separate Chromium and Firefox checks verified the downloaded Compose override, inventory filtering, edits and inert registration.
+
+### Coverage and limits
+
+- Docker and rootless Podman ran a generic Python HTTP image, PostgreSQL 17, pgvector on PostgreSQL 17, MySQL 8.4, Qdrant 1.16.3 and Valkey 8.1. The fixtures exercised real queries, vector search, credentials, unpublished database ports, storage retention and confirmed removal. The temporary registry test is Docker-specific and skipped in Podman. Two additional Podman checks verified an application environment change and rollback at one digest, plus a private background worker with a secret reference.
+- A group name collision fails without replacing a plan. A group remains inactive until explicitly applied. Native group members appear once in the inventory. Missing or invalid Compose ownership markers block management. Existing unsupported deployment files are preserved and counted. There is no conversion of pre-release records. Unsupported host catalog runtimes require manual review before startup.
+- Routing checks covered selected and unrestricted listeners, query parameters, client address, sample headers, historical log context, default and explicit Traefik priorities and ambiguous ties. The simulator checks current routing rules only.
+- Migration ran real Nginx, Caddy, Apache HTTP Server and Traefik proxies, plus changed-source, failed-stage, failed-verification and daemon-restart cases. Tomcat attachment was exercised through the connector fixture in the reliability suite. On the Mac, the Docker proxy reached the same loopback origin through `host.docker.internal` and its native export used loopback. These are single lab measurements of the job's reported interruption. A zero reading means no interruption was measured at that resolution.
+
+| Source | Mac interruption | Ubuntu interruption |
+| --- | ---: | ---: |
+| Nginx | 105 ms | 220 ms |
+| Caddy | 0 ms | 231 ms |
+| Apache HTTP Server | 1,072 ms | 1,181 ms |
+| Traefik | 1,137 ms | 1,574 ms |
+
+The campaign did not measure production throughput, run a long soak, test Windows, or exhaust every supported database version. Docker container, network, image and volume inventories matched their starting values on both hosts. The isolated Podman store and pause process, temporary binaries, test state and build directories were removed. Shared tool caches were left alone.
+
+### Build identity
+
+| Item | Identifier |
+| --- | --- |
+| Source tree | `717eb2618038734c39fe1b770372356317c66a9b` |
+| Source archive SHA-256 | `1c7fba8e3ec44ffd6bc166ce76c2f8d75460c86ffeefd6b42337e5715f6b75c2` |
+| Mac daemon SHA-256 | `b3b257560a22c2c3e541f511442591273253eb48fd97b5d74149a48f3cf99367` |
+| Ubuntu daemon SHA-256 | `228117d4317dd128eb60a36c94ae5c65a610be0b200d486c7ca0024003f2c91e` |
+
+---
+
+## Earlier deployment workflow validation
+
+The following historical run predates the first-release cleanup. Its compatibility observations apply only to the earlier branch.
 
 12 December 2026 · branch `deployment-workflows` · base `f3240cf`
 
