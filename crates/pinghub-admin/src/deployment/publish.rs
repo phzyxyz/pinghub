@@ -172,12 +172,11 @@ pub(crate) async fn release(
         let host = state.host.clone();
         return match tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            host.publish_archive(&name, &body, Some((&grant, &version, &request)))?;
-            Ok::<_, String>(host.site_publisher(&name).map(|(_, v)| v))
+            host.publish_archive(&name, &body, Some((&grant, &version, &request)))
         })
         .await
         {
-            Ok(Ok(revision)) => {
+            Ok(Ok((_, revision))) => {
                 Json(json!({"phase":"published","revision":revision})).into_response()
             }
             _ => problem(

@@ -672,12 +672,28 @@ async fn index(
     .into_response()
 }
 
-async fn archive(State(state): State<Arc<Admin>>, IdPath(name): IdPath<String>) -> Response {
+fn stale(headers: &axum::http::HeaderMap, generation: u64) -> bool {
+    headers
+        .get("if-match")
+        .is_some_and(|v| v.as_bytes() != format!(r#""{generation}""#).as_bytes())
+}
+
+async fn archive(
+    State(state): State<Arc<Admin>>,
+    IdPath(name): IdPath<String>,
+    headers: axum::http::HeaderMap,
+) -> Response {
     let _gate = state.deployment.lock().await;
     let base = root(&state);
     let Ok(record) = read_record(&base, &name) else {
         return problem(StatusCode::NOT_FOUND, "Unknown deployment.");
     };
+    if stale(&headers, record.generation) {
+        return problem(
+            StatusCode::PRECONDITION_FAILED,
+            "A newer plan exists. Refresh before archiving.",
+        );
+    }
     if record.retired
         || record.active()
         || record.current.is_some()
@@ -1185,10 +1201,7 @@ async fn begin(
         Ok(record) => record,
         Err(error) => return problem(StatusCode::NOT_FOUND, error),
     };
-    if headers
-        .get("if-match")
-        .is_some_and(|value| value.as_bytes() != format!(r#""{}""#, record.generation).as_bytes())
-    {
+    if stale(&headers, record.generation) {
         return problem(
             StatusCode::PRECONDITION_FAILED,
             "A newer release exists. Refresh before applying.",

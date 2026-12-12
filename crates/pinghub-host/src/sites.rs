@@ -165,16 +165,18 @@ impl Host {
 
     pub fn import_site_zip(&self, name: &str, bytes: &[u8]) -> Result<usize, String> {
         self.publish_archive(name, bytes, None)
+            .map(|(count, _)| count)
     }
 
     /// Scoped publication rechecks the grant and version inside the same gate
-    /// that serializes manual uploads, key rotation and rollback.
+    /// that serializes manual uploads, key rotation and rollback. Return the
+    /// revision from this commit, even if another operation follows immediately.
     pub fn publish_archive(
         &self,
         name: &str,
         bytes: &[u8],
         grant: Option<(&str, &str, &str)>,
-    ) -> Result<usize, String> {
+    ) -> Result<(usize, String), String> {
         if bytes.len() as u64 > DISK_CAP {
             return Err("Archive exceeds 200 MiB.".into());
         }
@@ -213,7 +215,7 @@ impl Host {
         name: &str,
         grant: Option<(&str, &str, &str)>,
         build: impl FnOnce(&Path, &Path) -> Result<(), String>,
-    ) -> Result<usize, String> {
+    ) -> Result<(usize, String), String> {
         validate_name(name)?;
         let _gate = self.inner.publication.lock().unwrap();
         let (project, old) = {
@@ -230,7 +232,7 @@ impl Host {
                 return Err("Publisher revoked.".into());
             }
             if old.last_request.as_deref() == Some(request) {
-                return Ok(tally(&src).0 as usize);
+                return Ok((tally(&src).0 as usize, old.revision));
             }
             if old.revision != expected {
                 return Err("Stale site release.".into());
@@ -254,7 +256,7 @@ impl Host {
                 Release {
                     active: id.clone(),
                     previous,
-                    revision: id,
+                    revision: id.clone(),
                     publisher: old.publisher,
                     last_request: grant.map(|(_, _, v)| v.to_string()),
                 },
@@ -273,7 +275,7 @@ impl Host {
                     self.inner.book.release_disk(&project, bytes);
                 }
             }
-            Ok(count as usize)
+            Ok((count as usize, id))
         })();
         if result.is_err() {
             let _ = fs::remove_dir_all(stage);
@@ -291,7 +293,12 @@ fn checked_path(path: &str) -> Result<PathBuf, String> {
         return Err("Invalid site path.".into());
     }
     if path.split('/').any(|part| {
-        let name = part.to_ascii_lowercase();
+        // safe_rel trims the input. Match the on-disk name, including on
+        // filesystems that ignore trailing dots and spaces.
+        let name = part
+            .trim()
+            .trim_end_matches(['.', ' '])
+            .to_ascii_lowercase();
         name == ".git" || name == ".env" || name.starts_with(".env.")
     }) {
         return Err("Remove Git metadata and environment files from the site.".into());

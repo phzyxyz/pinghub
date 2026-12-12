@@ -318,7 +318,10 @@ class ReliabilityTest(unittest.TestCase):
         wait_until(lambda:f.request(path)[1]["phase"]=="disconnected")
         self.assertEqual(f.proxied(),(200,b"ok"))
         self.assertNotIn("deployment-outside",f.request("config")[1]["config"]["http"]["routers"])
-        self.assertEqual(f.request(path+"/archive",{})[0],200)
+        self.assertEqual(f.request(path+"/archive",{},revision=str(release["generation"]))[0],412)
+        latest = f.request(path)[1]
+        self.assertEqual(latest["phase"], "disconnected")
+        self.assertEqual(f.request(path+"/archive",{},revision=str(latest["generation"]))[0],200)
 
     def test_scoped_site_release_rollback_and_replay(self):
         f = self.fixture
@@ -351,6 +354,8 @@ class ReliabilityTest(unittest.TestCase):
         self.assertEqual(publish(one)[0],428)
         first=publish(one,old)
         self.assertEqual(first[0],200)
+        self.assertNotEqual(first[1]["revision"],old)
+        self.assertEqual(first[1]["revision"],publish()[1]["revision"])
         self.assertEqual(publish(one,old),first)
         self.assertEqual(live(),b"one")
         two=archive({"index.html":"two"})
@@ -370,7 +375,10 @@ class ReliabilityTest(unittest.TestCase):
         self.assertEqual(f.request("sites/first/rollback",{})[0],200)
         self.assertEqual(live(),b"one")
         before=publish()[1]["revision"]
-        self.assertEqual(publish(archive({"index.html":"bad",".env":"refuse"}),before)[0],409)
+        for reserved in (".env", " .ENV ", "nested/.env ", ".git./config"):
+            self.assertEqual(publish(archive({"index.html":"bad",reserved:"refuse"}),before)[0],409)
+        self.assertEqual(publish()[1]["revision"],before)
+        self.assertEqual(live(),b"one")
         build=f.path/"dist"
         build.mkdir()
         (build/"index.html").write_text("from CLI")
