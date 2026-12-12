@@ -9,6 +9,7 @@ use axum::extract::{Path, Query, Request, State};
 use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, put};
+use axum::serve::{Listener, ListenerExt};
 use axum::Router;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -26,10 +27,23 @@ pub async fn serve(host: Host, shutdown: impl std::future::Future<Output = ()> +
             return;
         }
     };
+    let listener = hosting_listener(listener);
     tracing::info!(%addr, "hosting listener");
     if let Err(error) = axum::serve(listener, app).with_graceful_shutdown(shutdown).await {
         tracing::error!(%error, "host server stopped");
     }
+}
+
+fn hosting_listener(
+    listener: tokio::net::TcpListener,
+) -> impl Listener<Io = tokio::net::TcpStream, Addr = std::net::SocketAddr> {
+    // A streamed file can send headers before its first chunk. Waiting for
+    // the headers' ACK adds a delayed-ACK interval to small keep-alive reads.
+    listener.tap_io(|stream| {
+        if let Err(error) = stream.set_nodelay(true) {
+            tracing::debug!(%error, "hosting socket could not enable TCP_NODELAY");
+        }
+    })
 }
 
 fn router(host: Host) -> Router {
@@ -1225,6 +1239,18 @@ fn xml_escape(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn hosting_disables_nagle_on_each_accepted_connection() {
+        let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = socket.local_addr().unwrap();
+        let mut listener = hosting_listener(socket);
+        for _ in 0..2 {
+            let _client = tokio::net::TcpStream::connect(address).await.unwrap();
+            let (stream, _) = listener.accept().await;
+            assert!(stream.nodelay().unwrap());
+        }
+    }
 
     #[test]
     fn cached_file_facts_are_shared_across_readers() {
