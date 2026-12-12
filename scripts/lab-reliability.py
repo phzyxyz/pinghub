@@ -651,6 +651,9 @@ class ReliabilityTest(unittest.TestCase):
         view = f.request("deployments?summary=true")[1]
         self.assertEqual(view["unreadable"],1)
         self.assertFalse(view["deployments"])
+        code, body, _ = f.request("upgrade", {})
+        self.assertEqual(code, 409, body)
+        self.assertIn("managed workloads", body["message"])
         for route in ("deployments/preview-plan","deployments"):
             self.assertEqual(f.request(route,request)[0],409)
         self.assertEqual(path.read_bytes(),original)

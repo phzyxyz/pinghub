@@ -457,7 +457,22 @@ fn read_record(root: &Path, name: &str) -> Result<Record, String> {
 }
 
 pub(crate) fn has_records(state: &Admin) -> bool {
-    !all(&root(state)).is_empty()
+    // Handoff is only safe when we can prove there are no managed workloads.
+    // A record that this build cannot decode may still own a running service.
+    match std::fs::read_dir(root(state)) {
+        Err(error) => error.kind() != std::io::ErrorKind::NotFound,
+        Ok(mut entries) => entries.any(|entry| match entry {
+            Err(_) => true,
+            Ok(entry) => entry.file_name() != ".archive" && record_present(&entry.path()),
+        }),
+    }
+}
+
+fn record_present(dir: &Path) -> bool {
+    match std::fs::symlink_metadata(dir.join("deployment.json")) {
+        Ok(_) => true,
+        Err(error) => error.kind() != std::io::ErrorKind::NotFound,
+    }
 }
 
 fn all(root: &Path) -> Vec<Record> {
@@ -474,7 +489,7 @@ fn inventory(root: &Path) -> (Vec<Record>, usize) {
         };
         match read_record(root, name) {
             Ok(record) => records.push(record),
-            Err(_) if entry.path().join("deployment.json").exists() => unreadable += 1,
+            Err(_) if record_present(&entry.path()) => unreadable += 1,
             Err(_) => {}
         }
     }
@@ -802,7 +817,7 @@ async fn preview(State(state): State<Arc<Admin>>, Json(draft): Json<Draft>) -> R
     };
     let base = root(&state);
     let record = read_record(&base, &draft.name).ok();
-    if record.is_none() && base.join(&draft.name).join("deployment.json").exists() {
+    if record.is_none() && record_present(&base.join(&draft.name)) {
         return problem(
             StatusCode::CONFLICT,
             "The existing deployment record could not be loaded.",
@@ -860,7 +875,7 @@ async fn save(State(state): State<Arc<Admin>>, Json(draft): Json<Draft>) -> Resp
     }
     let mut record = match existing {
         Ok(record) => record,
-        Err(_) if root.join(&draft.name).join("deployment.json").exists() => {
+        Err(_) if record_present(&root.join(&draft.name)) => {
             return problem(
                 StatusCode::CONFLICT,
                 "The existing deployment record could not be loaded.",
