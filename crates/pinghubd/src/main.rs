@@ -222,7 +222,10 @@ fn boot() -> anyhow::Result<()> {
         HealthLoop::new(snapshot.clone(), peers, metrics, admin.applied.subscribe()),
     ));
     server.add_service(background_service("traces", TraceTask { inbox: std::sync::Mutex::new(Some(trace_inbox)) }));
-    server.add_service(background_service("admin", AdminTask { admin: admin.clone(), socket: admin_socket }));
+    server.add_service(background_service("admin", AdminTask {
+        admin: admin.clone(),
+        socket: std::sync::Mutex::new(Some(admin_socket)),
+    }));
     server.add_service(background_service("supervisor", SupervisorTask { supervisor }));
     let host_address = host.addr();
     server.add_service(background_service("host", HostTask { host }));
@@ -679,15 +682,18 @@ fn log_tail(path: &std::path::Path) -> String {
 }
 
 struct AdminTask {
-    socket: std::net::TcpListener,
+    socket: std::sync::Mutex<Option<std::net::TcpListener>>,
     admin: Arc<Admin>,
 }
 
 #[async_trait]
 impl BackgroundService for AdminTask {
     async fn start(&self, shutdown: ShutdownWatch) {
+        // Hand Tokio the original nonblocking socket once. On Windows a cloned
+        // listener can stall the admin runtime after accepting a connection.
+        let socket = self.socket.lock().expect("admin socket").take().expect("admin started once");
         let keys = pinghub_admin::watch_access_keys(self.admin.clone(), shutdown.clone());
-        let serve = serve_admin(self.admin.clone(), self.socket.try_clone().expect("reserved admin socket"), wait_for_shutdown(shutdown.clone()));
+        let serve = serve_admin(self.admin.clone(), socket, wait_for_shutdown(shutdown.clone()));
         let pipelines = self.admin.cicd.serve(wait_for_shutdown(shutdown));
         tokio::join!(keys, serve, pipelines);
     }

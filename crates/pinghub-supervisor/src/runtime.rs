@@ -1378,6 +1378,11 @@ fn is_interpreter(name: &str) -> bool {
 #[cfg(windows)]
 fn needs_windows_shell(program: &str) -> bool {
     let lower = program.to_ascii_lowercase();
+    // A same-named batch shim earlier on PATH must not change argv for an
+    // explicitly selected executable (for example, Python with pyenv-win).
+    if lower.ends_with(".exe") {
+        return false;
+    }
     if lower.ends_with(".cmd") || lower.ends_with(".bat") {
         return true;
     }
@@ -1386,8 +1391,7 @@ fn needs_windows_shell(program: &str) -> bool {
         .and_then(|value| value.to_str())
         .unwrap_or(program)
         .to_ascii_lowercase();
-    let name = name.strip_suffix(".exe").unwrap_or(&name);
-    if matches!(name, "npm" | "npx" | "yarn" | "pnpm" | "pnpx" | "bundle" | "composer") {
+    if matches!(name.as_str(), "npm" | "npx" | "yarn" | "pnpm" | "pnpx" | "bundle" | "composer") {
         return true;
     }
     // Ruby and Composer install `bundle` and friends as `.bat` shims. CreateProcess will not run those.
@@ -1696,6 +1700,18 @@ fn mix(acc: &mut u64, bytes: &[u8]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn explicit_executables_keep_their_arguments_even_for_shim_names() {
+        let mut spec = ServiceSpec::default();
+        spec.script = r"C:\Program Files\tools\npm.EXE".into();
+        spec.args = vec!["run".into(), "two words".into(), r#"a"b"#.into()];
+        assert_eq!(command_line(&spec), (spec.script.clone(), spec.args.clone()));
+        assert!(needs_windows_shell("npm"));
+        assert!(needs_windows_shell("launch.cmd"));
+        assert!(needs_windows_shell("python.bat"));
+    }
 
     fn echo() -> ServiceSpec {
         let mut spec = ServiceSpec::default();

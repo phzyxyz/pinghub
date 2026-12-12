@@ -193,6 +193,18 @@ http:
         finally:
             conn.close()
 
+    def stop_service(self, project, service):
+        # Stop is asynchronous. Let the supervisor reap the process tree
+        # before terminating the fixture daemon and deleting the working directory.
+        def instances():
+            return next((s["running"] for p in self.request("projects")[1] if p["name"] == project
+                         for s in p["services"] if s["name"] == service), None)
+        if instances() is None:
+            return
+        status, body, _ = self.request(f"projects/{project}/services/{service}/action", {"action": "stop"})
+        assert status == 200, body
+        wait_until(lambda: not instances())
+
 
 @unittest.skipUnless(BIN, "set PINGHUB_BIN to the native test daemon")
 class ReliabilityTest(unittest.TestCase):
@@ -290,7 +302,7 @@ class ReliabilityTest(unittest.TestCase):
             wait_until(lambda:f.request("deployments/shop")[1]["phase"]=="disconnected")
             self.assertEqual(f.proxied(listener=port), (200,b"from node"))
         finally:
-            f.request(process, {"action":"stop"})
+            f.stop_service("shop", "web")
 
     @unittest.skipUnless((Path(__file__).resolve().parents[1]/"ui/dist/index.html").is_file(), "requires a Vite build")
     def test_publish_compiled_static_site(self):
@@ -682,6 +694,7 @@ class ReliabilityTest(unittest.TestCase):
 
     def test_native_stack_restores_the_serving_process(self):
         f = self.fixture
+        self.stack.callback(f.stop_service, "rehearsal", "app")
         with reserve() as sock:
             port = sock.getsockname()[1]
         def apply(revision):
