@@ -183,11 +183,15 @@ mod tests {
         root
     }
 
-    fn text(path: &Path) -> String {
-        std::fs::canonicalize(path)
-            .unwrap()
-            .to_string_lossy()
-            .into_owned()
+    fn assert_folder(displayed: &str, expected: &Path) {
+        // Windows canonicalization adds a verbatim prefix. The picker returns
+        // a normal path that must still resolve to the same directory.
+        assert!(!displayed.starts_with(r"\\?\"));
+        assert!(Path::new(displayed).is_absolute());
+        assert_eq!(
+            std::fs::canonicalize(displayed).unwrap(),
+            std::fs::canonicalize(expected).unwrap()
+        );
     }
 
     #[test]
@@ -206,7 +210,7 @@ mod tests {
         assert_eq!(names, ["alpha", "Beta", "Zeta"]);
         assert!(!view.truncated);
         for entry in &view.entries {
-            assert_eq!(entry.path, text(&root.join(&entry.name)));
+            assert_folder(&entry.path, &root.join(&entry.name));
         }
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -216,8 +220,8 @@ mod tests {
         let root = scratch("parent");
         std::fs::create_dir_all(root.join("app")).unwrap();
         let view = browse(Some("app"), Some(&root), None).unwrap();
-        assert_eq!(view.path, text(&root.join("app")));
-        assert_eq!(view.parent.as_deref(), Some(text(&root).as_str()));
+        assert_folder(&view.path, &root.join("app"));
+        assert_folder(view.parent.as_deref().unwrap(), &root);
         let top = root.ancestors().last().unwrap().to_path_buf();
         assert_eq!(
             browse(Some(&top.to_string_lossy()), None, None)
@@ -248,13 +252,13 @@ mod tests {
         std::fs::create_dir_all(root.join("apps")).unwrap();
         std::fs::create_dir_all(root.join("home").join("deploy")).unwrap();
         let home = root.join("home");
-        assert_eq!(
-            browse(Some("apps"), Some(&root), Some(&home)).unwrap().path,
-            text(&root.join("apps"))
+        assert_folder(
+            &browse(Some("apps"), Some(&root), Some(&home)).unwrap().path,
+            &root.join("apps"),
         );
-        assert_eq!(
-            browse(Some("~/deploy"), None, Some(&home)).unwrap().path,
-            text(&home.join("deploy"))
+        assert_folder(
+            &browse(Some("~/deploy"), None, Some(&home)).unwrap().path,
+            &home.join("deploy"),
         );
         let _ = std::fs::remove_dir_all(&root);
     }
