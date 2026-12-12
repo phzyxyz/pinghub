@@ -143,7 +143,10 @@ fn checksums(files: &Files) -> Result<Vec<u8>> {
 fn zip(files: &Files) -> Result<Vec<u8>> {
     let mut out = ZipWriter::new(Cursor::new(Vec::new()));
     for (name, bytes) in files {
+        // The ZIP host byte defaults to DOS on Windows. Pin it so a package
+        // rebuilt by the verifier has identical bytes on every platform.
         let opts = SimpleFileOptions::default()
+            .system(zip::System::Unix)
             .last_modified_time(zip::DateTime::default())
             .compression_method(CompressionMethod::Stored)
             .unix_permissions(0o644);
@@ -280,6 +283,14 @@ mod tests {
         let k = key();
         let bytes = pack(starter(), &k).unwrap();
         assert_eq!(bytes, pack(starter(), &k).unwrap());
+        use zip::read::HasZipMetadata;
+        let mut archive = ZipArchive::new(Cursor::new(&bytes)).unwrap();
+        for index in 0..archive.len() {
+            assert_eq!(
+                archive.by_index(index).unwrap().get_metadata().system,
+                zip::System::Unix
+            );
+        }
         assert!(open(&bytes, Some(&[])).is_err());
         let (info, files) = open(&bytes, Some(&[crate::encode(k.public_key().as_ref())])).unwrap();
         assert_eq!(info["manifest"]["id"], "local.system-example");
