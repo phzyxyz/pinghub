@@ -4,11 +4,20 @@ import { performance } from "node:perf_hooks";
 const [port, seconds, rate, mix] = process.argv.slice(2);
 const target = Number(rate);
 const maxPending = 128;
-const agent = new http.Agent({ keepAlive: true, maxSockets: maxPending });
+// A late timer can dispatch a whole batch at once. Keep its queueing time
+// in the latency histogram without opening a socket for every pending item.
+// Use 128 to repeat the original single-client connection stress profile.
+const maxSockets = Number(process.env.PINGHUB_LAB_SOCKETS ?? 48);
+if (!Number.isInteger(maxSockets) || maxSockets < 1 || maxSockets > maxPending) {
+  throw new RangeError("PINGHUB_LAB_SOCKETS must be an integer from 1 to 128");
+}
+const agent = new http.Agent({ keepAlive: true, maxSockets });
 const histogram = new Uint32Array(20001);
 const schedule = new Uint32Array(20001);
 let issued = 0;
 let pending = 0;
+let peakPending = 0;
+let maxDispatchDelayMs = 0;
 let errors = 0;
 let shed = 0;
 let bytes = 0;
@@ -19,6 +28,8 @@ const start = performance.now();
 
 function request(index, dispatchLate) {
   pending++;
+  peakPending = Math.max(peakPending, pending);
+  maxDispatchDelayMs = Math.max(maxDispatchDelayMs, dispatchLate);
   const stream = mix === "mixed" && index % 1000 === 0;
   const large = !stream && index % 20 === 0;
   const path = stream ? "/stream" : large ? "/large" : "/small";
@@ -69,6 +80,7 @@ function finishRun() {
   agent.destroy();
   console.log(JSON.stringify({
     n: issued - shed, offered: issued, shed, errors, bytes, rate: target,
+    maxPending, maxSockets, peakPending, maxDispatchDelayMs,
     throughput: (issued - shed - errors) / Number(seconds),
     p50Ms: percentile(histogram, .5), p95Ms: percentile(histogram, .95), p99Ms: percentile(histogram, .99),
     scheduledP99Ms: percentile(schedule, .99), errorTypes: tally,
