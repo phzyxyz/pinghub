@@ -37,7 +37,7 @@ const PAGES = [
   ["workloads", "Workloads"],
   ["migration", "Migration"],
   ["deployments", "Deployments"],
-  ["projects", "Projects"],
+  ["projects", "Processes"],
   ["insights", "Insights"],
   ["sites", "Sites"],
   ["images", "Image CDN"],
@@ -406,15 +406,16 @@ async function deep(browserType, name) {
     if (!jobs.some((job) => job.id === id && job.phase === "blocked")) throw new Error("Preview did not appear in migration history.");
   });
 
-  await check(name + " shows AI templates and a Streamlit build recipe", async () => {
+  await check(name + " offers task-oriented deployments and optional defaults", async () => {
     await page.goto(BASE + "/#/deployments");
-    const catalog = page.locator(".recipe-catalog");
-    await catalog.getByRole("heading", { name: "AI services" }).waitFor();
-    if (await catalog.getByText(/Angular/).count()) throw new Error("Angular is still in the new-deployment catalog.");
-    await catalog.getByRole("button", { name: /^Local AI API / }).waitFor();
-    await catalog.getByRole("button", { name: /^Next.js / }).waitFor();
-    await catalog.getByRole("button", { name: /^Streamlit / }).click();
-    await page.getByText("Advanced settings", { exact: true }).click();
+    await page.getByRole("button", { name: "New deployment" }).click();
+    const grid = page.locator(".release-grid");
+    await grid.waitFor();
+    await page.screenshot({path:join(shots, name + "-deployments.png")});
+    if (await grid.getByText(/Angular|React|Nuxt|inference/).count()) throw new Error("Framework leaked into primary choices.");
+    await grid.getByRole("button", { name: /^Deploy application/ }).click();
+    await grid.getByRole("button", { name: /^Container image/ }).click();
+    await page.getByLabel("Optional defaults").selectOption("streamlit");
     if (await page.getByLabel("Readiness path").inputValue() !== "/_stcore/health") {
       throw new Error("Streamlit should use its built-in readiness endpoint.");
     }
@@ -422,17 +423,47 @@ async function deep(browserType, name) {
     if (!recipe.ok() || !(await recipe.text()).includes("streamlit_app.py")) {
       throw new Error("The Streamlit build recipe must be available before creating a deployment.");
     }
-    await page.getByRole("button", { name: "Catalog", exact: true }).click();
+    await page.getByRole("button", { name: "All deployments", exact: true }).click();
   });
 
   await check(name + " reviews a PostgreSQL Compose bundle", async () => {
     await page.goto(BASE + "/#/deployments");
+    await page.getByRole("button", {name:"New deployment"}).click();
+    await page.getByRole("button", {name:/^Create infrastructure/}).click();
     await page.locator(".recipe").filter({ has: page.getByText("PostgreSQL", { exact: true }) }).click();
     await page.getByLabel("Name", { exact: true }).fill("pw-postgres");
     await page.getByRole("button", { name: "Review deployment" }).click();
+    await page.getByRole("button", { name: "Prepare Compose" }).click();
     await page.getByRole("button", { name: "Review Compose" }).click();
     const text = await page.locator("pre").innerText();
+    await page.screenshot({path:join(shots, name + "-bundle.png")});
     if (!text.includes("var/lib/postgresql/data") || text.includes("ports:")) throw new Error("Expected persistent private PostgreSQL.");
+  });
+
+  await check(name + " resizes the release flows and previews an endpoint without applying", async () => {
+    await page.goto(BASE + "/#/overview");
+    await page.getByRole("heading", {name:"System",exact:true}).waitFor();
+    await page.goto(BASE + "/#/deployments");
+    await page.getByRole("button",{name:"New deployment"}).click();
+    await page.getByRole("button",{name:/^Connect existing service/}).click();
+    await page.getByRole("button",{name:/^HTTP or HTTPS/}).click();
+    await page.getByLabel("Name",{exact:true}).fill("review-only");
+    await page.getByLabel("Service URL").fill("http://127.0.0.1:7777");
+    await page.getByLabel("Route hostname").fill("review-only.localhost");
+    await page.getByRole("button",{name:"Review deployment"}).click();
+    await page.getByRole("heading",{name:"Review review-only"}).waitFor();
+    try {
+      for (const theme of ["aurora","clean"]) {
+        await setTheme(page,theme);
+        for (const [width,height] of [[1440,900],[1024,600],[850,430],[900,900],[640,840],[375,812]]) {
+          await page.setViewportSize({width,height});
+          if (await page.evaluate(() => document.documentElement.scrollWidth > innerWidth + 1)) throw new Error("Release preview overflow " + width);
+          if (width === 1024) await page.screenshot({path:join(shots, name + "-preview-" + theme + ".png")});
+        }
+      }
+      const res = await page.request.get(BASE + "/api/deployments");
+      if ((await res.json()).deployments.some((d) => d.name === "review-only")) throw new Error("Preview mutated deployments.");
+    } finally { await page.setViewportSize({width:1440,height:900}); await setTheme(page,"aurora"); }
   });
 
   const work = await mkdtemp(join(tmpdir(), "pinghub-pw-"));

@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
-import { api, type SiteView } from "../api";
+import { Publisher } from "./Publisher";
+import { api, send, type SiteView } from "../api";
 import { formatBytes } from "../charts";
 
 export function SitesPage() {
@@ -15,7 +16,7 @@ export function SitesPage() {
 
   return (
     <>
-      <header className="top"><div><h1>Sites</h1><p className="lede">Static hosting with optional HTTPS routing.</p></div></header>
+      <header className="top"><div><h1>Sites</h1><p className="lede">Upload a complete build as a ZIP or use your pipeline. Each release keeps one rollback.</p></div></header>
       {error && <p className="error" role="alert">{error}</p>}
       <div className="cluster">
         <article className="sheet">
@@ -56,13 +57,20 @@ function SiteCard({ site, onChange, onError }: { site: SiteView; onChange: () =>
           if (!file) return;
           file.arrayBuffer().then((body) => api.uploadSiteFile(site.name, path || file.name, body, file.type)).then(onChange).catch((reason: Error) => onError(reason.message));
         }} /></label>
-        <label><span>Or a zip of the site</span><input type="file" accept=".zip" onChange={(event) => {
+        <label><span>Publish ZIP · replaces all files</span><input type="file" accept=".zip" onChange={(event) => {
           const file = event.currentTarget.files?.[0];
           event.currentTarget.value = "";
           if (!file) return;
+          if (site.files && !window.confirm("Replace all files on " + site.name + " with this release?")) return;
           file.arrayBuffer().then((body) => api.uploadSiteZip(site.name, body)).then(onChange).catch((reason: Error) => onError(reason.message));
         }} /></label>
       </div>
+      {site.canRollback && <button className="btn ghost" onClick={() => {
+        if (window.confirm("Restore the previous files for " + site.name + "?")) {
+          send("/api/sites/" + encodeURIComponent(site.name) + "/rollback", { method: "POST" }).then(onChange).catch((e: Error) => onError(e.message));
+        }
+      }}>Roll back files</button>}
+      <Publisher name={site.name} kind="sites" enabled={!!site.publisherEnabled} reload={onChange} />
     </article>
   );
 }

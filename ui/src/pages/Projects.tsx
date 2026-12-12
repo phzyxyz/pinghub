@@ -50,8 +50,8 @@ export function ProjectsPage() {
     <>
       <header className="top">
         <div>
-          <h1>Projects</h1>
-          <p className="lede">Services and hosting by project.</p>
+          <h1>Processes</h1>
+          <p className="lede">Supervise prepared applications, workers and scheduled jobs.</p>
         </div>
       </header>
       {error && <p className="error" role="alert">{error}</p>}
@@ -179,11 +179,15 @@ function ProjectCard({
 function TemplateCard({ projects, onError }: { projects: ProjectView[]; onError: (message: string) => void }) {
   const [language, setLanguage] = useState(languages()[0] ?? "");
   const choices = TEMPLATES.filter((item) => item.language === language);
+  const [preview, setPreview] = useState<string[]>([]);
+  const [include, setInclude] = useState<string[]>([]);
   const [templateId, setTemplateId] = useState(choices[0]?.id ?? "");
   const [project, setProject] = useState("");
   const [directory, setDirectory] = useState("");
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState("");
+  useEffect(() => { setPreview([]); }, [templateId, project, directory, include]);
+  useEffect(() => { setInclude([]); }, [templateId]);
   const template = choices.find((item) => item.id === templateId) ?? choices[0];
 
   useEffect(() => {
@@ -205,13 +209,15 @@ function TemplateCard({ projects, onError }: { projects: ProjectView[]; onError:
     }
     const existing = projects.find((item) => item.name === name);
     const clash = template.services.filter((service) => existing?.services.some((item) => item.name === service.name)).map((service) => service.name);
-    if (clash.length && !window.confirm(`Replace ${clash.join(", ")} in ${name}? Running copies keep going until you restart them.`)) return;
+    if (clash.some((id) => id === "web" || include.includes(id))) { onError("This process already exists. Edit it in its project."); return; }
     setBusy(true);
     setNotice("");
     onError("");
-    api.applyTemplate(name, template.id, cwd)
+    api.applyTemplate(name, template.id, cwd, !preview.length, include)
       .then((saved) => {
         const lines = saved.services.map((service) => `${service.name}: ${service.script} ${service.args.join(" ")}`).join(" · ");
+        if (!preview.length) { setPreview([lines]); return; }
+        setPreview([]);
         setNotice(`Added to ${name}, stopped. ${lines}`);
       })
       .catch((reason: Error) => onError(reason.message))
@@ -223,7 +229,7 @@ function TemplateCard({ projects, onError }: { projects: ProjectView[]; onError:
       <summary><Icon name="box" /> Framework template <Icon name="down" /></summary>
       <div className="cluster">
         <div>
-          <p className="hint">Pinghub installs missing dependencies, starts the app once to verify it, then saves the services stopped.</p>
+          <p className="hint">Use an already built app with dependencies installed. Review the resolved command before registering. Start processes separately.</p>
           <div className="form-grid">
             <label><span>Language</span>
               <select value={language} onChange={(event) => setLanguage(event.target.value)}>
@@ -238,24 +244,15 @@ function TemplateCard({ projects, onError }: { projects: ProjectView[]; onError:
             <label><span>Project</span><input value={project} onChange={(event) => setProject(event.target.value)} placeholder="shop" /></label>
             <label><span>App directory</span><input value={directory} onChange={(event) => setDirectory(event.target.value)} placeholder="/var/app/shop" /></label>
           </div>
-          {template && (
-            <>
-              <p className="hint">{template.summary}</p>
-              <p className="hint">Before start: {template.build}</p>
-              <ul className="template-list">
-                {template.services.map((service) => (
-                  <li key={service.name}>
-                    <div className="meter-top"><b>{service.name}</b><span>{service.kind}</span></div>
-                    <div className="mono">{service.script} {service.args.join(" ")}</div>
-                    <p className="hint">{service.summary}</p>
-                  </li>
-                ))}
-              </ul>
-            </>
-          )}
-        </div>
-        <div className="actions">
-          <button className="btn" type="button" disabled={busy || !template} onClick={apply}>{busy ? "Adding…" : "Add stopped processes"}</button>
+          {template && <>
+            <p className="hint">{template.build}</p>
+            {template.services.filter((s) => s.name !== "web" && template.id !== "django").map((s) =>
+              <label key={s.name} className="check"><input type="checkbox" checked={include.includes(s.name)}
+                onChange={(e) => setInclude(e.target.checked ? [...include, s.name] : include.filter((id) => id !== s.name))} />Include {s.name}</label>)}
+            {preview.length > 0 && <pre className="code job-code">{preview[0]}</pre>}
+          </>}
+          </div><div className="actions">
+          <button className="btn" type="button" disabled={busy || !template} onClick={apply}>{busy ? "Working…" : preview.length ? "Add stopped processes" : "Preview commands"}</button>
         </div>
       </div>
       {notice && <p className="hint">{notice}</p>}

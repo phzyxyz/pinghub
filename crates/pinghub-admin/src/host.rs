@@ -23,6 +23,7 @@ pub fn routes(router: Router<Arc<Admin>>) -> Router<Arc<Admin>> {
         .route("/api/sites/{name}", axum::routing::delete(delete_site))
         .route("/api/sites/{name}/file", put(site_file))
         .route("/api/sites/{name}/archive", post(site_zip))
+        .route("/api/sites/{name}/rollback", post(rollback_site))
         .route("/api/shares", get(shares).post(save_share))
         .route("/api/shares/{name}", axum::routing::delete(delete_share))
         .route("/api/shares/{name}/file", put(share_file))
@@ -124,9 +125,18 @@ async fn site_file(State(state): State<Arc<Admin>>, Path(name): Path<String>, Qu
 }
 
 async fn site_zip(State(state): State<Arc<Admin>>, Path(name): Path<String>, body: Bytes) -> Response {
-    match state.host.import_site_zip(&name, &body) {
-        Ok(count) => Json(json!({ "files": count, "sites": state.host.list_sites() })).into_response(),
-        Err(error) => fail(error),
+    let host = state.host.clone();
+    match tokio::task::spawn_blocking(move || host.import_site_zip(&name, &body)).await {
+        Ok(Ok(count)) => Json(json!({ "files": count, "sites": state.host.list_sites() })).into_response(),
+        Ok(Err(error)) => fail(error),
+        Err(_) => fail("Site publication interrupted.".into()),
+    }
+}
+
+async fn rollback_site(State(state): State<Arc<Admin>>, Path(name): Path<String>) -> Response {
+    match state.host.rollback_site(&name) {
+        Ok(()) => Json(state.host.list_sites()).into_response(),
+        Err(error) => fail(error)
     }
 }
 
@@ -247,6 +257,9 @@ async fn runtimes(State(state): State<Arc<Admin>>) -> Response {
 
 async fn save_stack(State(state): State<Arc<Admin>>, Path(name): Path<String>, Json(stack): Json<Stack>) -> Response {
     let _gate = state.deployment.lock().await;
+    if stack.runtime == pinghub_host::StackRuntime::Kubernetes && !state.host.list_stacks().iter().any(|s| s.name == name && s.stack.runtime == stack.runtime) {
+        return fail("Manage new Kubernetes deployments with the cluster controller.".into());
+    }
     match state.host.upsert_stack(&name, stack) {
         Ok(()) => Json(state.host.list_stacks()).into_response(),
         Err(error) => fail(error),
@@ -259,6 +272,7 @@ async fn delete_stack(State(state): State<Arc<Admin>>, Path(name): Path<String>)
         return fail("Recover the interrupted stack before deleting it.".into());
     }
     if let Ok(Some(old)) = state.host.stack_active(&name) {
+        if let Err(e) = require_runtime(old.runtime) { return fail(e); }
         let empty = Stack { runtime: old.runtime, project: old.project.clone(), ..Stack::default() };
         if let Err(error) = activate_stack(&state, &name, empty, Some(old)).await { return fail(error); }
     }
@@ -283,10 +297,23 @@ async fn rollback_stack(State(state): State<Arc<Admin>>, Path(name): Path<String
     change_stack(state, name, true).await
 }
 
+fn require_runtime(runtime: pinghub_host::StackRuntime) -> Result<(),String> {
+    match runtime {
+        pinghub_host::StackRuntime::Docker if std::env::var("PINGHUB_DEPLOYMENT_ENGINE").as_deref()!=Ok("docker") =>
+            Err("Docker management requires explicit host engine approval.".into()),
+        pinghub_host::StackRuntime::Kubernetes if std::env::var("PINGHUB_LEGACY_KUBERNETES").as_deref()!=Ok("true") =>
+            Err("Legacy cluster management is disabled. Use your cluster deployment pipeline.".into()),
+        _ => Ok(())
+    }
+}
+
 async fn change_stack(state: Arc<Admin>, name: String, rollback: bool) -> Response {
     // Finish the transaction even when the browser disconnects.
     let task = tokio::spawn(async move {
         let _gate = state.deployment.lock().await;
+        if let Some(saved) = state.host.list_stacks().into_iter().find(|s| s.name == name) {
+            if let Err(e) = require_runtime(saved.stack.runtime) { return fail(e); }
+        }
         let (target, previous, recovering) = match state.host.stage_stack(&name, rollback) {
             Ok(pair) => pair,
             Err(error) => return fail(error),
@@ -398,6 +425,10 @@ fn native_spec(workload: &pinghub_host::NativeWorkload) -> ServiceSpec {
 }
 
 pub(crate) async fn attach(state: &Arc<Admin>, name: &str, host: &str, upstream: &str) -> Response {
+    attach_restoring(state, name, host, upstream, None).await
+}
+
+pub(crate) async fn attach_restoring(state: &Arc<Admin>, name: &str, host: &str, upstream: &str, saved: Option<&RouteSpec>) -> Response {
     if host.trim().is_empty() { return detach(state, name).await; }
     let _guard = state.write.lock().await;
     let mut config = state.snapshot.load().config.clone();
@@ -411,6 +442,10 @@ pub(crate) async fn attach(state: &Arc<Admin>, name: &str, host: &str, upstream:
     let result = update_route(&mut config, name, &host, upstream);
     if let Err(error) = result {
         return (StatusCode::CONFLICT, Json(json!({"message": error}))).into_response();
+    }
+    if let Some(saved) = saved {
+        if saved.service != name || saved.rule != format!("Host(`{host}`)") { return fail("Saved route no longer matches.".into()); }
+        config.http.routers.insert(name.to_owned(), saved.clone());
     }
     if config == state.snapshot.load().config { return StatusCode::NO_CONTENT.into_response(); }
     crate::commit_locked(state, config).await
@@ -432,7 +467,7 @@ fn owned(config: &pinghub_config::Config, name: &str) -> Result<bool, String> {
     Ok(true)
 }
 
-fn update_route(config: &mut pinghub_config::Config, name: &str, host: &str, upstream: &str) -> Result<(), String> {
+pub(crate) fn update_route(config: &mut pinghub_config::Config, name: &str, host: &str, upstream: &str) -> Result<(), String> {
     let existing = owned(config, name)?;
     let open = |entry: &pinghub_config::EntryPoint| entry.tcp.is_none() &&
         entry.http.redirections.as_ref().and_then(|rule| rule.entry_point.as_ref()).is_none();

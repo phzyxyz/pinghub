@@ -39,7 +39,7 @@ const RUN = [
   ["workloads", "Workloads", "Workload metrics"],
   ["deployments", "Deployments", "Deployment catalog"],
   ["migration", "Migration", "Migration jobs"],
-  ["projects", "Projects", "Processes"],
+  ["projects", "Processes", "Native services"],
   ["insights", "Insights", "Cockpit"],
 ] as const;
 
@@ -52,7 +52,7 @@ const DELIVER = [
 
 const OPERATE = [
   ["quotas", "Quotas", "Caps"],
-  ["stacks", "Stacks", "Apply"],
+  ["stacks", "Stacks", "Advanced deployments"],
   ["logs", "Logs", "Access"],
   ["diagnostics", "About & Diagnostics", "Build and health"],
 ] as const;
@@ -77,7 +77,8 @@ const NAV = [...RUN, ...DELIVER, ...OPERATE, ...SHIP, ...PROXY];
 
 function readRoute() {
   const hash = window.location.hash.replace(/^#\/?/, "");
-  return NAV.some(([id]) => id === hash) ? hash : "overview";
+  const page = hash.split("?")[0];
+  return NAV.some(([id]) => id === page) ? page : "overview";
 }
 
 export function App() {
@@ -155,7 +156,7 @@ export function App() {
 
   const active = route;
   const groups = [
-    { name: "Runtime", items: [...RUN.filter(([id]) => !PRIMARY.has(id)), ...(!pipelines ? SHIP : []), ...OPERATE] },
+    { name: "Runtime", items: [...RUN.filter(([id]) => !PRIMARY.has(id)), ...(!pipelines ? SHIP : []), ...OPERATE.filter(([id]) => id !== "stacks")] },
     { name: "Hosting", items: DELIVER },
     { name: "Proxy", items: PROXY },
   ] as const;

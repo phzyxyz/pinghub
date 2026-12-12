@@ -144,7 +144,12 @@ pub struct RuntimeInfo {
 
 impl Host {
     pub fn runtimes(&self) -> RuntimeInfo {
-        RuntimeInfo { native: true, docker: command_ok("docker", &["version"]), kubernetes: command_ok("kubectl", &["version", "--client"]) }
+        RuntimeInfo { native: true, docker: std::env::var("PINGHUB_DEPLOYMENT_ENGINE").as_deref()==Ok("docker") && command_ok("docker", &["version"]) && command_ok("docker", &["compose", "version"]),
+            kubernetes: std::env::var("PINGHUB_LEGACY_KUBERNETES").as_deref()==Ok("true") && command_ok("kubectl", &["cluster-info", "--request-timeout=3s"]) }
+    }
+
+    pub fn stack_inventory(&self) -> Vec<(String, usize)> {
+        self.lock().stacks.iter().map(|(name, r)| (name.clone(), r.stack.workloads.len())).collect()
     }
 
     pub fn list_stacks(&self) -> Vec<StackView> {
@@ -275,7 +280,7 @@ impl Host {
                 if old.runtime != Runtime::Native {
                     let dir = self.inner.root.join("stacks").join(name);
                     if old.runtime == Runtime::Docker {
-                        bounded(Command::new("docker").args(["compose", "-f"]).arg(dir.join("compose.yaml")).args(["down", "--timeout", "15"]), 30)?;
+                        bounded(stack_compose(&dir, name)?.args(["down", "--timeout", "15"]), 30)?;
                     } else {
                         bounded(Command::new("kubectl").args(["delete", "--ignore-not-found", "-f"]).arg(dir.join("stack.yaml")), 60)?;
                     }
@@ -310,7 +315,7 @@ fn plan_lines(name: &str, record: &StackRecord) -> Vec<String> {
     let next: Vec<_> = record.stack.workloads.iter().map(|item| item.name.as_str()).collect();
     for old in &record.applied {
         if !next.contains(&old.as_str()) {
-            lines.push(format!("remove native service {old}"));
+            lines.push(format!("remove service {old}"));
         }
     }
     lines
@@ -350,8 +355,9 @@ fn converge(name: &str, record: &StackRecord, root: &PathBuf) -> Result<ApplyRep
             }
             let dir = root.join("stacks").join(name);
             std::fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
+            let mut command = stack_compose(&dir, name)?;
             std::fs::write(dir.join("compose.yaml"), compose_yaml(&record.stack)?).map_err(|error| error.to_string())?;
-            bounded(Command::new("docker").args(["compose", "-f"]).arg(dir.join("compose.yaml"))
+            bounded(command
                 .args(["up", "-d", "--wait", "--wait-timeout", "90", "--remove-orphans"]), 120)?;
             lines.push("Compose services started.".into());
             push_routes(name, &record.stack, &mut routes);
@@ -389,10 +395,31 @@ fn push_routes(name: &str, stack: &Stack, routes: &mut Vec<RouteBind>) {
     }
 }
 
+// Keep the original directory-based name for stacks already provisioned
+// by an older Pinghub. Never use a new user's stack name or an inherited
+// COMPOSE_PROJECT_NAME to select an external Compose project.
+fn stack_compose(dir: &std::path::Path, name: &str) -> Result<Command, String> {
+    let marker = dir.join("compose-project");
+    let file = dir.join("compose.yaml");
+    let project = if marker.exists() {
+        std::fs::read_to_string(&marker).map_err(|e| e.to_string())?
+    } else if file.exists() {
+        name.to_ascii_lowercase()
+    } else {
+        let id = format!("ph_stack_{}", crate::token().to_ascii_lowercase());
+        std::fs::write(marker, &id).map_err(|e| e.to_string())?;
+        id
+    };
+    validate_name(&project)?;
+    let mut cmd = Command::new("docker");
+    cmd.args(["compose", "-p", &project, "-f"]).arg(file);
+    Ok(cmd)
+}
+
 fn compose_yaml(stack: &Stack) -> Result<String, String> {
     let mut out = String::from("services:\n");
     for workload in &stack.workloads {
-        out.push_str(&format!("  {}:\n    image: {}\n", workload.name, yaml_quote(&workload.image)));
+        out.push_str(&format!("  {}:\n    image: {}\n", workload.name, yaml_quote(&workload.image.replace('$', "$$"))));
         if workload.replicas > 1 {
             out.push_str(&format!("    deploy:\n      replicas: {}\n", workload.replicas));
         }
@@ -402,7 +429,7 @@ fn compose_yaml(stack: &Stack) -> Result<String, String> {
         if !workload.env.is_empty() {
             out.push_str("    environment:\n");
             for (key, value) in &workload.env {
-                out.push_str(&format!("      {}: {}\n", key, yaml_quote(value)));
+                out.push_str(&format!("      {}: {}\n", yaml_quote(key), yaml_quote(&value.replace('$', "$$"))));
             }
         }
     }
@@ -440,11 +467,7 @@ fn k8s_yaml(name: &str, stack: &Stack) -> Result<String, String> {
 }
 
 fn yaml_quote(value: &str) -> String {
-    if value.chars().any(|ch| ch.is_whitespace() || ch == ':' || ch == '#') {
-        format!("\"{}\"", value.replace('"', "\\\""))
-    } else {
-        value.to_string()
-    }
+    serde_json::to_string(value).expect("strings serialize to valid YAML scalars")
 }
 
 fn runtime_name(runtime: Runtime) -> &'static str {
@@ -481,6 +504,20 @@ fn command_ok(program: &str, args: &[&str]) -> bool {
 mod tests {
     use super::*;
     use crate::Host;
+
+    #[test]
+    fn compose_projects_are_isolated_and_survive_edits() {
+        let dir = std::env::temp_dir().join(format!("ph-compose-{}", crate::token()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let project = || stack_compose(&dir, "shop").unwrap().get_args().nth(2).unwrap().to_os_string();
+        let first = project();
+        assert_ne!(first, "shop");
+        std::fs::write(dir.join("compose.yaml"), "services: {}").unwrap();
+        assert_eq!(project(), first);
+        std::fs::remove_file(dir.join("compose-project")).unwrap();
+        assert_eq!(project(), "shop");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn rollback_uses_the_previous_healthy_revision() {

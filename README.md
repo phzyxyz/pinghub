@@ -54,7 +54,7 @@ The Config page offers YAML and Nginx views. Preview before Apply. Unsafe Nginx 
 
 The Migration page and `pinghubctl migrate` share the job journal under `data/migrations`. Select a registered proxy or import a configuration export. Review the routes, listeners, target service, required probes, and startup changes before starting. The [operator guide](docs/operations.md) covers the supported translations, approved service controls, and recovery.
 
-Deployments offers Compose export and connection to existing services by default. Set `PINGHUB_DEPLOYMENT_ENGINE=docker` or `podman` on a host with an approved engine and Compose provider to run deployments. Database ports remain private. See the [operator guide](docs/operations.md) for deployment credentials, storage, and the containerized daemon.
+Use **Deployments** to connect an existing service, publish a website, deploy an application or create private infrastructure. Existing CI can [publish one approved site or image](docs/operations.md#publish-through-existing-ci) without starting the built-in runner. By default Pinghub exports Compose for new containers. To manage containers on a trusted host, approve its Compose provider and set `PINGHUB_DEPLOYMENT_ENGINE` to `docker` or `podman`. Database ports remain private. See the [operator guide](docs/operations.md#deployments) and [deployment validation](docs/deployment-validation.md).
 
 [Container discovery](docs/docker-discovery.md) previews opt-in routes on Docker and Podman, including services on selected private bridges without published host ports.
 
@@ -73,7 +73,7 @@ The hosting listener is `http://127.0.0.1:9081`.
 - Images resizes and re-encodes to JPEG, PNG, or WebP on the URL (`?w=&h=&fmt=&q=`) and caches the result.
 - Storage is buckets and objects, with public reads at `/o/{bucket}/{key}` and an S3-style API at `/s3` using a bearer token or Signature Version 4.
 - Quotas are per project. Ceiling refuses new processes, disk, and bandwidth. Hard does that and stops a process that crosses memory or CPU. Zero means unlimited.
-- Stacks plan, apply, and roll back. Native starts processes in Pinghub. Docker Compose and Kubernetes apply when `docker` or `kubectl` is installed.
+- Stacks plan, apply, and roll back. Native starts processes in Pinghub. Docker Compose requires host approval. Existing Kubernetes records remain available for legacy installations.
 
 The console opens on System. Its graphite Dark and warm Light themes use local assets. Workloads, Deployments, and Migration are in the main navigation.
 
@@ -81,7 +81,7 @@ The console opens on System. Its graphite Dark and warm Light themes use local a
 
 ## Processes
 
-The Projects page starts, stops, and schedules programs in the same process as the proxy. A project is a group: frontend, backend, database, workers, and cron jobs that belong together. The catalog is `data/projects.yaml`, next to the proxy YAML and independent of it. On boot, Pinghubd starts a service when its desired state is online and autostart is set. Stop is remembered, so a stopped service stays stopped after a restart.
+The Processes page starts, stops, and schedules programs in the same process as the proxy. A project is a group: frontend, backend, database, workers, and cron jobs that belong together. The catalog is `data/projects.yaml`, next to the proxy YAML and independent of it. On boot, Pinghubd starts a service when its desired state is online and autostart is set. Stop is remembered, so a stopped service stays stopped after a restart.
 
 - Start, stop, restart, reload, and scale.
 - Instances are a count, `max` (one per CPU), or `-1` (one less than the CPU count), capped at 32.
@@ -90,7 +90,7 @@ The Projects page starts, stops, and schedules programs in the same process as t
 - Restart when RSS crosses a limit such as `300M`.
 - `cronRestart` reloads a long-running service on a schedule. `kind: cron` runs a command and lets it exit. A later tick is skipped while that run is still going. A schedule that already matches the minute the daemon boots does not fire then.
 - Watch a working directory and reload when a file changes. `node_modules`, `.git`, `target`, `dist`, logs, and `.pinghub` are skipped.
-- An environment map, one named profile, and a list of variables to drop. Children do not inherit `PINGHUB_ADMIN_PASSWORD`.
+- An environment map, one named profile, and a list of variables to drop. Children do not inherit the dashboard password or deployment secret variables.
 - Logs stay in a ring and in rotated files under `data/proc-logs`.
 - Optional ready line on stdout, then a listen timeout.
 - Reload replaces one instance at a time when more than one is running. A single instance stops, then starts.

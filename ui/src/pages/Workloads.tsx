@@ -35,7 +35,10 @@ export function WorkloadsPage() {
   const [total, setTotal] = useState(0);
   const [rows, setRows] = useState<Workload[]>([]);
   const [filter, setFilter] = useState<Profile | "">("");
-  const [current, setCurrent] = useState<Workload>();
+  const target = new URLSearchParams(location.hash.split("?")[1]).get("deployment");
+  const [current, setCurrent] = useState<Workload | undefined>(() => target ? {
+    id: "deployment:" + target, name: target, group: "Deployment", profile: "http", state: "", routes: []
+  } : undefined);
   const [detail, setDetail] = useState<Detail>();
   const [logs, setLogs] = useState(false);
   const [error, setError] = useState("");
@@ -46,6 +49,7 @@ export function WorkloadsPage() {
         const next = await send<Detail>("/api/workloads/" + encodeURIComponent(current.id), { signal });
         if (signal.aborted) return;
         setDetail(next);
+        setCurrent(next.workload);
       } else {
         const page = await send<{rows: Workload[]; total: number}>("/api/workloads?offset=" + offset + "&profile=" + filter, { signal });
         if (signal.aborted) return;

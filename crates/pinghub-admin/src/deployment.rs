@@ -1,3 +1,6 @@
+mod lifecycle;
+pub(crate) mod publish;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
@@ -15,12 +18,13 @@ use tokio::process::Command;
 
 use crate::{
     fresh_token,
-    host::{attach, detach},
+    host::{attach_restoring, detach},
     msg, Admin,
 };
 
 pub fn routes(app: Router<Arc<Admin>>) -> Router<Arc<Admin>> {
     app.route("/api/deployments", get(index).post(save))
+        .route("/api/deployments/preview-plan", post(preview))
         .route("/api/deployments/{name}", get(detail))
         .route("/api/deployments/{name}/dockerfile", get(dockerfile))
         .route(
@@ -28,6 +32,15 @@ pub fn routes(app: Router<Arc<Admin>>) -> Router<Arc<Admin>> {
             get(template_dockerfile),
         )
         .route("/api/deployments/{name}/archive", post(archive))
+        .route(
+            "/api/deployments/{name}/actions/{action}",
+            post(lifecycle::action),
+        )
+        .route("/api/deployments/{name}/check", post(lifecycle::check))
+        .route(
+            "/api/publishers/{kind}/{name}",
+            post(publish::rotate).delete(publish::revoke),
+        )
         .route("/api/deployments/{name}/apply", post(apply))
         .route("/api/deployments/{name}/rollback", post(rollback))
 }
@@ -64,6 +77,42 @@ struct Recipe {
 }
 
 const CATALOG: &[Recipe] = &[
+    Recipe {
+        id: "tcp-check",
+        title: "TCP reachability",
+        workload: "tcp",
+        group: "checks",
+        summary: "External endpoint only",
+        private: true,
+        versions: &["existing"],
+        repository: "",
+        port: 5432,
+        memory: 0,
+    },
+    Recipe {
+        id: "image",
+        title: "Container image",
+        workload: "http",
+        group: "apps",
+        summary: "Prebuilt HTTP service",
+        private: false,
+        versions: &["image"],
+        repository: "",
+        port: 8080,
+        memory: 256,
+    },
+    Recipe {
+        id: "worker",
+        title: "Background worker",
+        workload: "worker",
+        group: "apps",
+        summary: "No incoming traffic",
+        private: false,
+        versions: &["image"],
+        repository: "",
+        port: 0,
+        memory: 256,
+    },
     Recipe {
         id: "llama-cpp",
         title: "Local AI API",
@@ -271,6 +320,20 @@ struct Spec {
     workers: Option<u8>,
     #[serde(default)]
     connect_mongo: bool,
+    #[serde(default)]
+    container_port: Option<u16>,
+    #[serde(default)]
+    environment: BTreeMap<String, String>,
+    #[serde(default)]
+    secret_refs: Vec<String>,
+    #[serde(default)]
+    command: Vec<String>,
+    #[serde(default)]
+    storage_path: String,
+    #[serde(default)]
+    network: String,
+    #[serde(default)]
+    grace_seconds: Option<u16>,
 }
 
 fn default_readiness() -> String {
@@ -304,6 +367,20 @@ struct Record {
     previous: Option<Revision>,
     pending: Option<Revision>,
     events: Vec<Event>,
+    #[serde(default)]
+    stopped: bool,
+    #[serde(default)]
+    generation: u64,
+    #[serde(default)]
+    publisher: String,
+    #[serde(default)]
+    last_request: Option<String>,
+    #[serde(default)]
+    operation: Option<String>,
+    #[serde(default)]
+    retired: bool,
+    #[serde(default)]
+    saved_route: Option<pinghub_config::Router>,
 }
 
 #[derive(Deserialize)]
@@ -315,6 +392,8 @@ struct Draft {
     start: bool,
     #[serde(default)]
     create_only: bool,
+    #[serde(default)]
+    generation: Option<u64>,
 }
 
 impl Record {
@@ -336,6 +415,11 @@ impl Record {
         if self.events.len() > 128 {
             self.events.remove(0);
         }
+        self.generation = self.generation.saturating_add(1);
+        self.persist(root)
+    }
+
+    fn persist(&self, root: &Path) -> Result<(), String> {
         let text =
             serde_json::to_vec(self).map_err(|_| "Could not encode the deployment record.")?;
         write_atomic(&root.join(&self.name).join("deployment.json"), &text)
@@ -352,8 +436,52 @@ impl Record {
     fn active(&self) -> bool {
         matches!(
             self.phase(),
-            "queued" | "preparing" | "starting" | "reverting"
+            "queued" | "preparing" | "starting" | "reverting" | "changing"
         )
+    }
+
+    fn runtime(&self) -> &'static str {
+        if self.phase() == "recoveryRequired" {
+            return "unknown";
+        }
+        if self.retired {
+            return "removed";
+        }
+        if self.stopped {
+            return "stopped";
+        }
+        let Some(active) = &self.current else {
+            return "inactive";
+        };
+        if !active.spec.existing.is_empty() {
+            return "external";
+        }
+        "deployed"
+    }
+
+    fn summary(&self) -> Value {
+        let active = self
+            .current
+            .as_ref()
+            .map(|r| &r.spec)
+            .unwrap_or(&self.draft);
+        let template = recipe(&active.recipe).ok();
+        json!({
+            "name": self.name, "phase": self.phase(), "runtime": self.runtime(),
+            "spec": {"hostname":active.hostname, "existing":active.existing, "engine":active.engine},
+            "template": {"title":template.map_or("Legacy service", |r| r.title), "private":template.is_some_and(|r| r.private)},
+            "updated":self.events.last().map(|step| step.at_unix)
+        })
+    }
+
+    fn reset_publisher_draft(&mut self) {
+        // A rejected pipeline image must not strand subsequent publishes
+        // behind an unsaved edit. Keep human-authored drafts intact.
+        if self.last_request.is_some() {
+            if let Some(active) = &self.current {
+                self.draft = active.spec.clone();
+            }
+        }
     }
 
     fn view(&self, export: bool) -> Value {
@@ -368,17 +496,24 @@ impl Record {
         let secrets = template
             .map(|recipe| secret_keys(recipe, &self.draft))
             .unwrap_or_default();
+        let mut secrets: Vec<String> = secrets.into_iter().map(str::to_owned).collect();
+        secrets.extend(
+            self.draft
+                .secret_refs
+                .iter()
+                .map(|key| format!("PH_SECRET_{key}")),
+        );
         let connection = self
             .current
             .as_ref()
-            .filter(|_| export && self.phase() != "recoveryRequired")
+            .filter(|_| export && !self.stopped && self.phase() != "recoveryRequired")
             .and_then(|revision| {
                 let recipe = recipe(&revision.spec.recipe).ok()?;
                 if !recipe.private || !revision.spec.existing.is_empty() {
                     return None;
                 }
                 let project = project(&self.name, None);
-                let address = if matches!(recipe.id, "valkey" | "llama-cpp") {
+                let address = if revision.compose.contains("COMPOSE_PROJECT_NAME") {
                     format!("{project}-app:{}", recipe.port)
                 } else {
                     format!("app:{}", recipe.port)
@@ -387,8 +522,12 @@ impl Record {
             });
         json!({
             "name": self.name, "spec": self.draft, "template": template, "phase": self.phase(), "events": self.events,
-            "connection": connection,
-            "canArchive": self.current.is_none() && self.pending.is_none() && !self.active() && self.phase() != "recoveryRequired",
+            "connection": connection, "runtime": self.runtime(), "generation": self.generation,
+            "current": self.current.as_ref().map(|r| &r.spec), "publisherEnabled": !self.publisher.is_empty(),
+            "lastAction": self.events.iter().rev().find(|e| e.phase != "draft"),
+            "retired": self.retired, "operation": self.operation,
+            "pendingChanges": self.current.as_ref().is_some_and(|r| r.spec != self.draft),
+            "canArchive": !self.retired && self.current.is_none() && self.pending.is_none() && !self.active() && self.phase() != "recoveryRequired",
             "imagePolicy": template.map(|r| {
                 if !self.draft.existing.is_empty() { "Existing service" }
                 else if is_digest(&export_image(self, r)) { "Pinned digest" }
@@ -422,6 +561,29 @@ fn recipe(id: &str) -> Result<Recipe, String> {
         .ok_or_else(|| "Unknown deployment template.".into())
 }
 
+fn retired(id: &str) -> bool {
+    matches!(id, "mean" | "mern" | "react" | "vue")
+}
+
+fn allowed_networks() -> Vec<String> {
+    std::env::var("PINGHUB_DEPLOYMENT_NETWORKS")
+        .unwrap_or_default()
+        .split(',')
+        .map(str::trim)
+        .filter(|n| network_name(n))
+        .take(16)
+        .map(str::to_owned)
+        .collect()
+}
+
+fn network_name(name: &str) -> bool {
+    name.len() <= 128
+        && name.starts_with(|c: char| c.is_ascii_alphanumeric())
+        && name
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
+}
+
 fn slug(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 40
@@ -440,7 +602,9 @@ fn read_record(root: &Path, name: &str) -> Result<Record, String> {
     serde_json::from_slice(&data).map_err(|_| "Could not read the deployment record.".into())
 }
 
-pub(crate) fn has_records(state: &Admin) -> bool { !all(&root(state)).is_empty() }
+pub(crate) fn has_records(state: &Admin) -> bool {
+    !all(&root(state)).is_empty()
+}
 
 fn all(root: &Path) -> Vec<Record> {
     let mut records: Vec<_> = std::fs::read_dir(root)
@@ -453,12 +617,59 @@ fn all(root: &Path) -> Vec<Record> {
     records
 }
 
-async fn index(State(state): State<Arc<Admin>>) -> Json<Value> {
-    let records = all(&root(&state));
+#[derive(Deserialize, Default)]
+struct ListOptions {
+    #[serde(default)]
+    summary: bool,
+}
+
+async fn index(
+    State(state): State<Arc<Admin>>,
+    axum::extract::Query(opts): axum::extract::Query<ListOptions>,
+) -> Response {
+    let base = root(&state);
+    let Ok(items) = tokio::task::spawn_blocking(move || {
+        all(&base)
+            .iter()
+            .map(|r| {
+                if opts.summary {
+                    r.summary()
+                } else {
+                    r.view(false)
+                }
+            })
+            .collect::<Vec<_>>()
+    })
+    .await
+    else {
+        return problem(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Could not load the deployment inventory.",
+        );
+    };
+    let mut related = Vec::new();
+    if opts.summary {
+        for (name, host) in state.host.site_inventory() {
+            related.push(json!({"type":"sites","name":name, "detail":host}));
+        }
+        for (name, count) in state.supervisor.process_projects() {
+            related.push(json!({"type":"projects","name":name,"detail":count}));
+        }
+        for (name, count) in state.host.stack_inventory() {
+            related.push(json!({"type":"stacks","name":name,"detail":count}));
+        }
+        for (name, approval) in &state.snapshot.load().config.docker_discovery {
+            related.push(json!({"type":"discover","name":name,"detail":approval.hostname}));
+        }
+    }
+    let catalog: Vec<_> = CATALOG.iter().filter(|t| !retired(t.id)).collect();
     Json(json!({
-        "catalog": CATALOG, "executionEngine": execution_engine(),
-        "deployments": records.iter().map(|record| record.view(false)).collect::<Vec<_>>()
+        "catalog": catalog, "executionEngine": execution_engine(),
+        "network": std::env::var("PINGHUB_DEPLOYMENT_NETWORK").ok(),
+        "networks": allowed_networks(),
+        "deployments": items, "related": related,
     }))
+    .into_response()
 }
 
 async fn archive(State(state): State<Arc<Admin>>, IdPath(name): IdPath<String>) -> Response {
@@ -467,13 +678,31 @@ async fn archive(State(state): State<Arc<Admin>>, IdPath(name): IdPath<String>) 
     let Ok(record) = read_record(&base, &name) else {
         return problem(StatusCode::NOT_FOUND, "Unknown deployment.");
     };
-    if record.active() || record.current.is_some() || record.pending.is_some() || record.phase() == "recoveryRequired" {
-        return problem(StatusCode::CONFLICT, "Only inactive plans without a deployment can be archived.");
+    if record.retired
+        || record.active()
+        || record.current.is_some()
+        || record.pending.is_some()
+        || record.phase() == "recoveryRequired"
+    {
+        return problem(
+            StatusCode::CONFLICT,
+            "Only inactive plans without a deployment can be archived.",
+        );
     }
     let archive = base.join(".archive");
-    if std::fs::create_dir_all(&archive).and_then(|_| std::fs::rename(base.join(&name),
-        archive.join(format!("{name}-{}", fresh_token())))).is_err() {
-        return problem(StatusCode::INTERNAL_SERVER_ERROR, "Could not archive the plan.");
+    if std::fs::create_dir_all(&archive)
+        .and_then(|_| {
+            std::fs::rename(
+                base.join(&name),
+                archive.join(format!("{name}-{}", fresh_token())),
+            )
+        })
+        .is_err()
+    {
+        return problem(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Could not archive the plan.",
+        );
     }
     Json(json!({"archived": name})).into_response()
 }
@@ -498,7 +727,9 @@ async fn template_dockerfile(IdPath(id): IdPath<String>) -> Response {
 }
 
 fn build_recipe(template: Option<Recipe>) -> Response {
-    let Some(recipe) = template.filter(|recipe| recipe.repository.is_empty()) else {
+    let Some(recipe) = template.filter(|recipe| {
+        recipe.repository.is_empty() && !matches!(recipe.id, "worker" | "image" | "tcp-check")
+    }) else {
         return problem(
             StatusCode::NOT_FOUND,
             "This deployment does not build an application image.",
@@ -622,8 +853,75 @@ fn is_digest(image: &str) -> bool {
         && digest.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
+fn repository(image: &str) -> &str {
+    image.split('@').next().unwrap_or_default()
+}
+
+fn validate_options(s: &Spec, r: Recipe) -> Result<(), String> {
+    if r.id == "tcp-check" && s.existing.is_empty() {
+        return Err("A TCP check requires an existing endpoint.".into());
+    }
+    let worker = r.id == "worker";
+    if worker && (!s.hostname.is_empty() || !s.existing.is_empty() || s.host_port.is_some()) {
+        return Err("Workers cannot receive inbound traffic.".into());
+    }
+    if (r.private || !s.existing.is_empty())
+        && (!s.environment.is_empty()
+            || !s.secret_refs.is_empty()
+            || !s.command.is_empty()
+            || !s.network.is_empty()
+            || !s.storage_path.is_empty()
+            || s.grace_seconds.is_some())
+    {
+        return Err("Custom container options require a managed app or worker.".into());
+    }
+    if !s.network.is_empty() && !allowed_networks().contains(&s.network) {
+        return Err("Choose a network approved on this host.".into());
+    }
+    if !s.storage_path.is_empty()
+        && (!s.storage_path.starts_with('/')
+            || s.storage_path.len() > 150
+            || s.storage_path[1..].split('/').any(|p| {
+                p.is_empty()
+                    || p == "."
+                    || p == ".."
+                    || !p
+                        .bytes()
+                        .all(|c| c.is_ascii_alphanumeric() || b"_.-".contains(&c))
+            }))
+    {
+        return Err("Use an absolute container directory for the named volume.".into());
+    }
+    let valid = |key: &str| {
+        key.len() <= 80
+            && key.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+            && key.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+    };
+    if s.environment.len() + s.secret_refs.len() > 64
+        || s.environment
+            .iter()
+            .any(|(k, v)| !valid(k) || v.len() > 4096 || v.contains('\0'))
+        || s.secret_refs
+            .iter()
+            .any(|k| !valid(k) || s.environment.contains_key(k))
+        || s.command.len() > 64
+        || s.command.iter().any(|v| v.len() > 1024 || v.contains('\0'))
+        || s.grace_seconds.is_some_and(|n| !(1..=90).contains(&n))
+    {
+        return Err("Invalid environment, secret reference, command or shutdown timeout.".into());
+    }
+    Ok(())
+}
+
 fn validate(spec: &Spec) -> Result<Recipe, String> {
-    let recipe = recipe(&spec.recipe)?;
+    let mut recipe = recipe(&spec.recipe)?;
+    if let Some(port) = spec.container_port {
+        if port == 0 || recipe.private || recipe.id == "worker" {
+            return Err("Enter a valid application port.".into());
+        }
+        recipe.port = port;
+    }
+    validate_options(spec, recipe)?;
     if !recipe.versions.contains(&spec.version.as_str()) {
         return Err("Select a supported runtime version.".into());
     }
@@ -695,6 +993,89 @@ fn validate(spec: &Spec) -> Result<Recipe, String> {
     Ok(recipe)
 }
 
+fn check_edit(
+    draft: &Draft,
+    record: Option<&Record>,
+    template: Recipe,
+) -> Result<(), &'static str> {
+    let Some(record) = record else {
+        if draft.generation.is_some() {
+            return Err("The plan has been archived. Refresh before editing.");
+        }
+        if retired(template.id) {
+            return Err("This deployment template has been retired.");
+        }
+        return Ok(());
+    };
+    if draft.create_only || draft.start {
+        return Err("A deployment with this name already exists.");
+    }
+    if record.draft.recipe != draft.spec.recipe {
+        return Err("Create a separate plan for a different template.");
+    }
+    if draft.generation.is_some_and(|v| v != record.generation) {
+        return Err("A newer change exists. Refresh this plan.");
+    }
+    if record.retired {
+        return Err("Retained storage reserves this name.");
+    }
+    if record.active() || record.phase() == "recoveryRequired" {
+        return Err("Resolve the active deployment or recovery first.");
+    }
+    if let Some(current) = &record.current {
+        if current.spec.storage_path != draft.spec.storage_path
+            || current.spec.recipe != draft.spec.recipe
+            || current.spec.engine != draft.spec.engine
+            || current.spec.existing.is_empty() != draft.spec.existing.is_empty()
+            || template.private && current.spec.version != draft.spec.version
+        {
+            return Err("Create a separate deployment for a different owner, runtime, storage path or database version.");
+        }
+    }
+    Ok(())
+}
+
+async fn preview(State(state): State<Arc<Admin>>, Json(draft): Json<Draft>) -> Response {
+    if !slug(&draft.name) {
+        return problem(StatusCode::BAD_REQUEST, "Invalid name.");
+    }
+    let spec = &draft.spec;
+    let recipe = match validate(spec) {
+        Ok(r) => r,
+        Err(e) => return problem(StatusCode::BAD_REQUEST, e),
+    };
+    let base = root(&state);
+    let record = read_record(&base, &draft.name).ok();
+    if let Err(e) = check_edit(&draft, record.as_ref(), recipe) {
+        return problem(StatusCode::CONFLICT, e);
+    }
+    let mut candidate = state.snapshot.load().config.clone();
+    let route = format!("deployment-{}", draft.name);
+    let endpoint = if spec.existing.is_empty() {
+        "http://127.0.0.1:8000"
+    } else {
+        &spec.existing
+    };
+    let listener = if spec.hostname.is_empty() {
+        None
+    } else {
+        if let Err(e) = crate::host::update_route(
+            &mut candidate,
+            &route,
+            &spec.hostname.to_ascii_lowercase(),
+            endpoint,
+        ) {
+            return problem(StatusCode::CONFLICT, e);
+        }
+        candidate.http.routers.get(&route).map(|r|json!({"entry":r.entry_points, "tls":r.tls.is_some(), "policy":r.access_policy.is_some()}))
+    };
+    let external = !spec.existing.is_empty();
+    Json(json!({"listener":listener,"external":external,"private":recipe.private,
+        "inPlace":!external && (recipe.private || !spec.storage_path.is_empty() || recipe.id=="worker" ||
+            (spec.host_port.is_some() && std::env::var_os("PINGHUB_DEPLOYMENT_NETWORK").is_none())),
+        "exportOnly":!external && execution_engine()!=Some(spec.engine)})).into_response()
+}
+
 async fn save(State(state): State<Arc<Admin>>, Json(draft): Json<Draft>) -> Response {
     if !slug(&draft.name) {
         return problem(
@@ -702,19 +1083,20 @@ async fn save(State(state): State<Arc<Admin>>, Json(draft): Json<Draft>) -> Resp
             "Use lowercase letters, numbers, and hyphens, starting with a letter.",
         );
     }
+    if draft.spec.recipe == "worker" && draft.spec.container_port.is_some() {
+        return problem(StatusCode::BAD_REQUEST, "Workers have no inbound port.");
+    }
     let template = match validate(&draft.spec) {
         Ok(recipe) => recipe,
         Err(error) => return problem(StatusCode::BAD_REQUEST, error),
     };
     let _gate = state.deployment.lock().await;
     let root = root(&state);
-    let mut record = match read_record(&root, &draft.name) {
-        Ok(_) if draft.create_only || draft.start => {
-            return problem(
-                StatusCode::CONFLICT,
-                "A deployment with this name already exists.",
-            );
-        }
+    let existing = read_record(&root, &draft.name);
+    if let Err(e) = check_edit(&draft, existing.as_ref().ok(), template) {
+        return problem(StatusCode::CONFLICT, e);
+    }
+    let mut record = match existing {
         Ok(record) => record,
         Err(_) if root.join(&draft.name).join("deployment.json").exists() => {
             return problem(
@@ -722,14 +1104,11 @@ async fn save(State(state): State<Arc<Admin>>, Json(draft): Json<Draft>) -> Resp
                 "The existing deployment record could not be loaded.",
             );
         }
-        Err(_) if template.id == LEGACY_MEAN.id => {
-            return problem(
-                StatusCode::BAD_REQUEST,
-                "This deployment template has been retired.",
-            );
-        }
         Err(_) if all(&root).len() >= 128 => {
-            return problem(StatusCode::CONFLICT, "Local deployment history is full. Archive unused plans first.");
+            return problem(
+                StatusCode::CONFLICT,
+                "Local deployment history is full. Archive unused plans first.",
+            );
         }
         Err(_) => Record {
             name: draft.name,
@@ -738,32 +1117,16 @@ async fn save(State(state): State<Arc<Admin>>, Json(draft): Json<Draft>) -> Resp
             previous: None,
             pending: None,
             events: vec![],
+            stopped: false,
+            generation: 0,
+            publisher: String::new(),
+            last_request: None,
+            operation: None,
+            retired: false,
+            saved_route: None,
         },
     };
-    if record.active() || record.phase() == "recoveryRequired" {
-        return problem(
-            StatusCode::CONFLICT,
-            "Resolve the active deployment or recovery first.",
-        );
-    }
-    if template.id == LEGACY_MEAN.id && record.draft.recipe != LEGACY_MEAN.id {
-        return problem(
-            StatusCode::BAD_REQUEST,
-            "This deployment template has been retired.",
-        );
-    }
-    if let Some(current) = &record.current {
-        if current.spec.recipe != draft.spec.recipe
-            || current.spec.engine != draft.spec.engine
-            || current.spec.existing.is_empty() != draft.spec.existing.is_empty()
-            || template.private && current.spec.version != draft.spec.version
-        {
-            return problem(
-                StatusCode::CONFLICT,
-                "Use a separate deployment for engine changes or a managed database version migration.",
-            );
-        }
-    }
+    record.last_request = None;
     record.draft = draft.spec;
     if draft.start {
         if let Err(error) = can_start(&root, &record.draft) {
@@ -794,22 +1157,50 @@ async fn save(State(state): State<Arc<Admin>>, Json(draft): Json<Draft>) -> Resp
     }
 }
 
-async fn apply(State(state): State<Arc<Admin>>, IdPath(name): IdPath<String>) -> Response {
-    begin(state, name, false).await
+async fn apply(
+    State(state): State<Arc<Admin>>,
+    IdPath(name): IdPath<String>,
+    headers: axum::http::HeaderMap,
+) -> Response {
+    begin(state, name, false, headers).await
 }
 
-async fn rollback(State(state): State<Arc<Admin>>, IdPath(name): IdPath<String>) -> Response {
-    begin(state, name, true).await
+async fn rollback(
+    State(state): State<Arc<Admin>>,
+    IdPath(name): IdPath<String>,
+    headers: axum::http::HeaderMap,
+) -> Response {
+    begin(state, name, true, headers).await
 }
 
-async fn begin(state: Arc<Admin>, name: String, rollback: bool) -> Response {
+async fn begin(
+    state: Arc<Admin>,
+    name: String,
+    rollback: bool,
+    headers: axum::http::HeaderMap,
+) -> Response {
     let _gate = state.deployment.lock().await;
     let root = root(&state);
-    let record = match read_record(&root, &name) {
+    let mut record = match read_record(&root, &name) {
         Ok(record) => record,
         Err(error) => return problem(StatusCode::NOT_FOUND, error),
     };
+    if headers
+        .get("if-match")
+        .is_some_and(|value| value.as_bytes() != format!(r#""{}""#, record.generation).as_bytes())
+    {
+        return problem(
+            StatusCode::PRECONDITION_FAILED,
+            "A newer release exists. Refresh before applying.",
+        );
+    }
     let recovering = record.phase() == "recoveryRequired";
+    if record.retired || record.stopped || record.operation.is_some() {
+        return problem(
+            StatusCode::CONFLICT,
+            "Resume or recover the lifecycle operation first.",
+        );
+    }
     if rollback && record.previous.is_none() && !recovering {
         return problem(
             StatusCode::CONFLICT,
@@ -830,6 +1221,7 @@ async fn begin(state: Arc<Admin>, name: String, rollback: bool) -> Response {
     if let Err(error) = can_start(&root, spec) {
         return problem(StatusCode::CONFLICT, error);
     }
+    record.last_request = None;
     enqueue(&state, root, record, rollback, recovering)
 }
 
@@ -862,6 +1254,7 @@ fn enqueue(
             if record.pending.is_some() {
                 recover(&state, &root, &mut record, error).await;
             } else {
+                record.reset_publisher_draft();
                 let _ = record.event(&root, "failed", error);
             }
         }
@@ -889,6 +1282,16 @@ async fn execute(
         let template = validate(&record.draft)?;
         make_revision(root, &record.name, template, &record.draft).await?
     };
+    if rollback && revision.spec.existing.is_empty() {
+        ensure_credentials(
+            &root.join(&record.name),
+            recipe(&revision.spec.recipe)?,
+            &revision.spec,
+        )?;
+    }
+    if record.current.is_none() && revision.spec.existing.is_empty() {
+        check_project_available(&record.name, &revision).await?;
+    }
     record.pending = Some(revision.clone());
     record.event(
         root,
@@ -898,13 +1301,27 @@ async fn execute(
     activate(state, root, &record.name, &revision).await?;
     let _gate = state.deployment.lock().await;
     let prior = record.current.clone();
+    if rollback {
+        record.draft = revision.spec.clone();
+    }
+    if let Some(old) = &prior {
+        if repository(&old.image) != repository(&revision.image) {
+            record.publisher.clear();
+        }
+    }
     let older = record.previous.clone();
     record.previous = record.current.replace(revision.clone());
     record.pending = None;
-    let (phase, message) = if !revision.spec.existing.is_empty() &&
-        recipe(&revision.spec.recipe).is_ok_and(|r| r.private) {
-        ("reachable", "TCP connection succeeded. Database credentials and operations were not tested.")
-    } else { ("healthy", "Readiness checks passed") };
+    let (phase, message) = if !revision.spec.existing.is_empty()
+        && recipe(&revision.spec.recipe).is_ok_and(|r| r.private)
+    {
+        (
+            "reachable",
+            "TCP connection succeeded. Database credentials and operations were not tested.",
+        )
+    } else {
+        ("healthy", "Readiness checks passed")
+    };
     if let Err(error) = record.event(root, phase, message) {
         record.current = prior;
         record.previous = older;
@@ -933,6 +1350,13 @@ async fn recover(state: &Arc<Admin>, root: &Path, record: &mut Record, message: 
     }
     let result = async {
         if let Some(previous) = &record.current {
+            if previous.spec.existing.is_empty() {
+                ensure_credentials(
+                    &root.join(&record.name),
+                    recipe(&previous.spec.recipe)?,
+                    &previous.spec,
+                )?;
+            }
             activate(state, root, &record.name, previous).await?;
         }
         if let Some(pending) = &record.pending {
@@ -950,6 +1374,7 @@ async fn recover(state: &Arc<Admin>, root: &Path, record: &mut Record, message: 
     match result {
         Ok(()) => {
             record.pending = None;
+            record.reset_publisher_draft();
             let _ = record.event(
                 root,
                 "failed",
@@ -1009,10 +1434,11 @@ fn secret_ref(name: &str) -> String {
     format!("{open}{name}:?Provide {name}}}")
 }
 
-fn compose(recipe: Recipe, spec: &Spec, image: &str, managed: bool) -> Result<String, String> {
+fn compose(_recipe: Recipe, spec: &Spec, image: &str, managed: bool) -> Result<String, String> {
     if !spec.existing.is_empty() {
         return Err("Existing service connections do not need Compose.".into());
     }
+    let recipe = validate(spec)?;
     let mut environment = Map::new();
     let cpus = spec
         .cpus
@@ -1022,6 +1448,19 @@ fn compose(recipe: Recipe, spec: &Spec, image: &str, managed: bool) -> Result<St
         "mem_limit": format!("{}m", spec.memory_mib.unwrap_or(recipe.memory)),
         "cpus": cpus, "expose": [recipe.port],
     });
+    if recipe.id == "worker" {
+        container.as_object_mut().unwrap().remove("expose");
+    }
+    if !spec.command.is_empty() {
+        container["command"] = json!(spec
+            .command
+            .iter()
+            .map(|s| s.replace('$', "$$"))
+            .collect::<Vec<_>>());
+    }
+    if let Some(seconds) = spec.grace_seconds {
+        container["stop_grace_period"] = json!(format!("{seconds}s"));
+    }
     let mut data_volume = None;
     match recipe.id {
         "postgres" | "pgvector" => {
@@ -1106,6 +1545,12 @@ exec docker-entrypoint.sh valkey-server "$$conf""#
         }
         _ => {}
     }
+    for (key, value) in &spec.environment {
+        environment.insert(key.clone(), json!(value.replace('$', "$$")));
+    }
+    for key in &spec.secret_refs {
+        environment.insert(key.clone(), json!(secret_ref(&format!("PH_SECRET_{key}"))));
+    }
     if !environment.is_empty() {
         container["environment"] = Value::Object(environment);
     }
@@ -1115,33 +1560,49 @@ exec docker-entrypoint.sh valkey-server "$$conf""#
             data_volume.ok_or("The private service template has no storage configured.")?;
         spec_doc["services"]["app"]["volumes"] = json!([format!("data:{target}")]);
         spec_doc["volumes"] = json!({ "data": {} });
-        if matches!(recipe.id, "llama-cpp" | "valkey") {
+        {
             let alias = format!("{}-app", secret_ref("COMPOSE_PROJECT_NAME"));
             spec_doc["services"]["app"]["networks"] = json!({ "default": { "aliases": [alias] } });
         }
-    } else if let Some(network) = managed
-        .then(|| std::env::var("PINGHUB_DEPLOYMENT_NETWORK").ok())
-        .flatten()
-    {
-        if !slug(&network) {
-            return Err("Invalid approved host engine network name.".into());
-        }
-        let alias = format!("{}-app", secret_ref("COMPOSE_PROJECT_NAME"));
-        spec_doc["services"]["app"]["networks"] = json!({ "proxy": { "aliases": [alias] } });
-        spec_doc["networks"] = json!({ "proxy": { "external": true, "name": network } });
-    } else {
-        let port = if managed && spec.host_port.is_none() {
-            String::new()
+    } else if recipe.id != "worker" {
+        if let Some(network) = managed
+            .then(|| std::env::var("PINGHUB_DEPLOYMENT_NETWORK").ok())
+            .flatten()
+        {
+            if !network_name(&network) {
+                return Err("Invalid approved host engine network name.".into());
+            }
+            let alias = format!("{}-app", secret_ref("COMPOSE_PROJECT_NAME"));
+            spec_doc["services"]["app"]["networks"] = json!({ "proxy": { "aliases": [alias] } });
+            spec_doc["networks"] = json!({ "proxy": { "external": true, "name": network } });
         } else {
-            public_port(recipe, spec).to_string()
-        };
-        spec_doc["services"]["app"]["ports"] = json!([format!("127.0.0.1:{port}:{}", recipe.port)]);
+            let port = if managed && spec.host_port.is_none() && spec.storage_path.is_empty() {
+                String::new()
+            } else {
+                public_port(recipe, spec).to_string()
+            };
+            spec_doc["services"]["app"]["ports"] =
+                json!([format!("127.0.0.1:{port}:{}", recipe.port)]);
+        }
+    }
+    if !spec.network.is_empty() {
+        spec_doc["networks"]["dependency"] = json!({"external":true,"name":spec.network});
+        let service = &mut spec_doc["services"]["app"];
+        if service.get("networks").is_none() {
+            service["networks"] = json!({"default": {}});
+        }
+        service["networks"]["dependency"] = json!({});
+    }
+    if !spec.storage_path.is_empty() {
+        spec_doc["services"]["app"]["volumes"] = json!([format!("appdata:{}", spec.storage_path)]);
+        spec_doc["volumes"] = json!({"appdata": {}});
     }
     serde_yaml::to_string(&spec_doc).map_err(|_| "Could not generate a Compose bundle.".into())
 }
 
 fn public_port(recipe: Recipe, spec: &Spec) -> u16 {
-    spec.host_port.unwrap_or(recipe.port + 10000)
+    spec.host_port
+        .unwrap_or_else(|| recipe.port.checked_add(10000).unwrap_or(recipe.port))
 }
 
 async fn make_revision(
@@ -1210,6 +1671,8 @@ async fn make_revision(
     let bundle = compose(recipe, spec, &image, true)?;
     ensure_credentials(&root.join(name), recipe, spec)?;
     let slot = (!recipe.private
+        && spec.storage_path.is_empty()
+        && recipe.id != "worker"
         && (spec.host_port.is_none() || std::env::var_os("PINGHUB_DEPLOYMENT_NETWORK").is_some()))
     .then(|| fresh_token()[..10].to_string());
     Ok(Revision {
@@ -1244,6 +1707,28 @@ fn ensure_credentials(path: &Path, recipe: Recipe, spec: &Spec) -> Result<(), St
         };
         text.push_str(&format!("{key}='{value}'\n"));
     }
+    text = text
+        .lines()
+        .filter(|line| !line.starts_with("PH_SECRET_"))
+        .map(|s| format!("{s}\n"))
+        .collect();
+    for key in &spec.secret_refs {
+        let name = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .ok_or("Invalid deployment name.")?;
+        let value = std::env::var(format!(
+            "PINGHUB_SECRET_{}_{key}",
+            name.replace('-', "_").to_uppercase()
+        ))
+        .map_err(|_| format!("Missing host secret for {key}."))?;
+        if value.is_empty() || value.contains(['\n', '\r', '\'', '\\']) {
+            return Err(
+                "Use a nonempty single-line host secret without quotes or backslashes.".into(),
+            );
+        }
+        text.push_str(&format!("PH_SECRET_{key}='{value}'\n"));
+    }
     write_atomic(&file, text.as_bytes())
         .map_err(|_| "Could not prepare private engine credentials.".into())
 }
@@ -1264,6 +1749,11 @@ fn compose_file(slot: Option<&str>) -> String {
 
 fn engine_command(engine: Engine, root: &Path, name: &str, slot: Option<&str>) -> Command {
     let mut command = Command::new(engine.program());
+    for (key, _) in std::env::vars_os() {
+        if key.to_string_lossy().starts_with("PH_SECRET_") {
+            command.env_remove(key);
+        }
+    }
     command.current_dir(root.join(name)).arg("compose").args([
         "-p",
         &project(name, slot),
@@ -1286,6 +1776,47 @@ fn engine_command(engine: Engine, root: &Path, name: &str, slot: Option<&str>) -
     command
 }
 
+// Check before recording any intent to start or tear down this project.
+// An unrelated Compose project must never become a failed deploy's cleanup.
+async fn check_project_available(name: &str, revision: &Revision) -> Result<(), String> {
+    let project = project(name, revision.slot.as_deref());
+    let mut containers = Command::new(revision.spec.engine.program());
+    containers.args([
+        "ps",
+        "-aq",
+        "--filter",
+        &format!("label=com.docker.compose.project={project}"),
+    ]);
+    if !run(containers, 8, "Cannot verify Compose project ownership.")
+        .await?
+        .trim()
+        .is_empty()
+    {
+        return Err("An existing Compose project owns that name. Choose another name or connect through discovery.".into());
+    }
+    if revision.compose.contains("volumes:") {
+        let mut volumes = Command::new(revision.spec.engine.program());
+        volumes.args([
+            "volume",
+            "ls",
+            "-q",
+            "--filter",
+            &format!("name={project}_"),
+        ]);
+        let names = run(volumes, 8, "Cannot check existing named volumes.").await?;
+        if names
+            .lines()
+            .any(|s| s == format!("{project}_data") || s == format!("{project}_appdata"))
+        {
+            return Err(
+                "A named volume already exists. Choose another name to keep the data isolated."
+                    .into(),
+            );
+        }
+    }
+    Ok(())
+}
+
 fn separate_projects(left: &Revision, right: &Revision) -> bool {
     left.spec.existing.is_empty() && right.spec.existing.is_empty() && left.slot != right.slot
 }
@@ -1295,6 +1826,16 @@ async fn activate(
     root: &Path,
     name: &str,
     revision: &Revision,
+) -> Result<(), String> {
+    activate_with_route(state, root, name, revision, None).await
+}
+
+async fn activate_with_route(
+    state: &Arc<Admin>,
+    root: &Path,
+    name: &str,
+    revision: &Revision,
+    saved: Option<&pinghub_config::Router>,
 ) -> Result<(), String> {
     let spec = &revision.spec;
     let recipe = validate(spec)?;
@@ -1334,6 +1875,9 @@ async fn activate(
             "Compose could not activate the selected revision.",
         )
         .await?;
+        if recipe.id == "worker" {
+            return lifecycle::wait_worker(spec.engine, name, revision.slot.as_deref()).await;
+        }
         if recipe.private {
             return wait_private_service(spec.engine, name, recipe).await;
         }
@@ -1386,7 +1930,7 @@ async fn activate(
     }
     let route = format!("deployment-{name}");
     let changed = if !spec.hostname.is_empty() {
-        attach(state, &route, &spec.hostname, &endpoint)
+        attach_restoring(state, &route, &spec.hostname, &endpoint, saved)
             .await
             .status()
             .is_success()
@@ -1435,13 +1979,21 @@ async fn deployment_container(
 }
 
 async fn wait_private_service(engine: Engine, name: &str, recipe: Recipe) -> Result<(), String> {
-    let seconds = if recipe.id == "llama-cpp" { 320 } else { 70 };
+    let seconds = match recipe.id {
+        "llama-cpp" => 320,
+        "mysql" => 120,
+        _ => 70,
+    };
     let until = Instant::now() + Duration::from_secs(seconds);
     loop {
         if let Ok(id) = deployment_container(engine, name, None).await {
             let mut check = Command::new(engine.program());
-            let active_check = recipe.id == "qdrant" || engine == Engine::Podman;
-            if recipe.id == "qdrant" {
+            let active_check = matches!(recipe.id, "qdrant" | "mysql") || engine == Engine::Podman;
+            if recipe.id == "mysql" {
+                // The bootstrap server may answer a local ping while the actual
+                // database is still being initialized. Verify the app login over TCP.
+                check.args(["exec", &id, "sh", "-ec", r#"MYSQL_PWD="$MYSQL_PASSWORD" exec mysql --protocol=TCP -h127.0.0.1 -u"$MYSQL_USER" --connect-timeout=3 "$MYSQL_DATABASE" -e 'SELECT 1'"#]);
+            } else if recipe.id == "qdrant" {
                 check.args(["exec", &id, "bash", "-c", r#"exec 3<>/dev/tcp/127.0.0.1/6333 && printf 'GET /readyz HTTP/1.1\r\nHost: localhost\r\napi-key: %s\r\nConnection: close\r\n\r\n' "$QDRANT__SERVICE__API_KEY" >&3 && IFS= read -r response <&3 && [[ "$response" == "HTTP/1.1 200 "* ]]"#]);
             } else if engine == Engine::Podman {
                 // Rootless Podman can run without a systemd health timer.
@@ -1477,10 +2029,14 @@ async fn stop_revision(root: &Path, name: &str, revision: &Revision) -> Result<(
         return Ok(());
     }
     let mut command = engine_command(revision.spec.engine, root, name, slot);
-    command.args(["down", "--timeout", "15"]);
+    command.args([
+        "down",
+        "--timeout",
+        &revision.spec.grace_seconds.unwrap_or(15).to_string(),
+    ]);
     run(
         command,
-        30,
+        u64::from(revision.spec.grace_seconds.unwrap_or(15)) + 20,
         "Could not stop the previous deployment. Its named data volumes were retained.",
     )
     .await?;
@@ -1494,11 +2050,14 @@ pub async fn reconcile(state: Arc<Admin>) {
     let root = root(&state);
     let _gate = state.deployment.lock().await;
     for mut record in all(&root).into_iter().filter(Record::active) {
-        let phase = if record.pending.is_some() {
+        let phase = if record.pending.is_some() || record.operation.is_some() {
             "recoveryRequired"
         } else {
             "failed"
         };
+        if phase == "failed" {
+            record.reset_publisher_draft();
+        }
         let _ = record.event(
             &root,
             phase,
@@ -1523,9 +2082,13 @@ pub(crate) fn workloads(state: &Admin) -> Vec<(String, &'static str, String)> {
     all(&root(state))
         .into_iter()
         .filter_map(|record| {
+            if record.retired {
+                return None;
+            }
             let active = record.current.as_ref()?;
             let kind = recipe(&active.spec.recipe).ok()?.workload;
-            Some((record.name, kind, record.events.last()?.phase.clone()))
+            let runtime = record.runtime().to_owned();
+            Some((record.name, kind, runtime))
         })
         .collect()
 }

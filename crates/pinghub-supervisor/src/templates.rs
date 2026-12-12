@@ -6,7 +6,6 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 
 use crate::model::{Desired, ExecMode, Instances, Kind, ServiceSpec};
 
@@ -20,31 +19,11 @@ pub fn prepare(id: &str, directory: &Path) -> Result<Prepared, String> {
     if !directory.is_dir() {
         return Err(format!("{} is not a directory", directory.display()));
     }
-    ensure_deps(id, directory)?;
-    let mut prepared = prepare_with(id, directory, &SystemProbe)?;
-    for (_, spec) in &mut prepared.services {
-        fill_secret(id, directory, spec);
-        assign_open_port(spec);
-    }
-    attach_local_redis(id, directory, &mut prepared)?;
-    for (name, spec) in &prepared.services {
-        if name == "redis" {
-            continue;
-        }
-        boot_check(spec).map_err(|error| format!("{name} did not stay up. {error}"))?;
-    }
-    Ok(prepared)
-}
-
-/// Start moves a service off a port that is already taken and installs
-/// dependencies that are missing from the app directory.
-pub fn prepare_for_start(spec: &ServiceSpec) -> Result<(), String> {
-    if !spec.cwd.trim().is_empty() {
-        ensure_cwd(Path::new(spec.cwd.trim()))?;
-    }
-    // Port selection belongs to template preparation. A saved endpoint
-    // can still be bound by the instance this action is replacing.
-    Ok(())
+    // Registration only reads the artifact. Starting even a short-lived
+    // worker or scheduler can consume production jobs.
+    // Preserve the exact command and port defaults shown during review.
+    // A stopped process may be edited before the operator starts it.
+    prepare_with(id, directory, &SystemProbe)
 }
 
 fn prepare_with(id: &str, directory: &Path, probe: &dyn Probe) -> Result<Prepared, String> {
@@ -99,7 +78,6 @@ fn named(name: &str, spec: ServiceSpec) -> (String, ServiceSpec) {
 
 trait Probe {
     fn tool(&self, name: &str) -> bool;
-    fn module(&self, interpreter: &str, module: &str) -> bool;
 }
 
 struct SystemProbe;
@@ -108,19 +86,7 @@ impl Probe for SystemProbe {
     fn tool(&self, name: &str) -> bool {
         on_path(name)
     }
-    fn module(&self, interpreter: &str, module: &str) -> bool {
-        if !module.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '_') {
-            return false;
-        }
-        std::process::Command::new(interpreter)
-            .args(["-c", &format!("import {module}")])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .map(|status| status.success())
-            .unwrap_or(false)
-    }
+
 }
 
 fn on_path(name: &str) -> bool {
@@ -144,14 +110,6 @@ fn require_tool(probe: &dyn Probe, name: &str) -> Result<(), String> {
 
 fn python_bin(probe: &dyn Probe) -> Result<String, String> {
     if probe.tool("python3") { Ok("python3".into()) } else if probe.tool("python") { Ok("python".into()) } else { Err("python3 is not installed".into()) }
-}
-
-fn require_module(probe: &dyn Probe, python: &str, module: &str) -> Result<(), String> {
-    if probe.module(python, module) {
-        Ok(())
-    } else {
-        Err(format!("{module} is not installed for {python}"))
-    }
 }
 
 fn node_start(dir: &Path) -> Result<ServiceSpec, String> {
@@ -220,11 +178,7 @@ fn django(dir: &Path, probe: &dyn Probe) -> Result<(&'static str, Vec<(String, S
     let module = module_name(dir, &wsgi);
     let settings = quoted_after(&fs::read_to_string(&wsgi).unwrap_or_default(), "DJANGO_SETTINGS_MODULE").unwrap_or_else(|| module.replace(".wsgi", ".settings"));
     let (program, args) = wsgi_command(probe, &python, &format!("{module}:application"), "8000")?;
-    let mut services = vec![named("web", spec(Kind::Backend, &program, args, dir, env(&[("DJANGO_SETTINGS_MODULE", &settings), ("PYTHONUNBUFFERED", "1")]), "1G", 25_000, ""))];
-    if probe.module(&python, "celery") {
-        services.push(named("worker", spec(Kind::Worker, &python, vec!["-m".into(), "celery".into(), "-A".into(), module.trim_end_matches(".wsgi").into(), "worker".into(), "--loglevel=INFO".into()], dir, env(&[("DJANGO_SETTINGS_MODULE", &settings), ("PYTHONUNBUFFERED", "1")]), "1G", 30_000, "")));
-        services.push(named("beat", spec(Kind::Worker, &python, vec!["-m".into(), "celery".into(), "-A".into(), module.trim_end_matches(".wsgi").into(), "beat".into(), "--loglevel=INFO".into()], dir, env(&[("DJANGO_SETTINGS_MODULE", &settings), ("PYTHONUNBUFFERED", "1")]), "256M", 15_000, "")));
-    }
+    let services = vec![named("web", spec(Kind::Backend, &program, args, dir, env(&[("DJANGO_SETTINGS_MODULE", &settings), ("PYTHONUNBUFFERED", "1")]), "1G", 25_000, ""))];
     Ok(("Django", services))
 }
 
@@ -247,19 +201,16 @@ fn flask(dir: &Path, probe: &dyn Probe) -> Result<ServiceSpec, String> {
     Ok(spec(Kind::Backend, &program, args, dir, env(&[("PYTHONUNBUFFERED", "1")]), "768M", 25_000, ""))
 }
 
-fn wsgi_command(probe: &dyn Probe, python: &str, app: &str, port: &str) -> Result<(String, Vec<String>), String> {
+fn wsgi_command(_probe: &dyn Probe, python: &str, app: &str, port: &str) -> Result<(String, Vec<String>), String> {
     if cfg!(windows) {
-        require_module(probe, python, "waitress")?;
-        Ok((python.into(), vec!["-m".into(), "waitress".into(), format!("--listen=0.0.0.0:{port}"), app.into()]))
+            Ok((python.into(), vec!["-m".into(), "waitress".into(), format!("--listen=0.0.0.0:{port}"), app.into()]))
     } else {
-        require_module(probe, python, "gunicorn")?;
-        Ok((python.into(), vec!["-m".into(), "gunicorn".into(), app.into(), "--bind".into(), format!("0.0.0.0:{port}"), "--workers".into(), workers().into(), "--timeout".into(), "30".into(), "--graceful-timeout".into(), "20".into(), "--access-logfile".into(), "-".into(), "--error-logfile".into(), "-".into()]))
+            Ok((python.into(), vec!["-m".into(), "gunicorn".into(), app.into(), "--bind".into(), format!("0.0.0.0:{port}"), "--workers".into(), workers().into(), "--timeout".into(), "30".into(), "--graceful-timeout".into(), "20".into(), "--access-logfile".into(), "-".into(), "--error-logfile".into(), "-".into()]))
     }
 }
 
-fn asgi_command(probe: &dyn Probe, python: &str, app: &str, port: &str) -> Result<(String, Vec<String>), String> {
-    require_module(probe, python, "uvicorn")?;
-    let mut args = vec!["-m".into(), "uvicorn".into(), app.into(), "--host".into(), "0.0.0.0".into(), "--port".into(), port.into(), "--proxy-headers".into(), "--forwarded-allow-ips".into(), "*".into()];
+fn asgi_command(_probe: &dyn Probe, python: &str, app: &str, port: &str) -> Result<(String, Vec<String>), String> {
+    let mut args = vec!["-m".into(), "uvicorn".into(), app.into(), "--host".into(), "0.0.0.0".into(), "--port".into(), port.into(), "--proxy-headers".into(), "--forwarded-allow-ips".into(), "127.0.0.1".into()];
     if !cfg!(windows) {
         args.push("--workers".into());
         args.push(workers().into());
@@ -398,11 +349,9 @@ fn phoenix(dir: &Path) -> Result<ServiceSpec, String> {
     let servers: Vec<_> = bins.into_iter().filter(|path| path.file_name().and_then(|name| name.to_str()) == Some("server") && path.parent().and_then(|parent| parent.file_name()).and_then(|name| name.to_str()) == Some("bin")).collect();
     let server = one(servers, "mix release bin/server")?;
     let cwd = server.parent().and_then(|path| path.parent()).unwrap_or(dir);
-    let secret = dotenv(dir, "SECRET_KEY_BASE").or_else(|| dotenv(cwd, "SECRET_KEY_BASE")).unwrap_or_else(random_secret);
-    let mut values = env(&[("PHX_SERVER", "true"), ("PORT", "4000"), ("SECRET_KEY_BASE", &secret)]);
-    if let Some(url) = dotenv(dir, "DATABASE_URL") {
-        values.insert("DATABASE_URL".into(), url);
-    }
+    // The runtime environment owns Phoenix secrets. Do not copy them to
+    // the process catalog, which is readable through the admin console.
+    let values = env(&[("PHX_SERVER", "true"), ("PORT", "4000")]);
     Ok(spec(Kind::Backend, "bin/server", vec![], cwd, values, "1G", 30_000, ""))
 }
 
@@ -698,298 +647,12 @@ fn one(mut items: Vec<PathBuf>, what: &str) -> Result<PathBuf, String> {
     }
 }
 
-fn ensure_deps(id: &str, dir: &Path) -> Result<(), String> {
-    ensure_cwd(dir)?;
-    if matches!(id, "django" | "fastapi" | "flask") {
-        if dir.join("requirements.txt").is_file() {
-            let python = python_bin(&SystemProbe)?;
-            run_in(dir, &python, &["-m", "pip", "install", "-r", "requirements.txt"])?;
-        }
-    }
-    Ok(())
-}
-
-fn ensure_cwd(dir: &Path) -> Result<(), String> {
-    if !dir.is_dir() {
-        return Ok(());
-    }
-    if dir.join("package.json").is_file() && !dir.join("node_modules").is_dir() {
-        if dir.join("package-lock.json").is_file() {
-            run_in(dir, "npm", &["ci"])?;
-        } else {
-            run_in(dir, "npm", &["install"])?;
-        }
-    }
-    if dir.join("Gemfile").is_file() {
-        let check = run_in(dir, "bundle", &["check"]);
-        if check.is_err() {
-            run_in(dir, "bundle", &["install"])?;
-        }
-    }
-    if dir.join("composer.json").is_file() && !dir.join("vendor").join("autoload.php").is_file() {
-        run_in(dir, "composer", &["install", "--no-dev", "--no-interaction", "--prefer-dist"])?;
-    }
-    Ok(())
-}
-
-fn run_in(dir: &Path, program: &str, args: &[&str]) -> Result<(), String> {
-    let mut spec = ServiceSpec::default();
-    spec.script = program.into();
-    spec.args = args.iter().map(|arg| (*arg).to_string()).collect();
-    spec.cwd = dir.to_string_lossy().into_owned();
-    let child = crate::runtime::spawn_for_probe(&spec)?;
-    let output = child.wait_with_output().map_err(|error| error.to_string())?;
-    if output.status.success() {
-        Ok(())
-    } else {
-        Err(format!("{program} {} failed. {}", args.join(" "), tail(&output.stderr)))
-    }
-}
-
-fn fill_secret(id: &str, dir: &Path, spec: &mut ServiceSpec) {
-    match id {
-        "rails" | "sinatra" if spec.kind != Kind::Cron => copy_or_make(spec, dir, "SECRET_KEY_BASE", random_secret()),
-        "laravel" => copy_or_make(spec, dir, "APP_KEY", format!("base64:{}", random_secret())),
-        _ => {}
-    }
-}
-
-fn copy_or_make(spec: &mut ServiceSpec, dir: &Path, key: &str, generated: String) {
-    if spec.env.get(key).is_some_and(|value| !value.is_empty()) {
-        return;
-    }
-    let value = dotenv(dir, key).unwrap_or(generated);
-    spec.env.insert(key.into(), value);
-}
-
-fn attach_local_redis(id: &str, dir: &Path, prepared: &mut Prepared) -> Result<(), String> {
-    let needs = prepared.services.iter().any(|(name, _)| name == "worker" || name == "beat")
-        && matches!(id, "django" | "rails" | "laravel");
-    if !needs || port_open(6379) || !SystemProbe.tool("redis-server") {
-        return Ok(());
-    }
-    prepared.services.insert(0, named("redis", spec(
-        Kind::Database,
-        "redis-server",
-        vec!["--bind".into(), "127.0.0.1".into(), "--port".into(), "6379".into(), "--daemonize".into(), "no".into(), "--save".into(), "".into(), "--appendonly".into(), "no".into()],
-        dir,
-        BTreeMap::new(),
-        "256M",
-        10_000,
-        "",
-    )));
-    for (name, service) in &mut prepared.services {
-        if name == "worker" || name == "beat" {
-            service.env.insert("REDIS_URL".into(), "redis://127.0.0.1:6379/0".into());
-        }
-    }
-    Ok(())
-}
-
-pub(crate) fn assign_open_port(spec: &mut ServiceSpec) {
-    let Some(current) = detected_port(spec) else { return };
-    if !port_busy(current) {
-        return;
-    }
-    let Some(next) = free_port() else { return };
-    replace_port(spec, current, next);
-}
-
-fn detected_port(spec: &ServiceSpec) -> Option<u16> {
-    for key in ["PORT", "NITRO_PORT", "SERVER_PORT", "QUARKUS_HTTP_PORT", "MICRONAUT_SERVER_PORT"] {
-        if let Some(value) = spec.env.get(key) {
-            if let Ok(port) = value.parse::<u16>() {
-                if port > 0 { return Some(port); }
-            }
-        }
-    }
-    if let Some(url) = spec.env.get("ASPNETCORE_URLS") {
-        if let Some(port) = trailing_port(url) { return Some(port); }
-    }
-    for (index, arg) in spec.args.iter().enumerate() {
-        if let Some(port) = trailing_port(arg) {
-            return Some(port);
-        }
-        if matches!(arg.as_str(), "--port" | "-p" | "--http-port") {
-            if let Some(next) = spec.args.get(index + 1) {
-                if let Ok(port) = next.parse::<u16>() { return Some(port); }
-            }
-        }
-    }
-    None
-}
-
-fn trailing_port(text: &str) -> Option<u16> {
-    let tail = text.rsplit([':', '=']).next()?;
-    let port: u16 = tail.parse().ok()?;
-    if port > 0 { Some(port) } else { None }
-}
-
-fn port_busy(port: u16) -> bool {
-    port_open(port) || std::net::TcpListener::bind(("0.0.0.0", port)).is_err()
-}
-
-fn port_open(port: u16) -> bool {
-    let address = std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, port));
-    std::net::TcpStream::connect_timeout(&address, std::time::Duration::from_millis(150)).is_ok()
-}
-
-fn free_port() -> Option<u16> {
-    let listener = std::net::TcpListener::bind(("0.0.0.0", 0)).ok()?;
-    listener.local_addr().ok().map(|addr| addr.port())
-}
-
-fn replace_port(spec: &mut ServiceSpec, old: u16, new: u16) {
-    let old_text = old.to_string();
-    let new_text = new.to_string();
-    for value in spec.env.values_mut() {
-        if value == &old_text {
-            *value = new_text.clone();
-        } else if value.ends_with(&format!(":{old_text}")) || value.contains(&format!(":{old_text}/")) {
-            *value = value.replace(&format!(":{old_text}"), &format!(":{new_text}"));
-        }
-    }
-    for arg in &mut spec.args {
-        if arg == &old_text {
-            *arg = new_text.clone();
-        } else if arg.contains(&format!(":{old_text}")) || arg.contains(&format!("={old_text}")) {
-            *arg = arg.replace(&format!(":{old_text}"), &format!(":{new_text}")).replace(&format!("={old_text}"), &format!("={new_text}"));
-        }
-    }
-}
-
-fn boot_check(spec: &ServiceSpec) -> Result<(), String> {
-    if spec.kind == Kind::Cron {
-        return run_to_exit(spec, 60);
-    }
-    let port = detected_port(spec);
-    let port_was_open = port.is_some_and(port_open);
-    let mut child = crate::runtime::spawn_for_probe(spec)?;
-    let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-    if let Some(mut pipe) = child.stderr.take() {
-        let log = log.clone();
-        std::thread::spawn(move || {
-            let mut buf = [0u8; 1024];
-            use std::io::Read;
-            loop {
-                match pipe.read(&mut buf) {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => {
-                        if let Ok(mut guard) = log.lock() {
-                            guard.extend_from_slice(&buf[..n]);
-                            let extra = guard.len().saturating_sub(8000);
-                            if extra > 0 { guard.drain(..extra); }
-                        }
-                    }
-                }
-            }
-        });
-    }
-    let limit = if matches!(spec.script.as_str(), "java" | "dotnet") { 60 } else { 30 };
-    let started = std::time::Instant::now();
-    let mut opened = false;
-    let mut exited = None;
-    loop {
-        if let Some(status) = child.try_wait().map_err(|error| error.to_string())? {
-            exited = Some(status);
-            break;
-        }
-        if let Some(port) = port {
-            if !port_was_open && port_open(port) {
-                opened = true;
-                break;
-            }
-        } else if started.elapsed() >= std::time::Duration::from_secs(8) {
-            opened = true;
-            break;
-        }
-        if started.elapsed() >= std::time::Duration::from_secs(limit) {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(200));
-    }
-    crate::kill::force(child.id());
-    let _ = child.kill();
-    let deadline = std::time::Instant::now();
-    while child.try_wait().ok().flatten().is_none() && deadline.elapsed() < std::time::Duration::from_secs(2) {
-        std::thread::sleep(std::time::Duration::from_millis(50));
-    }
-    let text = log.lock().map(|guard| guard.clone()).unwrap_or_default();
-    if let Some(status) = exited {
-        return Err(format!("exited {status}. {}", tail(&text)));
-    }
-    if opened {
-        Ok(())
-    } else {
-        Err(format!("did not accept connections within {limit}s. {}", tail(&text)))
-    }
-}
-
-fn run_to_exit(spec: &ServiceSpec, seconds: u64) -> Result<(), String> {
-    let mut child = crate::runtime::spawn_for_probe(spec)?;
-    let started = std::time::Instant::now();
-    loop {
-        if let Some(status) = child.try_wait().map_err(|error| error.to_string())? {
-            return if status.success() {
-                Ok(())
-            } else {
-                Err(format!("exited {status}"))
-            };
-        }
-        if started.elapsed() >= std::time::Duration::from_secs(seconds) {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(format!("still running after {seconds}s"));
-        }
-        std::thread::sleep(std::time::Duration::from_millis(200));
-    }
-}
-
-fn tail(bytes: &[u8]) -> String {
-    let text = String::from_utf8_lossy(bytes);
-    let text = text.trim();
-    if text.len() <= 700 { text.to_string() } else { text[text.len() - 700..].to_string() }
-}
-
-fn random_secret() -> String {
-    random_bytes().iter().map(|byte| format!("{byte:02x}")).collect()
-}
-
-fn random_bytes() -> [u8; 32] {
-    let mut buffer = [0u8; 32];
-    if fs::File::open("/dev/urandom").and_then(|mut file| {
-        use std::io::Read;
-        file.read_exact(&mut buffer)
-    }).is_ok() {
-        return buffer;
-    }
-    #[cfg(windows)]
-    {
-        #[link(name = "bcrypt")]
-        extern "system" {
-            fn BCryptGenRandom(alg: isize, buf: *mut u8, len: u32, flags: u32) -> i32;
-        }
-        let status = unsafe { BCryptGenRandom(0, buffer.as_mut_ptr(), 32, 2) };
-        if status == 0 {
-            return buffer;
-        }
-    }
-    let mut mixed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(1);
-    mixed ^= std::process::id() as u128;
-    for (index, byte) in buffer.iter_mut().enumerate() {
-        mixed = mixed.wrapping_mul(6364136223846793005).wrapping_add(index as u128 + 1);
-        *byte = (mixed >> 33) as u8;
-    }
-    buffer
-}
-
 #[cfg(test)]
 struct Yes;
 
 #[cfg(test)]
 impl Probe for Yes {
     fn tool(&self, _: &str) -> bool { true }
-    fn module(&self, _: &str, _: &str) -> bool { true }
 }
 
 #[cfg(test)]
@@ -1066,40 +729,27 @@ mod tests {
     }
 
     #[test]
-    fn a_busy_port_is_moved() {
-        let listener = std::net::TcpListener::bind(("0.0.0.0", 0)).unwrap();
-        let busy = listener.local_addr().unwrap().port();
-        let mut spec = ServiceSpec::default();
-        spec.env.insert("PORT".into(), busy.to_string());
-        spec.args = vec!["--bind".into(), format!("0.0.0.0:{busy}")];
-        assign_open_port(&mut spec);
-        assert_ne!(spec.env.get("PORT").map(String::as_str), Some(busy.to_string().as_str()));
-        assert!(!spec.args[1].ends_with(&format!(":{busy}")));
-        drop(listener);
-    }
-
-    #[test]
-    fn a_process_that_exits_is_refused() {
-        if !on_path("node") { return; }
-        let dir = scratch("die");
-        fs::write(dir.join("die.js"), "process.exit(1)\n").unwrap();
-        let spec = spec(Kind::Backend, "node", vec!["die.js".into()], &dir, BTreeMap::new(), "256M", 10_000, "");
-        let Err(error) = boot_check(&spec) else { panic!("an exiting process was kept"); };
-        assert!(error.contains("exited"), "{error}");
+    fn phoenix_does_not_copy_secrets_into_the_catalog() {
+        let dir = scratch("phoenix");
+        fs::create_dir_all(dir.join("bin")).unwrap();
+        fs::write(dir.join("bin/server"), "").unwrap();
+        fs::write(dir.join(".env"), "SECRET_KEY_BASE=secret\nDATABASE_URL=private").unwrap();
+        let preview = prepare("phoenix", &dir).unwrap();
+        let registered = prepare("phoenix", &dir).unwrap();
+        assert_eq!(preview.services[0].1.env, registered.services[0].1.env);
+        assert_eq!(registered.services[0].1.env.len(), 2);
+        assert_eq!(registered.services[0].1.env["PORT"], "4000");
         let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn a_listener_is_accepted_and_stopped() {
-        if !on_path("node") { return; }
-        let dir = scratch("up");
-        fs::write(dir.join("up.js"), "require('http').createServer((q,s)=>s.end('ok')).listen(Number(process.env.PORT), '127.0.0.1')\n").unwrap();
-        let port = free_port().unwrap();
-        let mut spec = spec(Kind::Backend, "node", vec!["up.js".into()], &dir, BTreeMap::new(), "256M", 10_000, "");
-        spec.env.insert("PORT".into(), port.to_string());
-        boot_check(&spec).unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(300));
-        assert!(!port_open(port), "the probe left the listener running");
-        let _ = fs::remove_dir_all(&dir);
+    fn registration_never_installs_or_runs_a_project() {
+        let dir = scratch("registration");
+        fs::write(dir.join("package.json"), r#"{"scripts":{"start":"node missing.js","install":"exit 1"}}"#).unwrap();
+        let plan = prepare("node-http", &dir).unwrap();
+        assert_eq!(plan.services.len(), 1);
+        assert_eq!(plan.services[0].1.desired, Desired::Stopped);
+        assert!(!dir.join("package-lock.json").exists());
+        let _ = fs::remove_dir_all(dir);
     }
 }

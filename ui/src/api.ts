@@ -306,10 +306,10 @@ export const api = {
   projects: (signal?: AbortSignal) => send<ProjectView[]>("/api/projects", { signal }),
   saveProject: (name: string, description: string) =>
     send<ProjectView[]>("/api/projects", { method: "POST", body: JSON.stringify({ name, description }) }),
-  applyTemplate: (name: string, id: string, directory: string) =>
+  applyTemplate: (name: string, id: string, directory: string, preview = false, include: string[] = []) =>
     send<{ services: { name: string; script: string; args: string[]; cwd: string }[] }>(`/api/projects/${encodeURIComponent(name)}/template`, {
       method: "POST",
-      body: JSON.stringify({ id, directory }),
+      body: JSON.stringify({ id, directory, preview, include }),
     }),
   deleteProject: (name: string) => send<ProjectView[]>(`/api/projects/${encodeURIComponent(name)}`, { method: "DELETE" }),
   projectAction: (name: string, action: string) =>
@@ -637,6 +637,9 @@ export interface Insights {
 }
 
 export interface SiteView {
+  revision?: string;
+  canRollback?: boolean;
+  publisherEnabled?: boolean;
   name: string;
   host: string;
   spa: boolean;

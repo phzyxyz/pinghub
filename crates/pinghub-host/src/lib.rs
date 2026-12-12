@@ -5,6 +5,7 @@ mod cdn;
 mod quota;
 mod s3;
 mod serve;
+mod sites;
 mod stacks;
 
 use std::collections::{BTreeMap, HashMap};
@@ -34,6 +35,7 @@ struct Inner {
     pub addr: String,
     book: Arc<Book>,
     state: Mutex<Catalog>,
+    publication: Mutex<()>,
     traffic: Traffic,
 }
 
@@ -67,6 +69,8 @@ impl Traffic {
 struct Catalog {
     #[serde(default)]
     sites: BTreeMap<String, Site>,
+    #[serde(default)]
+    releases: BTreeMap<String, sites::Release>,
     #[serde(default)]
     shares: BTreeMap<String, Share>,
     #[serde(default)]
@@ -157,6 +161,9 @@ pub struct SiteView {
     pub name: String,
     #[serde(flatten)]
     pub site: Site,
+    pub revision: String,
+    pub can_rollback: bool,
+    pub publisher_enabled: bool,
     pub files: u32,
     pub bytes: u64,
 }
@@ -221,6 +228,7 @@ impl Host {
                 addr: addr.into(),
                 book,
                 state: Mutex::new(catalog),
+                publication: Mutex::new(()),
                 traffic: Traffic::new(),
             }),
         })
@@ -257,45 +265,6 @@ impl Host {
         let mut state = self.lock();
         state.quotas.insert(project.to_string(), quota);
         self.save(&state)
-    }
-
-    pub fn list_sites(&self) -> Vec<SiteView> {
-        let state = self.lock();
-        state
-            .sites
-            .iter()
-            .map(|(name, site)| {
-                let (files, bytes) = tally(&self.inner.root.join("sites").join(name));
-                SiteView { name: name.clone(), site: site.clone(), files, bytes }
-            })
-            .collect()
-    }
-
-    pub fn upsert_site(&self, name: &str, site: Site) -> Result<(), String> {
-        validate_name(name)?;
-        let mut state = self.lock();
-        std::fs::create_dir_all(self.inner.root.join("sites").join(name)).map_err(|error| error.to_string())?;
-        state.sites.insert(name.to_string(), site);
-        self.save(&state)
-    }
-
-    pub fn delete_site(&self, name: &str) -> Result<(), String> {
-        let mut state = self.lock();
-        let project = project_of(state.sites.get(name).map(|site| site.project.as_str()).unwrap_or(""), name);
-        state.sites.remove(name);
-        let dir = self.inner.root.join("sites").join(name);
-        let bytes = dir_size(&dir);
-        let _ = std::fs::remove_dir_all(&dir);
-        self.inner.book.release_disk(&project, bytes);
-        self.save(&state)
-    }
-
-    pub fn write_site_file(&self, name: &str, path: &str, bytes: &[u8]) -> Result<(), String> {
-        self.write_tree("sites", name, path, bytes, |state| state.sites.get(name).map(|site| site.project.clone()))
-    }
-
-    pub fn import_site_zip(&self, name: &str, bytes: &[u8]) -> Result<usize, String> {
-        self.import_zip("sites", name, bytes, |state| state.sites.get(name).map(|item| item.project.clone()))
     }
 
     pub fn list_shares(&self) -> Vec<ShareView> {
@@ -669,7 +638,7 @@ impl Host {
             let spa = site.spa;
             let project = project_of(site.project.as_str(), site_name);
             let rel = safe_rel(rest).unwrap_or_default();
-            let base = self.inner.root.join("sites").join(site_name);
+            let base = self.site_root(site_name, state.releases.get(site_name).map(|r| r.active.as_str()).unwrap_or(""));
             let file = base.join(&rel);
             (file, base, project, spa, rest.is_empty())
         };
@@ -734,57 +703,6 @@ impl Host {
             std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
         }
         std::fs::write(full, bytes).map_err(|error| error.to_string())
-    }
-
-    fn import_zip(
-        &self,
-        kind: &str,
-        name: &str,
-        bytes: &[u8],
-        project_of_kind: impl FnOnce(&Catalog) -> Option<String>,
-    ) -> Result<usize, String> {
-        let project = {
-            let state = self.lock();
-            let Some(owned) = project_of_kind(&state) else { return Err(format!("{kind} not found")) };
-            project_of(&owned, name)
-        };
-        if bytes.len() as u64 > DISK_CAP {
-            return Err("archive is larger than 200 MB".into());
-        }
-        let cursor = std::io::Cursor::new(bytes);
-        let mut archive = zip::ZipArchive::new(cursor).map_err(|error| error.to_string())?;
-        let mut count = 0usize;
-        let mut total = 0u64;
-        for index in 0..archive.len() {
-            let file = archive.by_index(index).map_err(|error| error.to_string())?;
-            if file.is_dir() {
-                continue;
-            }
-            if file.size() > FILE_CAP {
-                continue;
-            }
-            let rel = safe_rel(&file.name().map_err(|e| e.to_string())?)?;
-            let mut buf = Vec::new();
-            file.take(FILE_CAP.saturating_add(1)).read_to_end(&mut buf).map_err(|error| error.to_string())?;
-            if buf.len() as u64 > FILE_CAP {
-                continue;
-            }
-            total = total.saturating_add(buf.len() as u64);
-            if total > DISK_CAP {
-                return Err("archive expands past 200 MB".into());
-            }
-            count += 1;
-            if count > 4000 {
-                return Err("archive has more than 4000 files".into());
-            }
-            self.inner.book.admit_disk(&project, buf.len() as u64)?;
-            let full = self.inner.root.join(kind).join(name).join(rel);
-            if let Some(parent) = full.parent() {
-                std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
-            }
-            std::fs::write(full, buf).map_err(|error| error.to_string())?;
-        }
-        Ok(count)
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Catalog> {

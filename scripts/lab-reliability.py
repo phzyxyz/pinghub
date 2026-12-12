@@ -1,6 +1,7 @@
 """Run control-plane regressions against an isolated native Pinghub daemon."""
 import base64
 import contextlib
+import concurrent.futures
 import gzip
 import http.client
 import http.server
@@ -8,6 +9,7 @@ import io
 import json
 import os
 import signal
+import shutil
 from pathlib import Path
 import socket
 import subprocess
@@ -160,6 +162,7 @@ http:
         self.daemon = subprocess.Popen([BIN, "--config", str(self.path / getattr(self, "filename", "config.yaml"))],
             stdout=log, stderr=log, env={
                 **os.environ, "PINGHUB_CICD_ENABLED": "false", "PINGHUB_ADMIN_PASSWORD": PASSWORD,
+                "PINGHUB_SECRET_LAB_KEY": "fixture-only",
                 "PINGHUB_HOST_ADDRESS": f"127.0.0.1:{self.host}",
             })
         wait_until(lambda: self.request("session", auth=False)[0] == 200)
@@ -210,6 +213,210 @@ class ReliabilityTest(unittest.TestCase):
         (path / "config.yaml").write_text(self.fixture.config(self.fixture.listener), encoding="utf-8")
         self.fixture.start(self.log)
         wait_until(lambda: self.fixture.proxied() == (200, b"ok"))
+
+    def test_registration_and_compatible_container_plans(self):
+        f = self.fixture
+        project = f.path / "native"
+        project.mkdir()
+        (project / "package.json").write_text(json.dumps({"scripts": {
+            "start": "node missing.js", "install": "exit 1"}}))
+        body = {"directory":str(project), "id":"node-http"}
+        self.assertEqual(f.request("projects/test/template", {**body,"preview":True})[0],200)
+        self.assertFalse(f.request("projects")[1])
+        self.assertEqual(f.request("projects/test/template", body)[0],200)
+        self.assertFalse((project / "package-lock.json").exists())
+        self.assertGreaterEqual(f.request("projects/test/template", body)[0],400)
+        recipes = [r["id"] for r in f.request("deployments")[1]["catalog"]]
+        self.assertFalse(set(recipes).intersection({"mern","mean","react","vue"}))
+        self.assertIn("image", recipes)
+        spec = {"recipe":"image","version":"image","engine":"docker","containerPort":9001,
+                "environment":{"MODE":"production","PLAIN":"$HOME"},"secretRefs":["API_KEY"],
+                "command":["node","dist/server.js"],"storagePath":"/data","graceSeconds":25}
+        request = {"name":"generic","spec":spec}
+        preview = f.request("deployments/preview-plan",request)[1]
+        self.assertTrue(preview["inPlace"])
+        self.assertFalse(f.request("deployments")[1]["deployments"])
+        code, plan, _ = f.request("deployments",request)
+        self.assertEqual(code,200,plan)
+        for value in ["9001", "PH_SECRET_API_KEY","$$HOME","appdata:/data","25s","dist/server.js"]:
+            self.assertIn(value,plan["compose"])
+        summary = f.request("deployments?summary=true")[1]
+        self.assertNotIn("secretRefs",summary["deployments"][0]["spec"])
+        self.assertNotIn("environment",summary["deployments"][0]["spec"])
+        self.assertTrue(any(row["name"]=="test" and row["type"]=="projects" for row in summary["related"]))
+        self.assertEqual(f.request("deployments/preview-plan",{**request,"createOnly":True})[0],409)
+        self.assertEqual(f.request("deployments",{**request,"generation":0})[0],409)
+        for invalid in [{"storagePath":"/../x"},{"secretRefs":["MODE"]},{"containerPort":0},{"recipe":"mern","version":"22"}]:
+            self.assertGreaterEqual(f.request("deployments",{"name":"other","spec":{**spec,**invalid}})[0],400)
+        worker = f.request("deployments",{"name":"job","spec":{"recipe":"worker","version":"image","engine":"podman"}})[1]
+        self.assertNotIn("ports:",worker["compose"])
+        self.assertNotIn("expose:",worker["compose"])
+
+    @unittest.skipUnless(shutil.which("node") and shutil.which("npm"), "requires installed Node and npm")
+    def test_prepared_node_service_starts_only_on_request(self):
+        f = self.fixture
+        with reserve() as sock:
+            port = sock.getsockname()[1]
+        project = f.path / "service"
+        project.mkdir()
+        (project / "package.json").write_text(json.dumps({"scripts":{"start":"node app.mjs"}}))
+        (project / "app.mjs").write_text(
+            "import http from 'node:http';import fs from 'node:fs';"
+            "if(process.env.PINGHUB_SECRET_LAB_KEY)process.exit(1);"
+            "fs.writeFileSync('started','1');"
+            f"http.createServer((req,res)=>res.end('from node')).listen({port},'127.0.0.1');")
+        body = {"directory":str(project), "id":"node-http"}
+        preview = f.request("projects/shop/template", {**body,"preview":True})[1]
+        self.assertEqual(f.request("projects/shop/template", body)[1], preview)
+        self.assertFalse((project/"started").exists())
+        process = "projects/shop/services/web/action"
+        self.assertLess(f.request(process, {"action":"start"})[0], 300)
+        try:
+            wait_until(lambda: (project/"started").exists(), 15)
+            endpoint = {"name":"shop","spec":{"recipe":"image","version":"image","engine":"docker",
+                        "hostname":"shop.localhost","existing":f"http://127.0.0.1:{port}"}}
+            self.assertEqual(f.request("deployments",{**endpoint,"start":True})[0],202)
+            wait_until(lambda:f.proxied(host="shop.localhost")== (200,b"from node"),15)
+            active = f.request("deployments/shop")[1]
+            self.assertEqual(f.request("deployments/shop/actions/disconnect", {"generation":active["generation"]})[0],202)
+            wait_until(lambda:f.request("deployments/shop")[1]["phase"]=="disconnected")
+            self.assertEqual(f.proxied(listener=port), (200,b"from node"))
+        finally:
+            f.request(process, {"action":"stop"})
+
+    @unittest.skipUnless((Path(__file__).resolve().parents[1]/"ui/dist/index.html").is_file(), "requires a Vite build")
+    def test_publish_compiled_static_site(self):
+        f = self.fixture
+        dist = Path(__file__).resolve().parents[1]/"ui/dist"
+        self.assertEqual(f.request("sites",{"name":"vite","host":"static.localhost","spa":True})[0],200)
+        key = f.request("publishers/sites/vite",{})[1]["token"]
+        endpoint = f.base+"/api/releases/sites/vite"
+        command = [sys.executable,str(Path(__file__).with_name("publish.py")),endpoint]
+        env = {**os.environ, "PINGHUB_PUBLISH_TOKEN":key}
+        version = subprocess.check_output(command,env=env,text=True,timeout=10).strip()
+        subprocess.run(command+[str(dist),"--expected",version],env=env,timeout=20,check=True,stdout=subprocess.DEVNULL)
+        self.assertEqual(f.proxied(host="static.localhost"),(200,(dist/"index.html").read_bytes()))
+        asset = next((dist/"assets").glob("index-*.js"))
+        with f.client.open(f"http://127.0.0.1:{f.host}/s/vite/assets/{asset.name}",timeout=8) as response:
+            self.assertEqual(response.read(),asset.read_bytes())
+
+    def test_external_route_ownership(self):
+        f = self.fixture
+        service = {"name":"outside","spec":{"recipe":"image","version":"image","engine":"docker",
+                   "hostname":"outside.localhost","existing":f"http://127.0.0.1:{f.origin}"}}
+        self.assertEqual(f.request("deployments/preview-plan",service)[0],200)
+        self.assertEqual(f.request("deployments",{**service,"start":True})[0],202)
+        path = "deployments/outside"
+        wait_until(lambda: f.request(path)[1]["phase"]=="healthy")
+        release = f.request(path)[1]
+        self.assertEqual(release["runtime"],"external")
+        self.assertEqual(f.request(path+"/check",{})[0],200)
+        self.assertEqual(f.request("publishers/apps/outside",{})[0],409)
+        change = {"generation":release["generation"]}
+        self.assertEqual(f.request(path+"/actions/stop",change)[0],409)
+        self.assertEqual(f.request(path+"/actions/disconnect",change)[0],202)
+        wait_until(lambda:f.request(path)[1]["phase"]=="disconnected")
+        self.assertEqual(f.proxied(),(200,b"ok"))
+        self.assertNotIn("deployment-outside",f.request("config")[1]["config"]["http"]["routers"])
+        self.assertEqual(f.request(path+"/archive",{})[0],200)
+
+    def test_scoped_site_release_rollback_and_replay(self):
+        f = self.fixture
+        for name in ["first","other"]:
+            self.assertEqual(f.request("sites",{"name":name,"spa":False})[0],200)
+        key = f.request("publishers/sites/first",{})[1]["token"]
+        def publish(body=None, version=None, name="first"):
+            headers={"Authorization":"Bearer "+key}
+            if version is not None:
+                headers["If-Match"]=json.dumps(version)
+            req=urllib.request.Request(f.base+"/api/releases/sites/"+name, data=body, headers=headers)
+            try:
+                with f.client.open(req,timeout=5) as response:
+                    return response.status,json.load(response)
+            except urllib.error.HTTPError as e:
+                e.close()
+                return e.code,None
+        def archive(files):
+            buf=io.BytesIO()
+            with zipfile.ZipFile(buf,"w") as z:
+                for file, content in files.items():
+                    z.writestr(file,content)
+            return buf.getvalue()
+        def live(path="index.html"):
+            with f.client.open(f"http://127.0.0.1:{f.host}/s/first/"+path,timeout=3) as response:
+                return response.read()
+        self.assertEqual(publish(name="other")[0],401)
+        old=publish()[1]["revision"]
+        one=archive({"index.html":"one","obsolete.txt":"old"})
+        self.assertEqual(publish(one)[0],428)
+        first=publish(one,old)
+        self.assertEqual(first[0],200)
+        self.assertEqual(publish(one,old),first)
+        self.assertEqual(live(),b"one")
+        two=archive({"index.html":"two"})
+        self.assertEqual(publish(two,old)[0],409)
+        current=first[1]["revision"]
+        self.assertEqual(publish(archive({"index.html":"half","../bad":"invalid"}),current)[0],409)
+        self.assertEqual(live(),b"one")
+        self.assertEqual(publish(two,current)[0],200)
+        self.assertEqual(live(),b"two")
+        with self.assertRaises(urllib.error.HTTPError) as missing:
+            live("obsolete.txt")
+        with missing.exception as response:
+            self.assertEqual(response.code, 404)
+        f.stop()
+        f.start(self.log)
+        self.assertEqual(live(),b"two")
+        self.assertEqual(f.request("sites/first/rollback",{})[0],200)
+        self.assertEqual(live(),b"one")
+        before=publish()[1]["revision"]
+        self.assertEqual(publish(archive({"index.html":"bad",".env":"refuse"}),before)[0],409)
+        build=f.path/"dist"
+        build.mkdir()
+        (build/"index.html").write_text("from CLI")
+        client=[sys.executable,str(Path(__file__).with_name("publish.py")),f.base+"/api/releases/sites/first",str(build),"--expected",before]
+        for _ in range(2):
+            subprocess.run(client,env={**os.environ,"PINGHUB_PUBLISH_TOKEN":key},timeout=10,check=True,stdout=subprocess.DEVNULL)
+        self.assertEqual(live(),b"from CLI")
+        self.assertEqual(f.request("publishers/sites/first",method="DELETE")[0],200)
+        self.assertEqual(publish()[0],401)
+
+    def test_concurrent_site_publications_and_key_rotation(self):
+        f = self.fixture
+        self.assertEqual(f.request("sites", {"name":"race"})[0], 200)
+        url = f.base + "/api/releases/sites/race"
+        token = f.request("publishers/sites/race", {})[1]["token"]
+        def submit(label, token, version=None):
+            headers = {"Authorization":"Bearer " + token}
+            data = None
+            if version is not None:
+                headers["If-Match"] = json.dumps(version)
+                buf = io.BytesIO()
+                with zipfile.ZipFile(buf, "w") as z:
+                    z.writestr("index.html", label)
+                data = buf.getvalue()
+            request = urllib.request.Request(url, data=data, headers=headers)
+            client = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            try:
+                with client.open(request, timeout=8) as response:
+                    return response.status, json.load(response)
+            except urllib.error.HTTPError as error:
+                with error:
+                    return error.code, None
+        version = submit("", token)[1]["revision"]
+        start = threading.Barrier(2, timeout=5)
+        def publish(label):
+            start.wait()
+            return submit(label, token, version)[0]
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as executor:
+            codes = list(executor.map(publish, ["A", "B"]))
+        self.assertEqual(sorted(codes), [200,409])
+        with f.client.open(f"http://127.0.0.1:{f.host}/s/race/index.html",timeout=5) as response:
+            self.assertEqual(response.read(), [b"A", b"B"][codes.index(200)])
+        rotated = f.request("publishers/sites/race", {})[1]["token"]
+        self.assertEqual(submit("", token)[0],401)
+        self.assertEqual(submit("stale", rotated, version)[0],409)
+        self.assertEqual(submit("", rotated)[0],200)
 
     def test_stale_edits_and_generated_route_ownership(self):
         f = self.fixture
@@ -388,7 +595,8 @@ class ReliabilityTest(unittest.TestCase):
             (folder / "index.html").write_text(revision)
             spec = {"runtime": "native", "description": revision, "workloads": [{
                 "name": "app", "script": sys.executable, "cwd": str(folder),
-                "args": ["-m", "http.server", str(port), "--bind", "127.0.0.1"],
+                "args": ["-c", "import os,runpy; assert 'PINGHUB_SECRET_LAB_KEY' not in os.environ; runpy.run_module('http.server',run_name='__main__')",
+                         str(port), "--bind", "127.0.0.1"],
                 "port": port, "host": "stack.localhost"
             }]}
             status, detail, _ = f.request("stacks/rehearsal", spec, "PUT")
@@ -450,7 +658,7 @@ class ReliabilityTest(unittest.TestCase):
         self.assertEqual(f.request("cicd", {"enabled": True}, "PUT")[0], 200)
         directory = f.path / "worker"
         directory.mkdir()
-        cmd = "echo run >> executions; for i in $(seq 1 80); do test -e release && exit 0; sleep .1; done; exit 1"
+        cmd = 'test -z "$PINGHUB_SECRET_LAB_KEY$PINGHUB_ADMIN_PASSWORD" || exit 2; ' + "echo run >> executions; for i in $(seq 1 80); do test -e release && exit 0; sleep .1; done; exit 1"
         doc = {"source": {"kind": "path", "path": str(directory)}, "triggers": ["manual"],
                "workflows": [{"name": "deploy", "jobs": [{"name": "job", "steps": [{"run": {"command": cmd}}]}]}]}
         self.assertEqual(f.request("pipelines/claim", {"yaml": json.dumps(doc)}, "PUT")[0], 200)

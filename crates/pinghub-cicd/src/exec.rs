@@ -254,6 +254,14 @@ async fn run_shell(hub: &crate::Hub, launch: &Launch, dir: &Path, command: &str,
 async fn run_process(
     hub: &crate::Hub, launch: &Launch, command: &mut Command, title: &str,
 ) -> Result<std::process::ExitStatus, String> {
+    // Git and build steps must not inherit daemon or deployment secrets.
+    for (key, _) in std::env::vars_os() {
+        let upper = key.to_string_lossy().to_ascii_uppercase();
+        if upper.starts_with("PINGHUB_SECRET_") || upper.starts_with("PH_SECRET_")
+            || matches!(upper.as_str(), "PINGHUB_ADMIN_PASSWORD" | "PINGHUB_PUBLISH_TOKEN" | "PINGHUB_DEPLOYMENT_MONGODB_URI") {
+            command.env_remove(key);
+        }
+    }
     command.kill_on_drop(true);
     #[cfg(unix)]
     {

@@ -220,6 +220,12 @@ impl Supervisor {
         self.lock().budget = Some(budget);
     }
 
+    /// The deployment inventory never needs process environment or logs.
+    pub fn process_projects(&self) -> Vec<(String, usize)> {
+        self.lock().catalog.projects.iter().filter(|(_, p)| !p.services.is_empty())
+            .map(|(name, p)| (name.clone(), p.services.len())).collect()
+    }
+
     pub fn list(&self) -> Vec<ProjectView> {
         let state = self.lock();
         let mut projects = Vec::new();
@@ -307,6 +313,26 @@ impl Supervisor {
             }
         }
         Some(result)
+    }
+
+    /// A template may add services, but cannot take over existing names.
+    pub fn register_template(&self, name: &str, prepared: crate::Prepared) -> Result<(), String> {
+        validate_name(name)?;
+        let mut state = self.lock();
+        let mut next = state.catalog.clone();
+        let project = next.projects.entry(name.to_string()).or_default();
+        if project.description.is_empty() { project.description = prepared.summary; }
+        for (service, spec) in prepared.services {
+            validate_name(&service)?;
+            spec.validate()?;
+            if spec.desired != Desired::Stopped || project.services.insert(service.clone(), spec).is_some() {
+                return Err(format!("Cannot register {service}. Choose a new project or edit the existing process."));
+            }
+        }
+        save_catalog(&self.inner.root, &next)?;
+        state.catalog = next;
+        self.inner.notify.notify_one();
+        Ok(())
     }
 
     pub fn upsert_project(&self, name: &str, description: &str) -> Result<(), String> {
@@ -739,7 +765,6 @@ fn apply_action(
             spec.validate()?;
         }
         if matches!(action, "start" | "restart" | "reload" | "scale") {
-            crate::templates::prepare_for_start(spec)?;
             spec.desired = Desired::Online;
         }
         if action == "stop" {
@@ -1248,7 +1273,15 @@ async fn launch(spec: &ServiceSpec, _root: &Path, id: &InstanceId, pm_id: u64) -
     if !spec.cwd.trim().is_empty() {
         cmd.current_dir(&spec.cwd);
     }
-    cmd.env_remove("PINGHUB_ADMIN_PASSWORD");
+    // Deployment secrets belong to the approved target, never to every
+    // process launched by the daemon.
+    for (key, _) in std::env::vars_os() {
+        let upper = key.to_string_lossy().to_ascii_uppercase();
+        if upper.starts_with("PINGHUB_SECRET_") || upper.starts_with("PH_SECRET_")
+            || matches!(upper.as_str(), "PINGHUB_ADMIN_PASSWORD" | "PINGHUB_PUBLISH_TOKEN" | "PINGHUB_DEPLOYMENT_MONGODB_URI") {
+            cmd.env_remove(key);
+        }
+    }
     for key in &spec.filter_env {
         cmd.env_remove(key);
     }
@@ -1270,25 +1303,6 @@ async fn launch(spec: &ServiceSpec, _root: &Path, id: &InstanceId, pm_id: u64) -
     if !spec.increment_var.trim().is_empty() {
         cmd.env(&spec.increment_var, id.instance.to_string());
     }
-    cmd.spawn().map_err(|error| format!("spawn {program}: {error}"))
-}
-
-pub(crate) fn spawn_for_probe(spec: &ServiceSpec) -> Result<std::process::Child, String> {
-    let (program, args) = command_line(spec);
-    let mut cmd = std::process::Command::new(&program);
-    cmd.args(&args)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::piped());
-    if !spec.cwd.trim().is_empty() {
-        cmd.current_dir(&spec.cwd);
-    }
-    cmd.env_remove("PINGHUB_ADMIN_PASSWORD");
-    for (key, value) in &spec.env {
-        cmd.env(key, value);
-    }
-    cmd.env("PINGHUB_INSTANCE", "0");
-    cmd.env("NODE_APP_INSTANCE", "0");
     cmd.spawn().map_err(|error| format!("spawn {program}: {error}"))
 }
 

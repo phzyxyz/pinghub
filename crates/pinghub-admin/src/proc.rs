@@ -39,20 +39,14 @@ async fn apply_template(State(state): State<Arc<Admin>>, Path(name): Path<String
         Ok(prepared) => prepared,
         Err(error) => return fail(error),
     };
-    let description = state.supervisor.list().into_iter().find(|project| project.name == name).map(|project| project.description).filter(|text| !text.is_empty()).unwrap_or(prepared.summary);
-    if let Err(error) = state.supervisor.upsert_project(&name, &description) {
-        return fail(error);
+    let saved: Vec<_> = prepared.services.iter().filter(|(id, _)| id == "web" || body.include.contains(id))
+        .map(|(id, spec)| json!({"name": id, "script": spec.script, "args": spec.args, "cwd": spec.cwd})).collect();
+    let mut prepared = prepared;
+    prepared.services.retain(|(id, _)| id == "web" || body.include.contains(id));
+    if body.preview {
+        return Json(json!({ "services": saved })).into_response();
     }
-    let mut saved = Vec::new();
-    for (service, spec) in prepared.services {
-        let script = spec.script.clone();
-        let args = spec.args.clone();
-        let cwd = spec.cwd.clone();
-        if let Err(error) = state.supervisor.upsert_service(&name, &service, spec) {
-            return fail(error);
-        }
-        saved.push(json!({ "name": service, "script": script, "args": args, "cwd": cwd }));
-    }
+    if let Err(error) = state.supervisor.register_template(&name, prepared) { return fail(error); }
     Json(json!({ "services": saved })).into_response()
 }
 
@@ -151,6 +145,10 @@ struct ProjectBody {
 struct TemplateBody {
     id: String,
     directory: String,
+    #[serde(default)]
+    preview: bool,
+    #[serde(default)]
+    include: Vec<String>,
 }
 
 #[derive(Deserialize)]

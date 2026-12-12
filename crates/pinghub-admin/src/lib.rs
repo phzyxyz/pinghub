@@ -284,6 +284,8 @@ fn router(state: Arc<Admin>) -> Router {
         .fallback(assets)
         .layer(DefaultBodyLimit::max(64 * 1024 * 1024))
         .layer(middleware::from_fn_with_state(state.clone(), require_session))
+        // These two endpoints authenticate their own resource-specific key.
+        .route("/api/releases/{kind}/{name}", get(deployment::publish::release).post(deployment::publish::release))
         .with_state(state)
 }
 
