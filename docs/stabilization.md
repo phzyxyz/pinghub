@@ -2,6 +2,8 @@
 
 Baseline cd5b5fb. Freeze product scope until the candidate has passed its checks. Keep the proxy usable with every optional integration off. Hold publishing and live cutovers for an explicit release decision.
 
+See the [Mac and Ubuntu validation report](stabilization-validation.md) for the final revision, corrections, measured limits and remaining release decisions.
+
 ## Work in dependency order
 
 1. **Make configuration changes safe.** Resolve one file path across boot, save, restore and handoff. Check the revision under the write lock, including across restarts. Refresh editors when opened and preserve dirty drafts. Preview all affected sections including secrets by name only. Reject live changes to startup-only state and unsafe conversions. Check same-tab Sites → Config, concurrent writes, history and invalid listeners.

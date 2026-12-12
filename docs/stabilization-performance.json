@@ -1,0 +1,360 @@
+{
+  "build": "1df5a3c411e8c53f36a0469ea16ead9001ea38cd",
+  "units": {"latency": "ms", "cpu": "one core = 100%", "rssKiBmax": "KiB", "diskDelta": "bytes"},
+  "notes": "See stabilization-validation.md for profiles, controller errors and interpretation. Excludes the rejected plaintext-port TLS fixture.",
+  "mac": {
+    "rc2": [
+      {"mode": "closed", "n": 60000, "offered": 60000, "shed": 0, "errors": 0, "p50Ms": 0.8, "p95Ms": 1.3, "p99Ms": 1.65, "scheduledP99Ms": 6.95, "errorTypes": {}, "cpu": 32.13, "rssKiBmax": 32336.0, "diskDelta": 0, "origin": {"count": 60000, "done": 60000, "disconnected": 0}, "overview": 0},
+      {"mode": "hidden", "n": 60000, "offered": 60000, "shed": 0, "errors": 0, "p50Ms": 0.8, "p95Ms": 1.2, "p99Ms": 1.45, "scheduledP99Ms": 6.7, "errorTypes": {}, "cpu": 32.27, "rssKiBmax": 33856.0, "diskDelta": 0, "origin": {"count": 60000, "done": 60000, "disconnected": 0}, "overview": 0},
+      {"mode": "visible", "n": 60000, "offered": 60000, "shed": 0, "errors": 0, "p50Ms": 0.65, "p95Ms": 1.2, "p99Ms": 1.45, "scheduledP99Ms": 6.65, "errorTypes": {}, "cpu": 27.77, "rssKiBmax": 33600.0, "diskDelta": 0, "origin": {"count": 60000, "done": 60000, "disconnected": 0}, "overview": 13},
+      {"mode": "visible", "n": 60000, "offered": 60000, "shed": 0, "errors": 0, "p50Ms": 0.55, "p95Ms": 1.15, "p99Ms": 1.35, "scheduledP99Ms": 6.55, "errorTypes": {}, "cpu": 26.29, "rssKiBmax": 32944.0, "diskDelta": 0, "origin": {"count": 60000, "done": 60000, "disconnected": 0}, "overview": 13},
+      {"mode": "closed", "n": 60000, "offered": 60000, "shed": 0, "errors": 0, "p50Ms": 0.8, "p95Ms": 1.2, "p99Ms": 1.45, "scheduledP99Ms": 6.7, "errorTypes": {}, "cpu": 34.11, "rssKiBmax": 33888.0, "diskDelta": 0, "origin": {"count": 60000, "done": 60000, "disconnected": 0}, "overview": 0},
+      {"mode": "hidden", "n": 60000, "offered": 60000, "shed": 0, "errors": 0, "p50Ms": 0.5, "p95Ms": 1.15, "p99Ms": 1.35, "scheduledP99Ms": 6.6, "errorTypes": {}, "cpu": 24.65, "rssKiBmax": 33744.0, "diskDelta": 0, "origin": {"count": 60000, "done": 60000, "disconnected": 0}, "overview": 0},
+      {"mode": "hidden", "n": 60000, "offered": 60000, "shed": 0, "errors": 0, "p50Ms": 0.5, "p95Ms": 1.15, "p99Ms": 1.3, "scheduledP99Ms": 6.55, "errorTypes": {}, "cpu": 24.66, "rssKiBmax": 32992.0, "diskDelta": 0, "origin": {"count": 60000, "done": 60000, "disconnected": 0}, "overview": 0},
+      {"mode": "visible", "n": 60000, "offered": 60000, "shed": 0, "errors": 0, "p50Ms": 0.8, "p95Ms": 1.2, "p99Ms": 1.5, "scheduledP99Ms": 6.7, "errorTypes": {}, "cpu": 32.84, "rssKiBmax": 34960.0, "diskDelta": 0, "origin": {"count": 60000, "done": 60000, "disconnected": 0}, "overview": 13},
+      {"mode": "closed", "n": 60000, "offered": 60000, "shed": 0, "errors": 132, "p50Ms": 0.75, "p95Ms": 1.3, "p99Ms": 3.6, "scheduledP99Ms": 14.3, "errorTypes": {"ECONNRESET/0": 132}, "cpu": 29.04, "rssKiBmax": 37712.0, "diskDelta": 0, "origin": {"count": 59868, "done": 59868, "disconnected": 0}, "overview": 0}
+    ],
+    "console": [
+      {"mode": "closed", "n": 60000, "offered": 60000, "shed": 0, "errors": 0, "p50Ms": 0.8, "p95Ms": 1.2, "p99Ms": 1.5, "scheduledP99Ms": 6.7, "errorTypes": {}, "cpu": 33.38, "rssKiBmax": 33088.0, "diskDelta": 0, "origin": {"count": 60000, "done": 60000, "disconnected": 0}, "overview": 0},
+      {"mode": "hidden", "n": 60000, "offered": 60000, "shed": 0, "errors": 0, "p50Ms": 0.8, "p95Ms": 1.2, "p99Ms": 1.45, "scheduledP99Ms": 6.7, "errorTypes": {}, "cpu": 33.95, "rssKiBmax": 36768.0, "diskDelta": 0, "origin": {"count": 60000, "done": 60000, "disconnected": 0}, "overview": 0},
+      {"mode": "visible", "n": 60000, "offered": 60000, "shed": 0, "errors": 0, "p50Ms": 0.8, "p95Ms": 1.2, "p99Ms": 1.5, "scheduledP99Ms": 6.65, "errorTypes": {}, "cpu": 34.3, "rssKiBmax": 36848.0, "diskDelta": 0, "origin": {"count": 60000, "done": 60000, "disconnected": 0}, "overview": 13},
+      {"mode": "visible", "n": 60000, "offered": 60000, "shed": 0, "errors": 0, "p50Ms": 0.85, "p95Ms": 1.25, "p99Ms": 1.5, "scheduledP99Ms": 6.7, "errorTypes": {}, "cpu": 36.71, "rssKiBmax": 37024.0, "diskDelta": 0, "origin": {"count": 60000, "done": 60000, "disconnected": 0}, "overview": 13},
+      {"mode": "closed", "n": 60000, "offered": 60000, "shed": 0, "errors": 0, "p50Ms": 0.85, "p95Ms": 1.25, "p99Ms": 1.5, "scheduledP99Ms": 6.65, "errorTypes": {}, "cpu": 37.14, "rssKiBmax": 37472.0, "diskDelta": 0, "origin": {"count": 60000, "done": 60000, "disconnected": 0}, "overview": 0},
+      {"mode": "hidden", "n": 60000, "offered": 60000, "shed": 0, "errors": 0, "p50Ms": 0.85, "p95Ms": 1.2, "p99Ms": 1.45, "scheduledP99Ms": 6.7, "errorTypes": {}, "cpu": 36.99, "rssKiBmax": 37312.0, "diskDelta": 0, "origin": {"count": 60000, "done": 60000, "disconnected": 0}, "overview": 0},
+      {"mode": "hidden", "n": 60000, "offered": 60000, "shed": 0, "errors": 0, "p50Ms": 0.85, "p95Ms": 1.2, "p99Ms": 1.45, "scheduledP99Ms": 6.65, "errorTypes": {}, "cpu": 36.45, "rssKiBmax": 34272.0, "diskDelta": 0, "origin": {"count": 60000, "done": 60000, "disconnected": 0}, "overview": 0},
+      {"mode": "visible", "n": 60000, "offered": 60000, "shed": 0, "errors": 0, "p50Ms": 0.8, "p95Ms": 1.25, "p99Ms": 1.5, "scheduledP99Ms": 6.7, "errorTypes": {}, "cpu": 33.94, "rssKiBmax": 34304.0, "diskDelta": 0, "origin": {"count": 60000, "done": 60000, "disconnected": 0}, "overview": 13},
+      {"mode": "closed", "n": 60000, "offered": 60000, "shed": 0, "errors": 0, "p50Ms": 0.8, "p95Ms": 1.2, "p99Ms": 1.45, "scheduledP99Ms": 6.65, "errorTypes": {}, "cpu": 33.56, "rssKiBmax": 34960.0, "diskDelta": 0, "origin": {"count": 60000, "done": 60000, "disconnected": 0}, "overview": 0}
+    ],
+    "mixed": [
+      {"mode": "mixed", "n": 450000, "offered": 450000, "shed": 0, "errors": 0, "p50Ms": 0.85, "p95Ms": 1.2, "p99Ms": 1.5, "scheduledP99Ms": 6.6, "errorTypes": {}, "peak": 18, "maxDelay": 9.61662433333333, "cpu": 37.18, "rssKiBmax": 40224.0, "diskDelta": 0, "origin": {"count": 450000, "done": 450000, "disconnected": 0}},
+      {"mode": "mixed", "n": 450000, "offered": 450000, "shed": 0, "errors": 0, "p50Ms": 0.8, "p95Ms": 1.2, "p99Ms": 1.4, "scheduledP99Ms": 6.55, "errorTypes": {}, "peak": 20, "maxDelay": 11.343542000002344, "cpu": 35.51, "rssKiBmax": 34688.0, "diskDelta": 0, "origin": {"count": 450000, "done": 450000, "disconnected": 0}},
+      {"mode": "mixed", "n": 450000, "offered": 450000, "shed": 0, "errors": 0, "p50Ms": 0.85, "p95Ms": 1.2, "p99Ms": 1.45, "scheduledP99Ms": 6.6, "errorTypes": {}, "peak": 27, "maxDelay": 16.779749666631687, "cpu": 38.32, "rssKiBmax": 34304.0, "diskDelta": 0, "origin": {"count": 450000, "done": 450000, "disconnected": 0}},
+      {"mode": "mixed", "n": 450000, "offered": 450000, "shed": 0, "errors": 0, "p50Ms": 0.85, "p95Ms": 1.2, "p99Ms": 1.4, "scheduledP99Ms": 6.6, "errorTypes": {}, "peak": 50, "maxDelay": 28.001332999992883, "cpu": 38.48, "rssKiBmax": 36560.0, "diskDelta": 0, "origin": {"count": 450000, "done": 450000, "disconnected": 0}},
+      {"mode": "mixed", "n": 450000, "offered": 450000, "shed": 0, "errors": 0, "p50Ms": 0.85, "p95Ms": 1.2, "p99Ms": 1.45, "scheduledP99Ms": 6.6, "errorTypes": {}, "peak": 20, "maxDelay": 10.575708333333328, "cpu": 38.72, "rssKiBmax": 35632.0, "diskDelta": 0, "origin": {"count": 450000, "done": 450000, "disconnected": 0}},
+      {"mode": "mixed", "n": 450000, "offered": 450000, "shed": 0, "errors": 0, "p50Ms": 0.85, "p95Ms": 1.2, "p99Ms": 1.4, "scheduledP99Ms": 6.6, "errorTypes": {}, "peak": 19, "maxDelay": 10.08829133333333, "cpu": 38.52, "rssKiBmax": 34288.0, "diskDelta": 0, "origin": {"count": 450000, "done": 450000, "disconnected": 0}},
+      {"mode": "mixed", "n": 450000, "offered": 450000, "shed": 0, "errors": 0, "p50Ms": 0.85, "p95Ms": 1.2, "p99Ms": 1.45, "scheduledP99Ms": 6.6, "errorTypes": {}, "peak": 21, "maxDelay": 11.061375333330943, "cpu": 38.07, "rssKiBmax": 33680.0, "diskDelta": 0, "origin": {"count": 450000, "done": 450000, "disconnected": 0}},
+      {"mode": "mixed", "n": 450000, "offered": 450000, "shed": 0, "errors": 0, "p50Ms": 0.85, "p95Ms": 1.2, "p99Ms": 1.45, "scheduledP99Ms": 6.65, "errorTypes": {}, "peak": 35, "maxDelay": 17.70741633333091, "cpu": 38.86, "rssKiBmax": 35856.0, "diskDelta": 0, "origin": {"count": 450000, "done": 450000, "disconnected": 0}},
+      {"mode": "mixed", "n": 450000, "offered": 450000, "shed": 0, "errors": 0, "p50Ms": 0.85, "p95Ms": 1.2, "p99Ms": 1.4, "scheduledP99Ms": 6.6, "errorTypes": {}, "peak": 29, "maxDelay": 15.712708333332557, "cpu": 37.99, "rssKiBmax": 34912.0, "diskDelta": 0, "origin": {"count": 450000, "done": 450000, "disconnected": 0}},
+      {"mode": "mixed", "n": 450000, "offered": 450000, "shed": 0, "errors": 0, "p50Ms": 0.85, "p95Ms": 1.2, "p99Ms": 1.4, "scheduledP99Ms": 6.6, "errorTypes": {}, "peak": 33, "maxDelay": 21.514584000004106, "cpu": 38.46, "rssKiBmax": 35584.0, "diskDelta": 0, "origin": {"count": 450000, "done": 450000, "disconnected": 0}},
+      {"mode": "mixed", "n": 449990, "offered": 450000, "shed": 10, "errors": 131, "p50Ms": 0.85, "p95Ms": 1.2, "p99Ms": 1.55, "scheduledP99Ms": 6.7, "errorTypes": {"ECONNRESET/0": 131}, "peak": 128, "maxDelay": 91.1815006666584, "cpu": 38.34, "rssKiBmax": 39392.0, "diskDelta": 0, "origin": {"count": 449859, "done": 449859, "disconnected": 0}},
+      {"mode": "mixed", "n": 450000, "offered": 450000, "shed": 0, "errors": 0, "p50Ms": 0.85, "p95Ms": 1.2, "p99Ms": 1.45, "scheduledP99Ms": 6.65, "errorTypes": {}, "peak": 50, "maxDelay": 27.746999333332496, "cpu": 38.58, "rssKiBmax": 40144.0, "diskDelta": 0, "origin": {"count": 450000, "done": 450000, "disconnected": 0}}
+    ],
+    "activity": [
+      {"mode": "plain", "n": 30000, "offered": 30000, "shed": 0, "errors": 0, "p50Ms": 0.85, "p95Ms": 1.25, "p99Ms": 1.45, "scheduledP99Ms": 6.65, "errorTypes": {}, "peak": 13, "maxDelay": 9.244542333333332, "diskDelta": 0, "rssKiBmax": 35440.0, "cpu": 37.54, "origin": {"received": 30000, "complete": 30000, "disconnected": 0}},
+      {"mode": "tls", "n": 30000, "offered": 30000, "shed": 0, "errors": 0, "p50Ms": 0.95, "p95Ms": 1.45, "p99Ms": 1.75, "scheduledP99Ms": 7.05, "errorTypes": {}, "peak": 48, "maxDelay": 18.093333333333334, "diskDelta": 0, "rssKiBmax": 42864.0, "cpu": 35.08, "origin": {"received": 30000, "complete": 30000, "disconnected": 0}},
+      {"mode": "h2", "n": 30000, "offered": 30000, "shed": 0, "errors": 0, "p50Ms": 0.9, "p95Ms": 1.45, "p99Ms": 1.7, "scheduledP99Ms": 7.1, "errorTypes": {}, "peak": 21, "maxDelay": 9.018125333333955, "diskDelta": 0, "rssKiBmax": 37568.0, "cpu": 34.28, "origin": {"received": 30000, "complete": 30000, "disconnected": 0}},
+      {"mode": "ci", "n": 30000, "offered": 30000, "shed": 0, "errors": 0, "p50Ms": 0.75, "p95Ms": 1.2, "p99Ms": 1.45, "scheduledP99Ms": 6.65, "errorTypes": {}, "peak": 13, "maxDelay": 9.25020833333333, "job": {"outcome": "five rustc builds and result verified", "seconds": 1.597, "endedUnderLoad": true}, "diskDelta": 467193, "rssKiBmax": 39312.0, "cpu": 32.69, "origin": {"received": 30000, "complete": 30000, "disconnected": 0}},
+      {"mode": "logs", "n": 54000, "offered": 54000, "shed": 0, "errors": 0, "p50Ms": 0.85, "p95Ms": 1.25, "p99Ms": 1.5, "scheduledP99Ms": 6.65, "errorTypes": {}, "peak": 17, "maxDelay": 10.362291333333335, "diskDelta": 14585400, "rssKiBmax": 40496.0, "cpu": 44.55, "origin": {"received": 54000, "complete": 54000, "disconnected": 0}, "logFiles": 2, "recordedLines": 54000}
+    ],
+    "replay": [
+      {"mode": "jitter", "n": 30000, "offered": 30000, "shed": 0, "errors": 57, "p50Ms": 0.75, "p95Ms": 1.3, "p99Ms": 1.9, "scheduledP99Ms": 6.8, "errorTypes": {"ECONNRESET/0": 57}, "peak": 121, "maxDelay": 74.20437466666681, "sockets": 128, "diskDelta": 0, "rssKiBmax": 40208.0, "cpu": 30.97, "origin": {"received": 29943, "complete": 29943, "disconnected": 0}, "protectionDelta": {"connections_per_ip": 57}},
+      {"mode": "queued", "n": 30000, "offered": 30000, "shed": 0, "errors": 0, "p50Ms": 0.8, "p95Ms": 1.35, "p99Ms": 2.05, "scheduledP99Ms": 6.9, "errorTypes": {}, "peak": 116, "maxDelay": 76.59187533333306, "sockets": 48, "diskDelta": 0, "rssKiBmax": 41056.0, "cpu": 30.52, "origin": {"received": 30000, "complete": 30000, "disconnected": 0}, "protectionDelta": {}},
+      {"mode": "steady", "n": 30000, "offered": 30000, "shed": 0, "errors": 0, "p50Ms": 0.75, "p95Ms": 1.3, "p99Ms": 1.9, "scheduledP99Ms": 6.75, "errorTypes": {}, "peak": 21, "maxDelay": 9.380499666666664, "sockets": 48, "diskDelta": 0, "rssKiBmax": 38032.0, "cpu": 29.26, "origin": {"received": 30000, "complete": 30000, "disconnected": 0}, "protectionDelta": {}}
+    ],
+    "activity2": [
+      {"mode": "tlspool", "n": 30000, "offered": 30000, "shed": 0, "errors": 0, "p50Ms": 0.85, "p95Ms": 1.5, "p99Ms": 2, "scheduledP99Ms": 6.8, "errorTypes": {}, "peak": 46, "maxDelay": 15.053875000000001, "sockets": 48, "diskDelta": 0, "rssKiBmax": 38144.0, "cpu": 31.61, "origin": {"received": 30000, "complete": 30000, "disconnected": 0}, "protectionDelta": {}}
+    ],
+    "bounded": [
+      {"mode": "mixed", "n": 450000, "offered": 450000, "shed": 0, "errors": 0, "maxPending": 128, "maxSockets": 48, "peakPending": 108, "maxDispatchDelayMs": 35.506750000000466, "p50Ms": 0.75, "p95Ms": 1.3, "p99Ms": 2.1, "scheduledP99Ms": 6.8, "errorTypes": {}, "cpu": 31.2, "rssKiBmax": 34432.0, "diskDelta": 0, "origin": {"count": 450000, "done": 450000, "disconnected": 0}, "cumulativeProtections": {}}
+    ],
+    "sampledRanges": [
+      {"fd": [84, 171], "tcp": [27, 114], "established": [23, 110], "listeners": [4, 4]}
+    ],
+    "counterChanges": [
+      {"elapsed": 423.73, "totals": {}, "series": 19},
+      {"elapsed": 3215.31, "totals": {"connections_per_ip": 131}, "series": 19},
+      {"elapsed": 3605.64, "totals": {"connections_per_ip": 131}, "series": 19}
+    ]
+  },
+  "ubuntu": {
+    "console": [
+      {"mode": "closed", "n": 60000, "offered": 60000, "shed": 0, "errors": 0, "p50Ms": 1.9, "p95Ms": 2.5, "p99Ms": 2.8, "scheduledP99Ms": 7.8, "errorTypes": {}, "cpu": 85.81, "rssKiBmax": 33932.0, "diskDelta": 0, "origin": {"count": 60000, "done": 60000, "disconnected": 0}, "overview": 0},
+      {"mode": "hidden", "n": 60000, "offered": 60000, "shed": 0, "errors": 0, "p50Ms": 1.9, "p95Ms": 2.5, "p99Ms": 2.8, "scheduledP99Ms": 7.8, "errorTypes": {}, "cpu": 83.18, "rssKiBmax": 41156.0, "diskDelta": 0, "origin": {"count": 60000, "done": 60000, "disconnected": 0}, "overview": 0},
+      {"mode": "visible", "n": 60000, "offered": 60000, "shed": 0, "errors": 0, "p50Ms": 1.9, "p95Ms": 2.55, "p99Ms": 2.85, "scheduledP99Ms": 8.15, "errorTypes": {}, "cpu": 81.79, "rssKiBmax": 42720.0, "diskDelta": 0, "origin": {"count": 60000, "done": 60000, "disconnected": 0}, "overview": 13},
+      {"mode": "visible", "n": 60000, "offered": 60000, "shed": 0, "errors": 0, "p50Ms": 1.9, "p95Ms": 2.5, "p99Ms": 2.8, "scheduledP99Ms": 7.95, "errorTypes": {}, "cpu": 85.24, "rssKiBmax": 43864.0, "diskDelta": 0, "origin": {"count": 60000, "done": 60000, "disconnected": 0}, "overview": 13},
+      {"mode": "closed", "n": 60000, "offered": 60000, "shed": 0, "errors": 0, "p50Ms": 1.9, "p95Ms": 2.45, "p99Ms": 2.75, "scheduledP99Ms": 7.75, "errorTypes": {}, "cpu": 83.05, "rssKiBmax": 44696.0, "diskDelta": 0, "origin": {"count": 60000, "done": 60000, "disconnected": 0}, "overview": 0},
+      {"mode": "hidden", "n": 60000, "offered": 60000, "shed": 0, "errors": 0, "p50Ms": 1.9, "p95Ms": 2.5, "p99Ms": 2.8, "scheduledP99Ms": 7.8, "errorTypes": {}, "cpu": 82.66, "rssKiBmax": 45420.0, "diskDelta": 0, "origin": {"count": 60000, "done": 60000, "disconnected": 0}, "overview": 0},
+      {"mode": "hidden", "n": 60000, "offered": 60000, "shed": 0, "errors": 0, "p50Ms": 1.9, "p95Ms": 2.5, "p99Ms": 2.8, "scheduledP99Ms": 7.8, "errorTypes": {}, "cpu": 84.85, "rssKiBmax": 45704.0, "diskDelta": 0, "origin": {"count": 60000, "done": 60000, "disconnected": 0}, "overview": 0},
+      {"mode": "visible", "n": 60000, "offered": 60000, "shed": 0, "errors": 0, "p50Ms": 1.9, "p95Ms": 2.5, "p99Ms": 2.8, "scheduledP99Ms": 8, "errorTypes": {}, "cpu": 82.02, "rssKiBmax": 45716.0, "diskDelta": 0, "origin": {"count": 60000, "done": 60000, "disconnected": 0}, "overview": 13},
+      {"mode": "closed", "n": 60000, "offered": 60000, "shed": 0, "errors": 0, "p50Ms": 1.9, "p95Ms": 2.55, "p99Ms": 2.85, "scheduledP99Ms": 8.15, "errorTypes": {}, "cpu": 82.83, "rssKiBmax": 45968.0, "diskDelta": 0, "origin": {"count": 60000, "done": 60000, "disconnected": 0}, "overview": 0}
+    ],
+    "mixed": [
+      {"mode": "mixed", "n": 450000, "offered": 450000, "shed": 0, "errors": 0, "p50Ms": 1.9, "p95Ms": 2.45, "p99Ms": 2.75, "scheduledP99Ms": 7.8, "errorTypes": {}, "peak": 27, "maxDelay": 10.280242000008002, "cpu": 86.47, "rssKiBmax": 41608.0, "diskDelta": 0, "origin": {"count": 450000, "done": 450000, "disconnected": 0}},
+      {"mode": "mixed", "n": 450000, "offered": 450000, "shed": 0, "errors": 0, "p50Ms": 1.9, "p95Ms": 2.45, "p99Ms": 2.75, "scheduledP99Ms": 7.85, "errorTypes": {}, "peak": 17, "maxDelay": 10.331612, "cpu": 85.33, "rssKiBmax": 43624.0, "diskDelta": 0, "origin": {"count": 450000, "done": 450000, "disconnected": 0}},
+      {"mode": "mixed", "n": 450000, "offered": 450000, "shed": 0, "errors": 0, "p50Ms": 1.85, "p95Ms": 2.45, "p99Ms": 2.75, "scheduledP99Ms": 7.85, "errorTypes": {}, "peak": 24, "maxDelay": 10.609777000000001, "cpu": 82.34, "rssKiBmax": 43976.0, "diskDelta": 0, "origin": {"count": 450000, "done": 450000, "disconnected": 0}},
+      {"mode": "mixed", "n": 450000, "offered": 450000, "shed": 0, "errors": 0, "p50Ms": 1.9, "p95Ms": 2.45, "p99Ms": 2.75, "scheduledP99Ms": 7.85, "errorTypes": {}, "peak": 18, "maxDelay": 10.128750000000004, "cpu": 86.05, "rssKiBmax": 43972.0, "diskDelta": 0, "origin": {"count": 450000, "done": 450000, "disconnected": 0}},
+      {"mode": "mixed", "n": 450000, "offered": 450000, "shed": 0, "errors": 0, "p50Ms": 1.9, "p95Ms": 2.45, "p99Ms": 2.75, "scheduledP99Ms": 7.7, "errorTypes": {}, "peak": 21, "maxDelay": 10.941290000000002, "cpu": 85.77, "rssKiBmax": 44412.0, "diskDelta": 0, "origin": {"count": 450000, "done": 450000, "disconnected": 0}},
+      {"mode": "mixed", "n": 450000, "offered": 450000, "shed": 0, "errors": 0, "p50Ms": 1.9, "p95Ms": 2.45, "p99Ms": 2.7, "scheduledP99Ms": 7.7, "errorTypes": {}, "peak": 16, "maxDelay": 10.049441999999999, "cpu": 85.95, "rssKiBmax": 44632.0, "diskDelta": 0, "origin": {"count": 450000, "done": 450000, "disconnected": 0}},
+      {"mode": "mixed", "n": 450000, "offered": 450000, "shed": 0, "errors": 0, "p50Ms": 1.9, "p95Ms": 2.45, "p99Ms": 2.75, "scheduledP99Ms": 7.65, "errorTypes": {}, "peak": 23, "maxDelay": 10.636446, "cpu": 85.85, "rssKiBmax": 44404.0, "diskDelta": 0, "origin": {"count": 450000, "done": 450000, "disconnected": 0}},
+      {"mode": "mixed", "n": 450000, "offered": 450000, "shed": 0, "errors": 0, "p50Ms": 1.9, "p95Ms": 2.5, "p99Ms": 2.8, "scheduledP99Ms": 8.05, "errorTypes": {}, "peak": 17, "maxDelay": 11.109355999999998, "cpu": 86.14, "rssKiBmax": 44208.0, "diskDelta": 0, "origin": {"count": 450000, "done": 450000, "disconnected": 0}},
+      {"mode": "mixed", "n": 450000, "offered": 450000, "shed": 0, "errors": 0, "p50Ms": 1.9, "p95Ms": 2.45, "p99Ms": 2.75, "scheduledP99Ms": 7.85, "errorTypes": {}, "peak": 22, "maxDelay": 11.966830000000002, "cpu": 85.82, "rssKiBmax": 44512.0, "diskDelta": 0, "origin": {"count": 450000, "done": 450000, "disconnected": 0}},
+      {"mode": "mixed", "n": 450000, "offered": 450000, "shed": 0, "errors": 0, "p50Ms": 1.9, "p95Ms": 2.45, "p99Ms": 2.75, "scheduledP99Ms": 7.9, "errorTypes": {}, "peak": 21, "maxDelay": 10.635110999999995, "cpu": 86.03, "rssKiBmax": 44448.0, "diskDelta": 0, "origin": {"count": 450000, "done": 450000, "disconnected": 0}},
+      {"mode": "mixed", "n": 450000, "offered": 450000, "shed": 0, "errors": 0, "p50Ms": 1.9, "p95Ms": 2.45, "p99Ms": 2.75, "scheduledP99Ms": 7.85, "errorTypes": {}, "peak": 22, "maxDelay": 11.028145000000002, "cpu": 86.36, "rssKiBmax": 44364.0, "diskDelta": 0, "origin": {"count": 450000, "done": 450000, "disconnected": 0}},
+      {"mode": "mixed", "n": 450000, "offered": 450000, "shed": 0, "errors": 0, "p50Ms": 1.9, "p95Ms": 2.45, "p99Ms": 2.75, "scheduledP99Ms": 7.85, "errorTypes": {}, "peak": 20, "maxDelay": 10.568304999999995, "cpu": 85.01, "rssKiBmax": 44164.0, "diskDelta": 0, "origin": {"count": 450000, "done": 450000, "disconnected": 0}}
+    ],
+    "activity": [
+      {"mode": "plain", "n": 30000, "offered": 30000, "shed": 0, "errors": 0, "p50Ms": 1.9, "p95Ms": 2.55, "p99Ms": 2.85, "scheduledP99Ms": 7.85, "errorTypes": {}, "peak": 25, "maxDelay": 11.370305000000002, "diskDelta": 0, "rssKiBmax": 35080.0, "cpu": 81.55, "origin": {"received": 30000, "complete": 30000, "disconnected": 0}},
+      {"mode": "tls", "n": 30000, "offered": 30000, "shed": 0, "errors": 33, "p50Ms": 2.1, "p95Ms": 2.9, "p99Ms": 3.3, "scheduledP99Ms": 8.45, "errorTypes": {"ECONNRESET/0": 33}, "peak": 97, "maxDelay": 27.678591666666655, "diskDelta": 0, "rssKiBmax": 42804.0, "cpu": 77.84, "origin": {"received": 29967, "complete": 29967, "disconnected": 0}},
+      {"mode": "h2", "n": 30000, "offered": 30000, "shed": 0, "errors": 0, "p50Ms": 2.1, "p95Ms": 2.85, "p99Ms": 3.3, "scheduledP99Ms": 8.65, "errorTypes": {}, "peak": 29, "maxDelay": 14.211903333332884, "diskDelta": 0, "rssKiBmax": 43620.0, "cpu": 74.61, "origin": {"received": 30000, "complete": 30000, "disconnected": 0}},
+      {"mode": "ci", "n": 30000, "offered": 30000, "shed": 0, "errors": 0, "p50Ms": 1.9, "p95Ms": 2.5, "p99Ms": 2.85, "scheduledP99Ms": 7.8, "errorTypes": {}, "peak": 15, "maxDelay": 10.345593999999998, "job": {"outcome": "five rustc builds and result verified", "seconds": 0.483, "endedUnderLoad": true}, "diskDelta": 4355329, "rssKiBmax": 45640.0, "cpu": 81.57, "origin": {"received": 30000, "complete": 30000, "disconnected": 0}},
+      {"mode": "logs", "n": 54000, "offered": 54000, "shed": 0, "errors": 0, "p50Ms": 1.9, "p95Ms": 2.5, "p99Ms": 2.8, "scheduledP99Ms": 7.75, "errorTypes": {}, "peak": 15, "maxDelay": 10.151258000000006, "diskDelta": 14585400, "rssKiBmax": 46624.0, "cpu": 92.41, "origin": {"received": 54000, "complete": 54000, "disconnected": 0}, "logFiles": 2, "recordedLines": 54000},
+      {"mode": "deployment", "n": 30000, "offered": 30000, "shed": 0, "errors": 0, "p50Ms": 1.85, "p95Ms": 2.45, "p99Ms": 2.75, "scheduledP99Ms": 7.7, "errorTypes": {}, "peak": 25, "maxDelay": 11.135311000000002, "job": {"outcome": "postgres healthy and private", "seconds": 5.929, "endedUnderLoad": true}, "diskDelta": 2340, "rssKiBmax": 47720.0, "cpu": 75.23, "origin": {"received": 30000, "complete": 30000, "disconnected": 0}},
+      {"mode": "migration", "n": 30000, "offered": 30000, "shed": 0, "errors": 0, "p50Ms": 1.9, "p95Ms": 2.55, "p99Ms": 2.9, "scheduledP99Ms": 7.85, "errorTypes": {}, "peak": 17, "maxDelay": 9.857577999999997, "job": {"outcome": "cutover and verified rollback", "seconds": 1.316, "endedUnderLoad": true}, "diskDelta": 9983, "rssKiBmax": 48512.0, "cpu": 80.41, "origin": {"received": 30000, "complete": 30000, "disconnected": 0}}
+    ],
+    "replay": [
+      {"mode": "tls", "n": 30000, "offered": 30000, "shed": 0, "errors": 51, "p50Ms": 2.05, "p95Ms": 2.9, "p99Ms": 3.5, "scheduledP99Ms": 8.55, "errorTypes": {"ECONNRESET/0": 51}, "peak": 115, "maxDelay": 35.36028433333333, "sockets": 128, "diskDelta": 0, "rssKiBmax": 39612.0, "cpu": 75.2, "origin": {"received": 29949, "complete": 29949, "disconnected": 0}, "protectionDelta": {"connections_per_ip": 51}},
+      {"mode": "jitter", "n": 29983, "offered": 30000, "shed": 17, "errors": 64, "p50Ms": 1.9, "p95Ms": 2.55, "p99Ms": 3, "scheduledP99Ms": 8.1, "errorTypes": {"ECONNRESET/0": 64}, "peak": 128, "maxDelay": 74.95474233333334, "sockets": 128, "diskDelta": 0, "rssKiBmax": 47148.0, "cpu": 79.57, "origin": {"received": 29919, "complete": 29919, "disconnected": 0}, "protectionDelta": {"connections_per_ip": 64}},
+      {"mode": "queued", "n": 29997, "offered": 30000, "shed": 3, "errors": 0, "p50Ms": 1.85, "p95Ms": 2.5, "p99Ms": 3, "scheduledP99Ms": 8, "errorTypes": {}, "peak": 128, "maxDelay": 74.30211599999984, "sockets": 48, "diskDelta": 0, "rssKiBmax": 48800.0, "cpu": 75.22, "origin": {"received": 29997, "complete": 29997, "disconnected": 0}, "protectionDelta": {}},
+      {"mode": "steady", "n": 30000, "offered": 30000, "shed": 0, "errors": 0, "p50Ms": 1.9, "p95Ms": 2.5, "p99Ms": 2.85, "scheduledP99Ms": 7.75, "errorTypes": {}, "peak": 20, "maxDelay": 10.192896000000005, "sockets": 48, "diskDelta": 0, "rssKiBmax": 49304.0, "cpu": 80.34, "origin": {"received": 30000, "complete": 30000, "disconnected": 0}, "protectionDelta": {}}
+    ],
+    "activity2": [
+      {"mode": "tlspool", "n": 30000, "offered": 30000, "shed": 0, "errors": 0, "p50Ms": 2.05, "p95Ms": 2.9, "p99Ms": 3.3, "scheduledP99Ms": 8.35, "errorTypes": {}, "peak": 87, "maxDelay": 26.962047999999996, "sockets": 48, "diskDelta": 0, "rssKiBmax": 37820.0, "cpu": 73.59, "origin": {"received": 30000, "complete": 30000, "disconnected": 0}, "protectionDelta": {}}
+    ],
+    "bounded": [
+      {"mode": "mixed", "n": 450000, "offered": 450000, "shed": 0, "errors": 0, "maxPending": 128, "maxSockets": 48, "peakPending": 28, "maxDispatchDelayMs": 10.197068999999999, "p50Ms": 1.9, "p95Ms": 2.5, "p99Ms": 2.8, "scheduledP99Ms": 8.15, "errorTypes": {}, "cpu": 86.41, "rssKiBmax": 42084.0, "diskDelta": 0, "origin": {"count": 450000, "done": 450000, "disconnected": 0}, "cumulativeProtections": {}}
+    ],
+    "sampledRanges": [
+      {"fd": [85, 108], "tcp": [28, 51], "established": [24, 47], "listeners": [4, 4]}
+    ],
+    "counterChanges": [
+      {"elapsed": 339.61, "totals": {}, "series": 19},
+      {"elapsed": 3605.25, "totals": {}, "series": 19}
+    ]
+  },
+  "hostingRetest": {
+    "build": "25138d627dce6206854928763d363affe3852323",
+    "mac": {
+      "files": [
+        {
+          "files": 2049,
+          "uploadSeconds": 0.128
+        },
+        {
+          "requests": 2048,
+          "workers": 8,
+          "bytesEach": 1024,
+          "elapsed": 0.13,
+          "medianMs": 0.417,
+          "maxMs": 3.222,
+          "verified": 2048
+        },
+        {
+          "requests": 8,
+          "workers": 2,
+          "bytesEach": 16777216,
+          "elapsed": 0.064,
+          "medianMs": 16.446,
+          "maxMs": 17.341,
+          "verified": 8
+        }
+      ],
+      "timing": [
+        {
+          "files": 2049,
+          "uploadSeconds": 0.145
+        },
+        {
+          "path": "host",
+          "samples": 36,
+          "headersMs": 0.081,
+          "bodyMs": 0.023
+        },
+        {
+          "path": "proxy",
+          "samples": 36,
+          "headersMs": 0.152,
+          "bodyMs": 0.009
+        }
+      ],
+      "fixed": [
+        {
+          "files": 2049,
+          "uploadSeconds": 0.128
+        },
+        {
+          "path": "host",
+          "samples": 36,
+          "headersMs": 0.077,
+          "bodyMs": 0.032
+        },
+        {
+          "path": "proxy",
+          "samples": 36,
+          "headersMs": 0.157,
+          "bodyMs": 0.023
+        },
+        {
+          "requests": 2048,
+          "workers": 8,
+          "bytesEach": 1024,
+          "elapsed": 0.12,
+          "medianMs": 0.414,
+          "maxMs": 1.821,
+          "verified": 2048
+        },
+        {
+          "requests": 8,
+          "workers": 2,
+          "bytesEach": 16777216,
+          "elapsed": 0.066,
+          "medianMs": 16.274,
+          "maxMs": 18.722,
+          "verified": 8
+        }
+      ],
+      "final-repeat": [
+        {
+          "files": 2049,
+          "uploadSeconds": 0.136
+        },
+        {
+          "path": "host",
+          "samples": 36,
+          "headersMs": 0.086,
+          "bodyMs": 0.022
+        },
+        {
+          "path": "proxy",
+          "samples": 36,
+          "headersMs": 0.163,
+          "bodyMs": 0.01
+        },
+        {
+          "requests": 2048,
+          "workers": 8,
+          "bytesEach": 1024,
+          "elapsed": 0.12,
+          "medianMs": 0.413,
+          "maxMs": 1.589,
+          "verified": 2048
+        },
+        {
+          "requests": 8,
+          "workers": 2,
+          "bytesEach": 16777216,
+          "elapsed": 0.068,
+          "medianMs": 16.411,
+          "maxMs": 18.616,
+          "verified": 8
+        }
+      ]
+    },
+    "ubuntu": {
+      "files": [
+        {
+          "files": 2049,
+          "uploadSeconds": 0.059
+        },
+        {
+          "requests": 2048,
+          "workers": 8,
+          "bytesEach": 1024,
+          "elapsed": 10.892,
+          "medianMs": 42.472,
+          "maxMs": 46.978,
+          "verified": 2048
+        },
+        {
+          "requests": 8,
+          "workers": 2,
+          "bytesEach": 16777216,
+          "elapsed": 0.115,
+          "medianMs": 27.33,
+          "maxMs": 32.79,
+          "verified": 8
+        }
+      ],
+      "timing": [
+        {
+          "files": 2049,
+          "uploadSeconds": 0.057
+        },
+        {
+          "path": "host",
+          "samples": 36,
+          "headersMs": 1.285,
+          "bodyMs": 40.682
+        },
+        {
+          "path": "proxy",
+          "samples": 36,
+          "headersMs": 2.055,
+          "bodyMs": 40.781
+        }
+      ],
+      "fixed": [
+        {
+          "files": 2049,
+          "uploadSeconds": 0.069
+        },
+        {
+          "path": "host",
+          "samples": 36,
+          "headersMs": 0.118,
+          "bodyMs": 0.012
+        },
+        {
+          "path": "proxy",
+          "samples": 36,
+          "headersMs": 0.223,
+          "bodyMs": 0.014
+        },
+        {
+          "requests": 2048,
+          "workers": 8,
+          "bytesEach": 1024,
+          "elapsed": 0.28,
+          "medianMs": 0.844,
+          "maxMs": 7.519,
+          "verified": 2048
+        },
+        {
+          "requests": 8,
+          "workers": 2,
+          "bytesEach": 16777216,
+          "elapsed": 0.128,
+          "medianMs": 30.801,
+          "maxMs": 40.292,
+          "verified": 8
+        }
+      ],
+      "final-repeat": [
+        {
+          "files": 2049,
+          "uploadSeconds": 0.057
+        },
+        {
+          "path": "host",
+          "samples": 36,
+          "headersMs": 0.049,
+          "bodyMs": 0.005
+        },
+        {
+          "path": "proxy",
+          "samples": 36,
+          "headersMs": 0.254,
+          "bodyMs": 0.016
+        },
+        {
+          "requests": 2048,
+          "workers": 8,
+          "bytesEach": 1024,
+          "elapsed": 0.267,
+          "medianMs": 0.862,
+          "maxMs": 4.248,
+          "verified": 2048
+        },
+        {
+          "requests": 8,
+          "workers": 2,
+          "bytesEach": 16777216,
+          "elapsed": 0.115,
+          "medianMs": 26.315,
+          "maxMs": 37.254,
+          "verified": 8
+        }
+      ]
+    },
+    "notes": "files and timing are before the hosting fix. fixed and final-repeat are after."
+  }
+}
