@@ -237,7 +237,6 @@
 .choice[aria-checked="true"] > .icon:first-child { color: var(--copper); }
 .choice[aria-checked="true"]::before { content: ""; position: absolute; top: -1px; left: 16px; width: 29px; height: 2px; background: var(--copper); }
 
-/* Folder picker: a dark screen in both themes, like the traffic panel. */
 /* The path field and browser are one compact, keyboard-accessible control. */
 .picker {
   --screen-deep: #10151c;

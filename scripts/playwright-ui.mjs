@@ -75,10 +75,10 @@ async function setTheme(page, theme) {
   await page.locator(`html[data-theme="${theme}"]`).waitFor({ state: "attached" });
 }
 
-async function contrastOf(page) {
-  return page.evaluate(() => {
-    const heading = document.querySelector("main h1") || document.querySelector("h1");
-    const color = getComputedStyle(heading).color;
+async function contrastOf(page, selector = "main h1") {
+  return page.evaluate((selector) => {
+    const element = document.querySelector(selector);
+    const color = getComputedStyle(element).color;
     const parse = (value) => {
       const match = value.match(/rgba?\((\d+),\s*(\d+),\s*(\d+)(?:,\s*([0-9.]+))?\)/);
       if (!match) return null;
@@ -91,7 +91,7 @@ async function contrastOf(page) {
       };
       return 0.2126 * f(r) + 0.7152 * f(g) + 0.0722 * f(b);
     };
-    let node = heading;
+    let node = element;
     let bg = null;
     while (node) {
       const parsed = parse(getComputedStyle(node).backgroundColor);
@@ -106,10 +106,46 @@ async function contrastOf(page) {
     const ratio = (Math.max(lum(fg), lum(bg)) + 0.05) / (Math.min(lum(fg), lum(bg)) + 0.05);
     return {
       ratio: Math.round(ratio * 10) / 10,
-      size: getComputedStyle(heading).fontSize,
-      family: getComputedStyle(heading).fontFamily,
+      lightBackground: lum(bg) > .5,
+      size: getComputedStyle(element).fontSize,
+      family: getComputedStyle(element).fontFamily,
     };
-  });
+  }, selector);
+}
+
+async function checkTrafficTheme(page) {
+  await page.goto(BASE + "/#/overview");
+  await page.locator(".traffic-panel").waitFor();
+  for (const mode of ["Requests", "Transfer"]) {
+    const button = page.getByRole("button", { name: mode, exact: true });
+    await button.click();
+    const palette = {};
+    for (const theme of ["aurora", "clean"]) {
+      await setTheme(page, theme);
+      if (await button.getAttribute("aria-pressed") !== "true") throw new Error("Theme switch reset " + mode);
+      palette[theme] = await page.locator(".traffic-panel").evaluate(panel => {
+        const style = selector => getComputedStyle(panel.querySelector(selector));
+        return {
+          surface: getComputedStyle(panel).backgroundColor,
+          plot: style(".scope-window").backgroundImage,
+          grid: style(".scope-grid").stroke,
+          trace: style("linearGradient stop").stopColor,
+          toggle: style(".scope-toggle").backgroundColor,
+          selected: style('button[aria-pressed="true"]').backgroundColor,
+          legend: style(".transfer-dot.egress").backgroundColor,
+        };
+      });
+      for (const selector of [".scope-scale", ".scope-context output", ".meter-number", ".scope-toggle button[aria-pressed=true]", ".scope-toggle button[aria-pressed=false]"]) {
+        const { ratio, lightBackground } = await contrastOf(page, ".traffic-panel " + selector);
+        if (lightBackground !== (theme === "clean")) throw new Error(`${theme} ${mode} ${selector} has the wrong background`);
+        if (ratio < 4.5) throw new Error(`${theme} ${mode} ${selector} contrast ${ratio}:1`);
+      }
+    }
+    for (const key of Object.keys(palette.clean)) {
+      if (palette.clean[key] === palette.aurora[key]) throw new Error(`${mode} ${key} ignored theme switch`);
+    }
+  }
+  await page.getByRole("button", { name: "Requests", exact: true }).click();
 }
 
 async function deep(browserType, name) {
@@ -162,6 +198,8 @@ async function deep(browserType, name) {
     if (clean.ratio < 4.5) throw new Error(`clean contrast ${clean.ratio}`);
     ok(`    aurora ${aurora.ratio}:1, clean ${clean.ratio}:1, ${clean.size} ${clean.family.split(",")[0]}`);
   });
+
+  await check(name + " themes the entire Edge traffic panel in both modes", () => checkTrafficTheme(page));
 
   await check(name + " can skip the header and use a form by keyboard", async () => {
     await page.goto(BASE + "/#/pipelines");
@@ -707,6 +745,7 @@ async function smoke(browserType, name) {
   await check(`${name} signs in and opens every section`, async () => {
     await login(page);
     await page.getByRole("heading", { name: "System" }).waitFor();
+    await checkTrafficTheme(page);
     for (const [route, title] of PAGES) {
       await page.goto(`${BASE}/#/${route}`, { waitUntil: "domcontentloaded" });
       await page.getByRole("heading", { name: title, level: 1 }).waitFor();

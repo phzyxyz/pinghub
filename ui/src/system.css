@@ -19,6 +19,10 @@
   --screen-ink: #ecfff6;
   --screen-muted: #a5b5ca;
   --screen-grid: #314052;
+  --screen-plot: linear-gradient(155deg, #152230, #0c141d 70%);
+  --screen-toggle: #0e131a;
+  --screen-selected: #233b3d;
+  --screen-selected-edge: #42626a;
   --aurora-cyan: #65efd4;
   --aurora-lime: #d0f876;
   --aurora-lilac: #b8a7ff;
@@ -40,6 +44,18 @@
   --on: #fbfdf5;
   --chassis-hi: #faf5e8;
   --chassis-lo: #eeeadf;
+  --screen: var(--panel);
+  --screen-edge: var(--line);
+  --screen-ink: var(--ink);
+  --screen-muted: var(--muted);
+  --screen-grid: #b5c7c1;
+  --screen-plot: linear-gradient(155deg, #e6f2ee, #f8f7ef 70%);
+  --screen-toggle: var(--panel-2);
+  --screen-selected: #d6eae3;
+  --screen-selected-edge: var(--copper-2);
+  --aurora-cyan: #076e65;
+  --aurora-lime: #55791b;
+  --aurora-lilac: #674bb4;
   --aurora-violet: #6353b8;
 }
 body { background: linear-gradient(151deg, var(--panel-2), var(--bg) 45rem); }
@@ -155,14 +171,14 @@ body { background: linear-gradient(151deg, var(--panel-2), var(--bg) 45rem); }
 }
 .traffic-panel .instrument-label h2 { color: var(--screen-ink); }
 .traffic-panel .instrument-heading p, .traffic-panel .meter-number > span { color: var(--screen-muted); }
-.scope-toggle { display: flex; gap: 2px; border: 1px solid var(--screen-edge); padding: 2px; border-radius: 3px; background: #0e131a; }
+.scope-toggle { display: flex; gap: 2px; border: 1px solid var(--screen-edge); padding: 2px; border-radius: 3px; background: var(--screen-toggle); }
 .scope-toggle button {
   min-height: 32px; padding: 4px 9px; border: 1px solid transparent;
   background: none; color: var(--screen-muted); font-size: .79rem;
 }
 .scope-toggle button:hover { color: var(--screen-ink); }
 .scope-toggle button[aria-pressed="true"] {
-  border-color: #42626a; color: var(--screen-ink); background: #233b3d;
+  border-color: var(--screen-selected-edge); color: var(--screen-ink); background: var(--screen-selected);
 }
 .traffic-readouts {
   display: grid;
@@ -199,7 +215,7 @@ body { background: linear-gradient(151deg, var(--panel-2), var(--bg) 45rem); }
 }
 .scope-window {
   min-width: 0; position: relative;
-  background: linear-gradient(155deg, #152230, #0c141d 70%);
+  background: var(--screen-plot);
   outline-offset: 3px;
   touch-action: pan-y;
 }
