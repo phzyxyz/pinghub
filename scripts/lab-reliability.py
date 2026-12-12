@@ -196,14 +196,18 @@ http:
     def stop_service(self, project, service):
         # Stop is asynchronous. Let the supervisor reap the process tree
         # before terminating the fixture daemon and deleting the working directory.
-        def instances():
-            return next((s["running"] for p in self.request("projects")[1] if p["name"] == project
+        def current():
+            return next((s for p in self.request("projects")[1] if p["name"] == project
                          for s in p["services"] if s["name"] == service), None)
-        if instances() is None:
+        if current() is None:
             return
         status, body, _ = self.request(f"projects/{project}/services/{service}/action", {"action": "stop"})
         assert status == 200, body
-        wait_until(lambda: not instances())
+        # A stopped service still has a placeholder row with PID zero.
+        def stopped():
+            row = current()
+            return row is None or (row["status"] == "stopped" and not any(p["pid"] for p in row["running"]))
+        wait_until(stopped)
 
 
 @unittest.skipUnless(BIN, "set PINGHUB_BIN to the native test daemon")
