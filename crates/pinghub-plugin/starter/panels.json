@@ -1,0 +1,23 @@
+[
+  {
+    "label": "Memory used",
+    "unit": "bytes",
+    "inputs": [
+      "/memoryUsed"
+    ]
+  },
+  {
+    "label": "Requests",
+    "unit": "req/s",
+    "inputs": [
+      "/rps"
+    ]
+  },
+  {
+    "label": "Latency p95",
+    "unit": "ms",
+    "inputs": [
+      "/p95Ms"
+    ]
+  }
+]

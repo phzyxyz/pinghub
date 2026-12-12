@@ -1,6 +1,7 @@
 import { useId, useState, type CSSProperties, type KeyboardEvent, type PointerEvent } from "react";
 import { api, type Overview } from "../api";
 import { curve, formatByteAmount, formatBytes } from "../charts";
+import { MonitorStrip } from "./MonitorStrip";
 import { useLive } from "../live";
 
 type Point = Overview["series"][number];
@@ -60,6 +61,7 @@ export function SystemPage() {
     </header>
     {error && <p className="error" role="alert">{error}</p>}
 
+    {!error && <MonitorStrip items={data?.plugins} />}
     <section className="system-instruments" aria-label="System instruments">
       <div className="hardware-stack">
         <article className="instrument cpu-panel">

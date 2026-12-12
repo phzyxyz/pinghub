@@ -42,6 +42,10 @@ Download the local CA from the Certificates page and trust it if you want the br
 
 TLS uses rustls, including on Windows. The lockfile includes Pingora 0.9.1 with the zero-capacity read fix. Keep CMake on `PATH` for Pingora's zlib-ng build. Run `npm ci` and `npm run build` from `ui/` before `cargo build --locked`. The daemon serves the embedded `ui/dist` assets.
 
+## Monitoring plugins
+
+[Build and install signed monitoring plugins](docs/plugins.md) from **Runtime → Plugins**. Collection starts off. The optional Hostinger monitor shows provider CPU usage, throttling and limits alongside Pinghub routes and managed processes. Install the companion `pinghub-plugin` beside `pinghubd` to use packages.
+
 ## Admin
 
 Set `PINGHUB_ADMIN_USER` and `PINGHUB_ADMIN_PASSWORD`. The password is not read from the YAML file. Five failed signs from one address lock that address for five minutes. `/metrics` is open only when the admin listener is a loopback address.

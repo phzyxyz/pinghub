@@ -3,6 +3,8 @@ import { lazy, Suspense, useState } from "react";
 import { send, type ProtocolView, type SessionRow } from "../api";
 import { ProtocolTelemetry, SessionTable } from "./ProtocolTelemetry";
 import { formatBytes } from "../charts";
+import { MonitorStrip } from "./MonitorStrip";
+import type { MonitorSummary } from "../api";
 import { useLive } from "../live";
 
 type Profile = "http" | "grpc" | "static" | "database" | "stream" | "tcp" | "worker";
@@ -10,6 +12,7 @@ type Workload = { id: string; name: string; group: string; profile: Profile; sta
 const WorkloadLogs = lazy(() => import("./WorkloadLogs"));
 type Process = { pid: number; parent?: number; cpu?: number; memory: number; ready?: boolean; restarts?: number; status?: string };
 type Detail = {
+  plugins?: MonitorSummary[];
   workload: Workload;
   http?: { requests: number; errors: number; p95Ms?: number; bytesOut: number };
   database?: { connections: number; transactions: number; transactionsPerSecond?: number };
@@ -30,6 +33,7 @@ const LABELS = { http: "HTTP", grpc: "gRPC", static: "Static delivery", database
 const ALL = Object.keys(LABELS) as Profile[];
 
 export function WorkloadsPage() {
+  const [plugins, setPlugins] = useState<MonitorSummary[]>();
   const [offset, setOffset] = useState(0);
   const [updated, setUpdated] = useState("");
   const [total, setTotal] = useState(0);
@@ -48,11 +52,13 @@ export function WorkloadsPage() {
       if (current) {
         const next = await send<Detail>("/api/workloads/" + encodeURIComponent(current.id), { signal });
         if (signal.aborted) return;
+        setPlugins(next.plugins);
         setDetail(next);
         setCurrent(next.workload);
       } else {
-        const page = await send<{rows: Workload[]; total: number}>("/api/workloads?offset=" + offset + "&profile=" + filter, { signal });
+        const page = await send<{rows: Workload[]; total: number; plugins?: MonitorSummary[]}>("/api/workloads?offset=" + offset + "&profile=" + filter, { signal });
         if (signal.aborted) return;
+        setPlugins(page.plugins);
         setRows(page.rows);
         setTotal(page.total);
         if (offset && !page.rows.length) setOffset(0);
@@ -71,6 +77,7 @@ export function WorkloadsPage() {
       <p className="lede">{current ? current.group + " · " + LABELS[current.profile] : "Routes, processes, deployments, and tunnels"}{!logs && updated && (error ? " · Last received " : " · Updated ") + updated}</p>
     </div>{current && <IconButton icon="back" label="All workloads" onClick={() => { setLogs(false); setUpdated(""); setCurrent(undefined); setDetail(undefined); }} />}</header>
     {error && !logs && <p className="error" role="alert">{error}{updated && " Showing the last received data."}</p>}
+    {!logs && !error && <MonitorStrip items={plugins} />}
     {hasLogs && <div className="themes workload-views" role="group" aria-label="Workload view">
       <button type="button" className={logs ? "" : "on"} aria-pressed={!logs} onClick={() => setLogs(false)}>Overview</button>
       <button type="button" className={logs ? "on" : ""} aria-pressed={logs} onClick={() => setLogs(true)}>Logs</button>

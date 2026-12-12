@@ -227,7 +227,7 @@ async fn index(State(state): State<Arc<Admin>>, Query(page): Query<Page>) -> Res
     if let Some(offset) = page.offset {
         let total = rows.len();
         let rows: Vec<_> = rows.into_iter().skip(offset).take(MAX_ROWS).collect();
-        return Json(json!({"total": total, "rows": rows})).into_response();
+        return Json(json!({"total": total, "rows": rows, "plugins": state.plugins.summaries()})).into_response();
     }
     rows.truncate(MAX_ROWS);
     Json(rows).into_response()
@@ -354,6 +354,7 @@ async fn detail(State(state): State<Arc<Admin>>, Path(id): Path<String>) -> Resp
         None
     };
     let view = Arc::new(json!({
+        "plugins": state.plugins.summaries(),
         "workload": row, "http": proxy, "processes": processes, "connections": connections,
         "sessions": sessions, "sessionTotals": session_totals, "protocols": state.metrics.protocol_view(Some(&hosts)), "lastExit": exit, "database": database, "exported": exported, "assetCache": asset_cache,
         "inspector": state.metrics.inspector_enabled() && !hosts.is_empty() && row.profile != "tcp",

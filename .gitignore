@@ -5,5 +5,7 @@
 /ui/dist
 *.pem
 *.key
+*.phplug
+/plugins/*/plugin.wasm
 __pycache__/
 .DS_Store

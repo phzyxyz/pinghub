@@ -53,6 +53,7 @@ const PAGES = [
   ["middlewares", "Middlewares"],
   ["certificates", "Certificates"],
   ["config", "Config"],
+  ["plugins", "Plugins"],
   ["diagnostics", "About & Diagnostics"],
 ];
 

@@ -12,6 +12,7 @@ members = [
     "crates/pinghub-cicd",
     "crates/pinghub-host",
     "crates/pinghubd",
+    "crates/pinghub-plugin",
 ]
 
 [workspace.package]

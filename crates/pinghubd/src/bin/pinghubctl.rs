@@ -12,6 +12,17 @@ fn main() {
     }
 }
 
+fn package(path: &str) -> Result<String> {
+    use base64::Engine;
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)?.take(524_289).read_to_end(&mut bytes)?;
+    if bytes.len() > 524_288 {
+        bail!("Plugin exceeds 512 KiB.");
+    }
+    Ok(base64::engine::general_purpose::STANDARD.encode(bytes))
+}
+
 fn run() -> Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     if args.first().is_some_and(|arg| arg == "--version" || arg == "-V") {
@@ -20,8 +31,9 @@ fn run() -> Result<()> {
     }
     if args
         .first()
-        .is_none_or(|arg| arg == "--help" || arg == "migrate" && args.len() == 1)
+        .is_none_or(|arg| arg == "--help" || matches!(arg.as_str(), "migrate" | "plugins") && args.len() == 1)
     {
+        println!("pinghubctl plugins list | show ID | inspect FILE | install FILE APPROVAL.json | apply ACTION.json");
         println!("pinghubctl migrate list | preview PLAN.json | show ID | watch ID | start ID | cancel ID | rollback ID");
         println!(
             "Set PINGHUB_ADMIN_PASSWORD and optionally PINGHUB_ADMIN_USER or PINGHUB_ADMIN_URL."
@@ -29,6 +41,29 @@ fn run() -> Result<()> {
         return Ok(());
     }
     let (method, path, body, watch) = match args.as_slice() {
+        [root, action] if root == "plugins" && action == "list" => {
+            ("GET", "/api/plugins".to_string(), None, false)
+        }
+        [root, action, id] if root == "plugins" && action == "show" => {
+            if !id.starts_with(|c: char| c.is_ascii_lowercase()) || !id.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'.')) {
+                bail!("Invalid plugin ID.");
+            }
+            ("GET", format!("/api/plugins/{id}"), None, false)
+        }
+        [root, action, file] if root == "plugins" && action == "inspect" => {
+            ("POST", "/api/plugins/inspect".into(), Some(json!({"package": package(file)?})), false)
+        }
+        [root, action, file, approval] if root == "plugins" && action == "install" => {
+            let mut plan: Value = serde_json::from_slice(&std::fs::read(approval)?)?;
+            if !plan.is_object() { bail!("Expected an approval object."); }
+            plan["action"] = json!("install");
+            plan["package"] = json!(package(file)?);
+            ("POST", "/api/plugins".into(), Some(plan), false)
+        }
+        [root, action, file] if root == "plugins" && action == "apply" => {
+            let plan: Value = serde_json::from_slice(&std::fs::read(file)?)?;
+            ("POST", "/api/plugins".into(), Some(plan), false)
+        }
         [root, action] if root == "migrate" && action == "list" => {
             ("GET", "/api/migration".to_string(), None, false)
         }

@@ -1,0 +1,13 @@
+{
+  "id": "org.pinghub.hostinger-vps",
+  "name": "Hostinger VPS",
+  "version": "0.1.0",
+  "apiVersion": 1,
+  "source": "hostinger",
+  "permissions": [
+    "provider.vm.details.read",
+    "provider.vm.metrics.read",
+    "dashboard.panel"
+  ],
+  "minimumIntervalSeconds": 300
+}

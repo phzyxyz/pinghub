@@ -189,7 +189,14 @@ export interface ConfigView {
   warnings: string[];
 }
 
+export interface MonitorSummary {
+  id: string; name: string; source: string; state: string; timestamp?: number;
+  alert: boolean; cpu: number | null; limit: number | null; throttled: number | null;
+  first: number | null; label: string; unit: string;
+}
+
 export interface Overview {
+  plugins?: MonitorSummary[];
   system?: { cpuPercent: number; memoryUsed: number; memoryTotal: number };
   degraded?: number;
   certificateAlerts?: number;

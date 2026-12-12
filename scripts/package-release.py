@@ -26,13 +26,14 @@ machine = platform.system().lower() + "-" + platform.machine().lower()
 stem = "pinghub-" + revision[:12] + "-" + machine
 out = args.out / (stem + ".tar.gz")
 files = {}
-for name in ["pinghubd", "pinghubctl"]:
+binaries = ["pinghubd", "pinghubctl", "pinghub-plugin"]
+for name in binaries:
     exe = target / name
     info = subprocess.check_output([str(exe), "--version"], text=True)
     if revision not in info:
         raise SystemExit("Build identifier mismatch in " + name)
     files[name] = exe.read_bytes()
-for name in ["README.md", "LICENSE", "CHANGELOG.md", "config.server.yaml", "docs/operations.md", "docs/stabilization.md"]:
+for name in ["README.md", "LICENSE", "CHANGELOG.md", "config.server.yaml", "docs/operations.md", "docs/stabilization.md", "docs/plugins.md"]:
     files[name] = (root / name).read_bytes()
 cargo = json.loads(subprocess.check_output(["cargo", "metadata", "--locked", "--format-version", "1"], cwd=root))
 packages = [{"name": p["name"], "version": p["version"], "license": p["license"], "ecosystem": "cargo"}
@@ -63,7 +64,7 @@ with out.open("xb") as dest, gzip.GzipFile(fileobj=dest, mode="wb", mtime=0) as 
     for name, data in sorted(files.items()):
         info = tarfile.TarInfo(stem + "/" + name)
         info.size = len(data)
-        info.mode = 0o755 if name in ("pinghubd", "pinghubctl") else 0o644
+        info.mode = 0o755 if name in binaries else 0o644
         archive.addfile(info, io.BytesIO(data))
 receipt = Path(str(out) + ".sha256")
 receipt.write_text(sha(out.read_bytes()) + "  " + out.name + "\n")
@@ -74,6 +75,6 @@ with tempfile.TemporaryDirectory() as tmp, tarfile.open(out) as archive:
     for name, expected in metadata["files"].items():
         if sha((Path(tmp) / stem / name).read_bytes()) != expected:
             raise SystemExit("Archive verification failed for " + name)
-    for name in ("pinghubd", "pinghubctl"):
+    for name in binaries:
         subprocess.run([str(Path(tmp) / stem / name), "--version"], check=True)
 print(receipt.read_text().strip())

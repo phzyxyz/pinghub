@@ -15,11 +15,11 @@ COPY --from=ui /ui/dist ./ui/dist
 # Small machines pass --build-arg CARGO_BUILD_JOBS=1. Unset keeps one job per CPU.
 ARG CARGO_BUILD_JOBS
 ARG PINGHUB_BUILD_ID=local
-RUN PINGHUB_BUILD_ID="$PINGHUB_BUILD_ID" cargo build --locked --release -p pinghubd
+RUN PINGHUB_BUILD_ID="$PINGHUB_BUILD_ID" cargo build --locked --release -p pinghubd -p pinghub-plugin
 
 FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl tini && rm -rf /var/lib/apt/lists/*
-COPY --from=build /src/target/release/pinghubd /src/target/release/pinghubctl /usr/local/bin/
+COPY --from=build /src/target/release/pinghubd /src/target/release/pinghubctl /src/target/release/pinghub-plugin /usr/local/bin/
 COPY deploy/config.yaml deploy/config.demo.yaml LICENSE /usr/share/pinghub/
 COPY deploy/entrypoint.sh /usr/local/bin/pinghub-entrypoint
 RUN sed -i 's/\r$//' /usr/local/bin/pinghub-entrypoint && chmod +x /usr/local/bin/pinghub-entrypoint

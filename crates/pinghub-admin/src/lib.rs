@@ -42,6 +42,7 @@ mod workload;
 mod workload_exporter;
 mod workload_logs;
 mod docker_discovery;
+mod plugins;
 mod diagnostics;
 use sha2::Digest;
 use subtle::ConstantTimeEq;
@@ -87,6 +88,7 @@ pub struct Admin {
     dashboard: tokio::sync::Mutex<Option<(Instant, Arc<Dash>)>>,
     sample_limit: tokio::sync::Semaphore,
     workloads: tokio::sync::Mutex<workload::Sampling>,
+    plugins: plugins::Manager,
     docker_discovery: docker_discovery::Discovery,
     diagnostic_run: tokio::sync::Mutex<()>,
     access_preview: tokio::sync::Mutex<()>,
@@ -114,6 +116,7 @@ impl Admin {
         host: Host,
     ) -> Self {
         Self {
+            plugins: plugins::Manager::new(history.root()),
             snapshot,
             history,
             certs,
@@ -223,6 +226,7 @@ pub async fn serve(state: Arc<Admin>, socket: std::net::TcpListener, shutdown: i
     tracing::info!(%address, "admin console listening");
     migration::reconcile(state.clone()).await;
     deployment::reconcile(state.clone()).await;
+    let monitor = tokio::spawn(plugins::monitor(state.clone()));
     let docker_worker = state.docker_discovery.enabled().then(|| {
         let (stop, shutdown) = tokio::sync::watch::channel(false);
         (stop, tokio::spawn(docker_discovery::watch(state.clone(), shutdown)))
@@ -231,6 +235,7 @@ pub async fn serve(state: Arc<Admin>, socket: std::net::TcpListener, shutdown: i
     if let Err(error) = axum::serve(listener, service)
         .with_graceful_shutdown(async move {
             shutdown.await;
+            monitor.abort();
             if let Some((stop, worker)) = docker_worker {
                 let _ = stop.send(true);
                 let _ = worker.await;
@@ -278,6 +283,7 @@ fn router(state: Arc<Admin>) -> Router {
         .route("/api/ca", get(local_ca))
         .route("/api/logs", get(log_stream))
         .route("/metrics", get(metrics));
+    let app = plugins::routes(app);
     let app = docker_discovery::routes(protection::routes(proc::routes(app)));
     let app = directories::routes(cicd::routes(app));
     host::routes(deployment::routes(migration::routes(workload::routes(app))))
@@ -391,6 +397,7 @@ fn dashboard(state: &Admin) -> Dash {
     metrics.upstreams.truncate(100);
     metrics.routers.truncate(32);
     Dash {
+        plugins: state.plugins.summaries(),
         metrics,
         system: pinghub_host::system(),
         certificates,
@@ -402,6 +409,8 @@ fn dashboard(state: &Admin) -> Dash {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Dash {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    plugins: Vec<serde_json::Value>,
     #[serde(flatten)]
     metrics: pinghub_observe::Overview,
     system: pinghub_host::SystemSample,
@@ -695,6 +704,10 @@ struct TracesBody {
 }
 
 async fn upgrade_process(State(state): State<Arc<Admin>>) -> Response {
+    let _plugins = state.plugins.change.lock().await;
+    if state.plugins.busy() {
+        return (StatusCode::CONFLICT, Json(msg("Disable plugin collection before listener handoff."))).into_response();
+    }
     let _jobs = state.deployment.lock().await;
     let _write = state.write.lock().await;
     let cicd = state.cicd.execution_status();

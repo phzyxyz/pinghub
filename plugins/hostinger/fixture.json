@@ -1,0 +1,27 @@
+{
+  "data": {
+    "point": {
+      "cpu_usage": {
+        "avg": 45
+      },
+      "cpu_limit": 50,
+      "cpu_usage_throttled": {
+        "avg": 3.5
+      },
+      "memory": {
+        "used_avg": 1234
+      },
+      "uptime": 120
+    }
+  },
+  "expected": [
+    45.0,
+    3.5,
+    50.0,
+    1234.0,
+    null,
+    null,
+    null,
+    120.0
+  ]
+}

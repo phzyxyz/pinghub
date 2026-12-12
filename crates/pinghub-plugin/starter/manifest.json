@@ -1,0 +1,12 @@
+{
+  "id": "local.system-example",
+  "name": "System readings",
+  "version": "0.1.0",
+  "apiVersion": 1,
+  "source": "system",
+  "permissions": [
+    "host.summary.read",
+    "dashboard.panel"
+  ],
+  "minimumIntervalSeconds": 30
+}

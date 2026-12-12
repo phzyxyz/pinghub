@@ -1,0 +1,58 @@
+[
+  {
+    "label": "CPU used",
+    "unit": "%",
+    "inputs": [
+      "/point/cpu_usage/avg"
+    ]
+  },
+  {
+    "label": "Throttled",
+    "unit": "%",
+    "inputs": [
+      "/point/cpu_usage_throttled/avg"
+    ]
+  },
+  {
+    "label": "CPU limit",
+    "unit": "%",
+    "inputs": [
+      "/point/cpu_limit"
+    ]
+  },
+  {
+    "label": "RAM in use",
+    "unit": "bytes",
+    "inputs": [
+      "/point/memory/used_avg"
+    ]
+  },
+  {
+    "label": "Disk in use",
+    "unit": "bytes",
+    "inputs": [
+      "/point/disk/used_avg"
+    ]
+  },
+  {
+    "label": "Network in",
+    "unit": "bytes",
+    "inputs": [
+      "/point/bandwidth/in"
+    ]
+  },
+  {
+    "label": "Network out",
+    "unit": "bytes",
+    "inputs": [
+      "/point/bandwidth/out"
+    ]
+  },
+  {
+    "label": "Uptime",
+    "unit": "seconds",
+    "inputs": [
+      "/point/uptime"
+    ]
+  }
+]

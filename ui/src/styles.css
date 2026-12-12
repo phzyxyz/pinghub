@@ -795,3 +795,9 @@ summary:focus-visible { outline: 2px solid var(--copper-2); outline-offset: 3px;
 .protection-limit legend { padding-inline: 4px; color: var(--muted); font-size: .87rem; }
 .protection-limit label { margin: 0; }
 .protection-summary td:last-child, .protection-summary th:last-child { text-align: end; }
+
+.monitor-strip { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 12px; }
+.monitor-strip a { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 12px; border-left: 3px solid var(--copper-2); background: var(--panel); padding: 5px 12px; color: var(--muted); font-size: .88rem; text-decoration: none; overflow-wrap: anywhere; }
+.monitor-strip a:hover { text-decoration: underline; }
+.monitor-strip strong { color: var(--ink); }
+.monitor-strip [data-alert=true] { border-color: var(--bad); color: var(--bad); }
