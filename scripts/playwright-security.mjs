@@ -198,7 +198,8 @@ try {
   await other.getByRole("heading", { name: "System", exact: true }).waitFor();
   await button("Refresh").click();
   await page.getByText("New browser sign-in", { exact: true }).first().waitFor();
-  assert((await page.evaluate(() => window.deliveredAlerts)) > 0);
+  await button("Mark all read").waitFor();
+  await page.waitForFunction(() => window.deliveredAlerts > 0);
   await button("Sessions").click();
   await button("End my other sessions").waitFor();
   page.once("dialog", (d) => d.accept());

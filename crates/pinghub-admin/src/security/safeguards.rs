@@ -328,7 +328,7 @@ mod tests {
             networks: vec!["192.0.2.0/24".into(), "2001:db8::/32".into(), "::1".into()],
             ..Default::default()
         };
-        p.validate().unwrap();
+        assert!(p.validate().is_ok());
         for peer in ["192.0.2.9", "::ffff:192.0.2.9", "2001:db8::4", "::1"] {
             assert!(p.permits(peer.parse().unwrap()));
         }
