@@ -134,3 +134,13 @@ For a disposable demo run `docker compose -f deploy/compose.demo.yaml up -d --bu
 ## Access policies
 
 Routers can require JWTs, named API keys, and per-caller rate limits. See [Per-route access policies](docs/operations.md#per-route-access-policies). Later gateway features include on-demand TLS, Kubernetes discovery, OIDC browser sign-in, WAF, and shared rate limits.
+
+## License
+
+Pinghub is free and open source under the [Apache License 2.0](LICENSE).
+You can self-host it, run it commercially, modify it and offer paid support.
+The license covers the proxy, dashboard, CLI, plugin tools and official
+plugins in this repository. Independent plugins can have their own licenses.
+
+See the [copyright notice](NOTICE), [third-party licenses and source](THIRD_PARTY.md)
+and [name and logo guidelines](TRADEMARKS.md).

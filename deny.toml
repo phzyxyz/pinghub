@@ -1,0 +1,9 @@
+[licenses]
+allow = ["MIT", "Apache-2.0", "Unicode-3.0", "ISC", "BSD-2-Clause", "BSD-3-Clause", "Zlib", "CDLA-Permissive-2.0", "CC0-1.0"]
+exceptions = [
+    { crate = "crypto-glue@=0.2.3", allow = ["MPL-2.0"] },
+    { crate = "webauthn-rs@=0.6.3", allow = ["MPL-2.0"] },
+    { crate = "webauthn-attestation-ca@=0.6.3", allow = ["MPL-2.0"] },
+    { crate = "webauthn-rs-core@=0.6.3", allow = ["MPL-2.0"] },
+    { crate = "webauthn-rs-proto@=0.6.3", allow = ["MPL-2.0"] },
+]

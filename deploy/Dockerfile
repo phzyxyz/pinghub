@@ -7,7 +7,7 @@ RUN npm run build
 
 FROM rust:1.99-bookworm@sha256:e6f2cff35d0f309acf8433b4f05878ed77092602c5065cc81801177da0bb3a9c AS build
 WORKDIR /src
-RUN apt-get update && apt-get install -y --no-install-recommends cmake pkg-config && rm -rf /var/lib/apt/lists/*
+RUN apt-get update && apt-get install -y --no-install-recommends cmake pkg-config python3 && rm -rf /var/lib/apt/lists/*
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
 COPY config.example.yaml config.server.yaml ./
@@ -17,10 +17,17 @@ ARG CARGO_BUILD_JOBS
 ARG PINGHUB_BUILD_ID=local
 RUN PINGHUB_BUILD_ID="$PINGHUB_BUILD_ID" cargo build --locked --release -p pinghubd -p pinghub-plugin
 
+COPY LICENSE NOTICE TRADEMARKS.md THIRD_PARTY.md ./
+COPY licenses ./licenses
+COPY scripts/release_notices.py ./scripts/
+RUN --mount=type=bind,from=ui,source=/ui,target=/src/ui python3 scripts/release_notices.py /notices
+
 FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl tini && rm -rf /var/lib/apt/lists/*
 COPY --from=build /src/target/release/pinghubd /src/target/release/pinghubctl /src/target/release/pinghub-plugin /usr/local/bin/
-COPY deploy/config.yaml deploy/config.demo.yaml LICENSE /usr/share/pinghub/
+LABEL org.opencontainers.image.licenses="Apache-2.0"
+COPY --from=build /notices/ /usr/share/pinghub/
+COPY deploy/config.yaml deploy/config.demo.yaml /usr/share/pinghub/
 COPY deploy/entrypoint.sh /usr/local/bin/pinghub-entrypoint
 RUN sed -i 's/\r$//' /usr/local/bin/pinghub-entrypoint && chmod +x /usr/local/bin/pinghub-entrypoint
 RUN mkdir -p /app/data && chown 10001:10001 /app /app/data

@@ -12,6 +12,8 @@ import subprocess
 import tarfile
 import tempfile
 
+from release_notices import collect
+
 root = Path(__file__).resolve().parent.parent
 parser = argparse.ArgumentParser()
 parser.add_argument("out", type=Path)
@@ -36,7 +38,7 @@ for name in binaries:
     files[name] = exe.read_bytes()
 # Only ship reviewed files. A publisher's working directory may also contain keys.
 for name in (
-    "README.md", "LICENSE", "CHANGELOG.md", "config.server.yaml", "scripts/publish.py",
+    "README.md", "CHANGELOG.md", "config.server.yaml", "scripts/publish.py",
     "docs/first-use.md", "docs/operations.md", "docs/cicd-switch.md", "docs/docker-discovery.md",
     "docs/deployment-plan.md", "docs/deployment-validation.md", "docs/stabilization.md",
     "docs/stabilization-validation.md", "docs/stabilization-performance.json", "docs/plugins.md",
@@ -44,25 +46,8 @@ for name in (
     "plugins/hostinger/fixture.json", "plugins/hostinger/panels.json", "plugins/hostinger/LICENSE",
 ):
     files[name] = (root / name).read_bytes()
-cargo = json.loads(subprocess.check_output(["cargo", "metadata", "--locked", "--format-version", "1"], cwd=root))
-packages = [{"name": p["name"], "version": p["version"], "license": p["license"], "ecosystem": "cargo"}
-            for p in cargo["packages"] if p["source"]]
-for name, dep in json.loads((root / "ui/package-lock.json").read_text())["packages"].items():
-    if name:
-        packages.append({"name": name.split("node_modules/")[-1], "version": dep["version"],
-                         "license": dep.get("license"), "ecosystem": "npm", "dev": dep.get("dev", False)})
-files["dependencies.json"] = json.dumps(packages, sort_keys=True, indent=2).encode()
-for package in cargo["packages"]:
-    if not package["source"]:
-        continue
-    folder = Path(package["manifest_path"]).parent
-    for entry in folder.iterdir():
-        if entry.name.upper().startswith(("LICENSE", "COPYING", "NOTICE")) and entry.is_file():
-            files["licenses/" + package["name"] + "-" + package["version"] + "/" + entry.name] = entry.read_bytes()
-for name in ["react", "react-dom", "scheduler"]:
-    license_file = root / "ui/node_modules" / name / "LICENSE"
-    if license_file.is_file():
-        files["licenses/" + name + "/LICENSE"] = license_file.read_bytes()
+files.update(collect())
+
 def sha(data):
     return hashlib.sha256(data).hexdigest()
 metadata = {"revision": revision, "platform": machine, "rustc": subprocess.check_output(["rustc", "-V"], text=True).strip(),

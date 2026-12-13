@@ -1,0 +1,4 @@
+Pinghub
+Copyright 2026 Athul Nandaswaroop and the Pinghub contributors
+
+Pinghub uses Cloudflare's Pingora for proxying and React for the dashboard.

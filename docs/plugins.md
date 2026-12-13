@@ -66,7 +66,15 @@ pinghub-plugin test traffic
 pinghub-plugin pack traffic "$key" traffic.phplug
 ```
 
-Edit the generated manifest, defaults, panel definitions, fixture and license. Use a stable lower-case dotted ID, a semantic version and `apiVersion` 1. Each of the 1–12 panels has a unique label, a unit and one JSON Pointer into the approved source. Missing or nonnumeric values produce a blank. Include all required permissions and no extra ones.
+The starter and the official Hostinger plugin include the Apache 2.0 license
+and Pinghub's notice in their `LICENSE` files. Independent plugins can use
+a different license. If you reuse starter code, keep its attribution and
+Apache terms, mark modified files and include the terms for your additions.
+The package has one `LICENSE` file, so include applicable third-party notices
+there before signing. The packer checks for a nonempty file and signs its
+contents. The publisher is responsible for the terms.
+
+Edit the generated manifest, defaults, panel definitions and fixture. Use a stable lower-case dotted ID, a semantic version and `apiVersion` 1. Each of the 1–12 panels has a unique label, a unit and one JSON Pointer into the approved source. Missing or nonnumeric values produce a blank. Include all required permissions and no extra ones.
 
 | Source | Required grants besides `dashboard.panel` | Inputs | Minimum |
 | --- | --- | --- | --- |

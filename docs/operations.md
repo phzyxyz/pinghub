@@ -374,4 +374,31 @@ CI manual submission accepts `Idempotency-Key`. Reuse a key only for the same pi
 
 Workloads supports `?offset=0&profile=http` with total and pages of up to 200 rows. Access log drops and disk errors are cumulative since startup. Review them in Diagnostics. A configured service without an active probe has no verified health. A private database labeled TCP reachable still requires an authenticated operation to verify readiness. Archive an inactive deployment plan from its detail page. The archive retains metadata in `deployments/.archive` and never deletes data volumes.
 
-Build production console assets with `npm ci` and `npm run build` from `ui`. Set `PINGHUB_BUILD_ID` to the full clean Git commit before the locked release build. Build the daemon, CLI and [optional monitor companion](plugins.md) with `cargo build --locked --release -p pinghubd -p pinghub-plugin`. Run `python3 scripts/package-release.py OUTPUT` in that environment. The local archive includes a manifest, a dependency list, available license files, the operator guides, the CI publishing helper and the unsigned Hostinger reference files. Packaging checks the extracted binaries and runs the offline monitor fixture. Use `--signing-key` with a release-controlled signing key for distribution. The script never publishes a package. Review license and image notices before distributing.
+## Building a release
+
+Build production console assets with `npm ci` and `npm run build` from `ui`.
+Set `PINGHUB_BUILD_ID` to the full clean Git commit. Build the daemon, CLI
+and [optional monitor companion](plugins.md) with
+`cargo build --locked --release -p pinghubd -p pinghub-plugin`.
+
+For a dependency update, run `cargo deny --workspace --locked check licenses`
+with cargo-deny and review changes to both lockfiles. The license policy
+in `deny.toml` allows MPL 2.0 for the five reviewed versions. Review source
+availability before changing those entries. Run `python3 scripts/lab-licenses.py`
+after installing the dashboard dependencies to check notice coverage.
+
+Run `python3 scripts/package-release.py OUTPUT` in that build environment.
+Use Python 3.12 or newer for packaging. Keep the Cargo registry cache and
+the Rust toolchain's standard library copyright file available. The release
+script checks registry archives against the lockfile and includes the
+[third-party notices and corresponding source](../THIRD_PARTY.md). It
+also bundles a manifest, the operator guides, the CI publishing helper and
+the unsigned Hostinger reference files. It checks the extracted binaries
+and runs the offline monitor fixture. Use `--signing-key` with a
+release-controlled signing key for distribution. The script never publishes.
+
+For a standalone notice directory, run
+`python3 scripts/release_notices.py OUTPUT` with an empty destination.
+The Docker build uses the same collector. Review OS packages and their
+corresponding source obligations against the actual image digest before
+publishing an image. Keep the notice directory with the binaries.
