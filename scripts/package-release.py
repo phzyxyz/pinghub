@@ -34,7 +34,15 @@ for name in binaries:
     if revision not in info:
         raise SystemExit("Build identifier mismatch in " + name)
     files[name] = exe.read_bytes()
-for name in ["README.md", "LICENSE", "CHANGELOG.md", "config.server.yaml", "docs/first-use.md", "docs/operations.md", "docs/stabilization.md", "docs/plugins.md"]:
+# Only ship reviewed files. A publisher's working directory may also contain keys.
+for name in (
+    "README.md", "LICENSE", "CHANGELOG.md", "config.server.yaml", "scripts/publish.py",
+    "docs/first-use.md", "docs/operations.md", "docs/cicd-switch.md", "docs/docker-discovery.md",
+    "docs/deployment-plan.md", "docs/deployment-validation.md", "docs/stabilization.md",
+    "docs/stabilization-validation.md", "docs/stabilization-performance.json", "docs/plugins.md",
+    "plugins/hostinger/manifest.json", "plugins/hostinger/config.schema.json",
+    "plugins/hostinger/fixture.json", "plugins/hostinger/panels.json", "plugins/hostinger/LICENSE",
+):
     files[name] = (root / name).read_bytes()
 cargo = json.loads(subprocess.check_output(["cargo", "metadata", "--locked", "--format-version", "1"], cwd=root))
 packages = [{"name": p["name"], "version": p["version"], "license": p["license"], "ecosystem": "cargo"}
@@ -78,4 +86,7 @@ with tempfile.TemporaryDirectory() as tmp, tarfile.open(out) as archive:
             raise SystemExit("Archive verification failed for " + name)
     for name in binaries:
         subprocess.run([str(Path(tmp) / stem / name), "--version"], check=True)
+    # Exercise the documented offline example using only the extracted files.
+    subprocess.run([str(Path(tmp) / stem / ("pinghub-plugin" + suffix)), "test", "plugins/hostinger"],
+                   cwd=Path(tmp) / stem, check=True)
 print(receipt.read_text().strip())

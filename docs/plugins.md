@@ -4,7 +4,7 @@ Pinghub accepts a signed `.phplug` file from a publisher the operator already tr
 
 ## Install the Hostinger reference package
 
-1. Build the dashboard and the daemon with its companion. For a source checkout, use the following commands at the repository root.
+1. For a native release, unpack the archive, add its binary directory to your `PATH` and run the commands in step 2 from that directory. The reference package is included as unsigned source. For a source checkout, build the dashboard and the daemon with its companion at the repository root.
 
    ```sh
    (cd ui && npm ci && npm run build)
