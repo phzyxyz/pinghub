@@ -10,7 +10,7 @@ const TICKS = Array.from({ length: 32 }, (_, index) => index);
 const count = (point: Point) => point.s2xx + point.s3xx + point.s4xx + point.s5xx;
 const axisCount = new Intl.NumberFormat(undefined, { notation: "compact", maximumFractionDigits: 1 });
 
-export function SystemPage() {
+export function SystemPage({ viewer }: { viewer: boolean }) {
   const [data, setData] = useState<Overview>();
   const [error, setError] = useState("");
   const [cpuTrail, setCpuTrail] = useState<number[]>([]);
@@ -51,9 +51,10 @@ export function SystemPage() {
   return <div className="system-screen">
     <header className="system-hero">
       <h1>System</h1>
+      {!viewer && <a className="btn proxy-start" href="#/deployments?task=proxy">Add reverse proxy</a>}
       <div className="system-signal" data-tone={error || faultCount ? "fault" : data ? "online" : "idle"}>
         <span className="signal-light" aria-hidden="true" />
-        {faultCount && !error ? <>
+        {faultCount && !error && !viewer ? <>
           {upstreamFaults > 0 && <a href="#/services">{upstreamFaults} degraded</a>}
           {certificateFaults > 0 && <a href="#/certificates">{certificateFaults} certificate {certificateFaults === 1 ? "alert" : "alerts"}</a>}
         </> : status}
@@ -61,6 +62,12 @@ export function SystemPage() {
     </header>
     {error && <p className="error" role="alert">{error}</p>}
 
+    {data?.routeCount === 0 && !viewer && <nav className="first-steps" aria-label="First deployment">
+      <span>Already running an app? Add a reverse proxy to give it a domain.</span>
+      <a href="#/deployments?task=app">Start an app</a>
+      <a href="#/sites">Publish a site</a>
+      <a href="#/deployments?task=infra">Database or cache</a>
+    </nav>}
     {!error && <MonitorStrip items={data?.plugins} />}
     <section className="system-instruments" aria-label="System instruments">
       <div className="hardware-stack">
@@ -127,19 +134,19 @@ export function SystemPage() {
           <p>{data ? faultCount ? "Issues to review" : "No issues detected" : "Awaiting telemetry"}</p>
         </div>
         <dl className="health-summary">
-          <div><dt>Upstreams</dt><dd><span className="signal-light" data-fault={upstreamFaults > 0} />{data ? upstreamFaults ? upstreamFaults + " degraded" : data.upstreams.length ? "Healthy" : "None" : "—"}</dd></div>
-          <div><dt>Certificates</dt><dd><span className="signal-light" data-fault={certificateFaults > 0} />{certificateFaults ? certificateFaults + " need review" : certificates.length || "—"}</dd></div>
+          <div><dt>Upstreams</dt><dd><span className="signal-light" data-fault={upstreamFaults > 0} />{data ? upstreamFaults ? upstreamFaults + " degraded" : (data.upstreamCount ?? data.upstreams.length) ? "Healthy" : "None" : "—"}</dd></div>
+          <div><dt>Certificates</dt><dd><span className="signal-light" data-fault={certificateFaults > 0} />{certificateFaults ? certificateFaults + " need review" : data?.certificateCount || certificates.length || "—"}</dd></div>
         </dl>
         {!!certificateFaults && <ul className="certificate-notices">{certificates.filter((record) => record.attention).slice(0, 4).map((record) =>
           <li key={record.name}>{record.name} <strong>{record.daysLeft < 0 ? "Expired" : record.daysLeft + " d"}</strong></li>
         )}</ul>}
-        <a className="instrument-link" href={certificateFaults ? "#/certificates" : "#/workloads"}>
+        {!viewer && <a className="instrument-link" href={certificateFaults ? "#/certificates" : "#/workloads"}>
           {certificateFaults ? "View certificates" : "Inspect workloads"} <span aria-hidden="true">→</span>
-        </a>
+        </a>}
       </article>
     </section>
 
-    <section className="instrument upstream-ledger">
+    {!viewer && <section className="instrument upstream-ledger">
       <header className="instrument-heading"><span className="instrument-label"><HardwareIcon kind="network" /><h2>Upstreams</h2></span>
         <a href="#/services" className="instrument-link">Manage services <span aria-hidden="true">→</span></a></header>
       <div className="upstream-scroll" tabIndex={0} aria-label="Upstream table">
@@ -151,7 +158,7 @@ export function SystemPage() {
           </tr>)}</tbody></table>
       </div>
       {!data?.upstreams.length && <p className="sub">{data ? "No upstreams configured." : "Waiting for upstream data."}</p>}
-    </section>
+    </section>}
   </div>;
 }
 

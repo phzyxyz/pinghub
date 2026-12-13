@@ -801,3 +801,34 @@ summary:focus-visible { outline: 2px solid var(--copper-2); outline-offset: 3px;
 .monitor-strip a:hover { text-decoration: underline; }
 .monitor-strip strong { color: var(--ink); }
 .monitor-strip [data-alert=true] { border-color: var(--bad); color: var(--bad); }
+
+/* Use the console palette and compact input rhythm in both themes. */
+.ph-dialog {
+  background: var(--panel); color: var(--ink); border: 1px solid var(--line);
+  border-top: 2px solid var(--copper-2); margin: auto; max-width: 94vw; max-height: 90dvh;
+  box-shadow: 0 26px 72px rgb(0 0 0 / .22); overflow-wrap: anywhere;
+}
+.ph-dialog::backdrop { background: rgb(5 11 20 / .54); }
+.verify .login { padding: 0; min-height: 0; display: block; }
+.verify .login-card { padding: .5rem; border: none; max-width: 100%; }
+.verify { width: min(25rem, 94vw); }
+.verify > button { margin: .5rem; }
+details.tune { margin: .55rem 0; border: 1px solid var(--line); background: var(--panel-2); padding: 0 .9rem; }
+details.tune summary { cursor: pointer; font-size: .93rem; font-weight: 600; color: var(--ink); padding: .78rem 0; overflow-wrap: anywhere; }
+details.tune[open] { padding-bottom: .7rem; }
+details.tune[open] summary { color: var(--copper-2); }
+details.tune > .form-grid { margin-top: .3rem; }
+.server.simple { grid-template-columns: minmax(0,1fr) auto; }
+.server input { min-width: 0; margin-bottom: 0; }
+.first-steps { display: flex; gap: .8rem 1.5rem; flex-wrap: wrap; align-items: center; margin: 0 0 1.15rem; font-size: .93rem; }
+.first-steps span { color: var(--muted); margin-right: auto; }
+.first-steps a, .ph-dialog a, .route-index a, .releases .hint a, .job-summary a { color: var(--copper-2); font-weight: 600; text-underline-offset: .2em; }
+.first-steps a:hover, .ph-dialog a:hover, .route-index a:hover { text-decoration: underline; }
+.route-index a.btn, .system-hero a.btn { color: var(--on); text-decoration: none; }
+.system-hero .proxy-start { margin-left: auto; }
+@media (max-width: 530px) {
+  .first-steps { gap: .6rem .85rem; }
+  .system-hero .system-signal { flex-basis: auto; }
+  .server:not(.simple) { grid-template-columns: minmax(0,1fr) 4rem; }
+  .server:not(.simple) .btn { grid-column: 1 / -1; justify-self: end; }
+}

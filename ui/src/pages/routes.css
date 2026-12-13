@@ -1,0 +1,13 @@
+.route-index .first-steps input { max-width: 24rem; margin: 0 auto 0 0; }
+.route-rows { padding-block: 0; }
+.route-rows article { display: grid; grid-template-columns: 1.2fr auto 1.2fr .9fr .7fr; gap: 1rem; align-items: center; padding-block: 1.1rem; overflow-wrap: anywhere; }
+.route-rows article + article { border-top: 1px solid var(--line); }
+.route-rows article ~ p { display: none; }
+.route-rows div { display: grid; min-width: 0; gap: .22rem; }
+.route-rows small, .route-rows code { color: var(--muted); font-size: .8rem; }
+.route-arrow { color: var(--copper-2); }
+@media (max-width: 880px) {
+  .route-rows article { grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: start; }
+  .route-arrow { display: none; }
+}
+@media (max-width: 460px) { .route-rows article { grid-template-columns: 1fr; } }

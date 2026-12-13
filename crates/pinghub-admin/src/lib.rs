@@ -44,6 +44,8 @@ mod workload_logs;
 mod docker_discovery;
 mod plugins;
 mod diagnostics;
+mod security;
+use security::{require_session, login, session, logout};
 use sha2::Digest;
 use subtle::ConstantTimeEq;
 use tokio_stream::wrappers::BroadcastStream;
@@ -94,7 +96,8 @@ pub struct Admin {
     access_preview: tokio::sync::Mutex<()>,
     log_readers: Arc<tokio::sync::Semaphore>,
     insights: tokio::sync::Mutex<HashMap<(bool, bool), (Instant, Arc<serde_json::Value>)>>,
-    sessions: Mutex<HashMap<String, Instant>>,
+    security: security::Settings,
+    sessions: Mutex<HashMap<String, security::Session>>,
     lockouts: Mutex<LoginAttempts>,
 }
 
@@ -148,6 +151,7 @@ impl Admin {
             access_preview: tokio::sync::Mutex::new(()),
             log_readers: Arc::new(tokio::sync::Semaphore::new(2)),
             insights: tokio::sync::Mutex::new(HashMap::new()),
+            security: Default::default(),
             sessions: Mutex::new(HashMap::new()),
             lockouts: Mutex::new(LoginAttempts::default()),
         }
@@ -250,6 +254,7 @@ pub async fn serve(state: Arc<Admin>, socket: std::net::TcpListener, shutdown: i
 fn router(state: Arc<Admin>) -> Router {
     let app = Router::new()
         .route("/api/login", post(login))
+        .route("/api/reauth", post(login))
         .route("/api/logout", post(logout))
         .route("/api/session", get(session))
         .route("/api/overview", get(overview))
@@ -295,82 +300,28 @@ fn router(state: Arc<Admin>) -> Router {
         .with_state(state)
 }
 
-async fn require_session(
-    State(state): State<Arc<Admin>>,
-    ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    request: axum::extract::Request,
-    next: Next,
-) -> Response {
-    let path = request.uri().path().to_string();
-    if path == "/api/login" || path == "/api/session" || cicd::is_public(&path) || (!path.starts_with("/api") && path != "/metrics") {
-        return next.run(request).await;
-    }
-    if path == "/metrics" && is_loopback(&state) {
-        return next.run(request).await;
-    }
-    if session_token(&state, request.headers()).is_some() {
-        return next.run(request).await;
-    }
-    let _ = peer;
-    (StatusCode::UNAUTHORIZED, Json(msg("sign in required"))).into_response()
-}
-
-async fn login(
-    State(state): State<Arc<Admin>>,
-    ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    Json(body): Json<LoginBody>,
-) -> Response {
-    let policy = state.snapshot.load().config.traffic_protection.login_lockout.unwrap_or_default();
-    let valid = ct_eq(&body.user, &state.user) && ct_eq(&body.password, &state.password);
-    let result = state.lockouts.lock().expect("lockouts").check(policy, peer.ip(), valid, Instant::now());
-    match result {
-        Ok(true) => {}
-        Ok(false) => return (StatusCode::UNAUTHORIZED, Json(msg("unknown user or password"))).into_response(),
-        Err(wait) => {
-            state.metrics.record_protection(pinghub_observe::ProtectionEvent::LoginLockout);
-            return (StatusCode::TOO_MANY_REQUESTS, [(header::RETRY_AFTER, wait.to_string())],
-                Json(msg(format!("sign-in temporarily limited; try again in {wait} seconds")))).into_response();
-        }
-    }
-    let token = fresh_token();
-    state.sessions.lock().expect("sessions").insert(token.clone(), Instant::now() + Duration::from_secs(12 * 60 * 60));
-    let cookie = format!("pinghub_session={token}; HttpOnly; SameSite=Lax; Path=/");
-    (
-        StatusCode::OK,
-        [(header::SET_COOKIE, cookie)],
-        Json(SessionView { authenticated: true, user: state.user.clone(), cicd_enabled: state.cicd.is_enabled() }),
-    )
-        .into_response()
-}
-
-async fn logout(State(state): State<Arc<Admin>>, headers: HeaderMap) -> Response {
-    if let Some(token) = cookie(&headers, "pinghub_session") {
-        state.sessions.lock().expect("sessions").remove(&token);
-    }
-    let cookie = "pinghub_session=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0";
-    (StatusCode::OK, [(header::SET_COOKIE, cookie)], Json(msg("signed out"))).into_response()
-}
-
-async fn session(State(state): State<Arc<Admin>>, headers: HeaderMap) -> Json<SessionView> {
-    let authenticated = session_token(&state, &headers).is_some();
-    Json(SessionView {
-        cicd_enabled: authenticated && state.cicd.is_enabled(),
-        authenticated,
-        user: if authenticated { state.user.clone() } else { String::new() },
-    })
-}
-
-async fn overview(State(state): State<Arc<Admin>>) -> Response {
+async fn overview(State(state): State<Arc<Admin>>, axum::Extension(observer): axum::Extension<security::Observer>) -> Response {
+    let render = |view: &Dash| {
+        if !observer.0 { return Json(view).into_response(); }
+        // Explicit subset: no endpoint URLs, names, provider details or certificate errors.
+        let m = &view.metrics;
+        Json(serde_json::json!({
+            "rps": m.rps, "p95Ms": m.p95_ms, "errorRatio": m.error_ratio, "series": m.series,
+            "bytesIn": m.bytes_in, "bytesOut": m.bytes_out, "routers": [], "upstreams": [],
+            "system": view.system, "degraded": view.degraded, "certificateAlerts": view.certificate_alerts,
+            "upstreamCount": m.upstreams.len(), "certificateCount": view.certificates.len()
+        })).into_response()
+    };
     let mut cached = state.dashboard.lock().await;
     if let Some((_, view)) = cached.as_ref().filter(|(time, _)| time.elapsed() < Duration::from_secs(2)) {
-        return Json(view.as_ref()).into_response();
+        return render(view.as_ref());
     }
     let source = state.clone();
     match tokio::task::spawn_blocking(move || dashboard(&source)).await {
         Ok(next) => {
             let next = Arc::new(next);
             *cached = Some((Instant::now(), next.clone()));
-            Json(next.as_ref()).into_response()
+            render(next.as_ref())
         }
         Err(_) => (StatusCode::SERVICE_UNAVAILABLE, Json(msg("Telemetry sampling was interrupted."))).into_response(),
     }
@@ -397,6 +348,7 @@ fn dashboard(state: &Admin) -> Dash {
     metrics.upstreams.truncate(100);
     metrics.routers.truncate(32);
     Dash {
+        route_count: state.snapshot.load().config.http.routers.len(),
         plugins: state.plugins.summaries(),
         metrics,
         system: pinghub_host::system(),
@@ -409,6 +361,7 @@ fn dashboard(state: &Admin) -> Dash {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Dash {
+    route_count: usize,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     plugins: Vec<serde_json::Value>,
     #[serde(flatten)]
@@ -656,7 +609,8 @@ async fn history_restore(State(state): State<Arc<Admin>>, headers: HeaderMap, Pa
 }
 
 async fn put_router(State(state): State<Arc<Admin>>, headers: HeaderMap, Path(name): Path<String>, Json(mut body): Json<RouteSpec>) -> Response {
-    edit(&state, &headers, |config| {
+    let key = name.clone();
+    edit_checked(&state, &headers, |config| config.http.routers.contains_key(&key), |config| {
         if let Some(existing) = config.http.routers.get(&name) {
             body.access_policy.clone_from(&existing.access_policy);
         }
@@ -673,7 +627,8 @@ async fn delete_router(State(state): State<Arc<Admin>>, headers: HeaderMap, Path
 }
 
 async fn put_service(State(state): State<Arc<Admin>>, headers: HeaderMap, Path(name): Path<String>, Json(body): Json<Service>) -> Response {
-    edit(&state, &headers, |config| {
+    let key = name.clone();
+    edit_checked(&state, &headers, |config| config.http.services.contains_key(&key), |config| {
         config.http.services.insert(name, body);
     })
     .await
@@ -687,7 +642,8 @@ async fn delete_service(State(state): State<Arc<Admin>>, headers: HeaderMap, Pat
 }
 
 async fn put_middleware(State(state): State<Arc<Admin>>, headers: HeaderMap, Path(name): Path<String>, Json(body): Json<Middleware>) -> Response {
-    edit(&state, &headers, |config| {
+    let key = name.clone();
+    edit_checked(&state, &headers, |config| config.http.middlewares.contains_key(&key), |config| {
         config.http.middlewares.insert(name, body);
     })
     .await
@@ -790,7 +746,8 @@ async fn delete_middleware(State(state): State<Arc<Admin>>, headers: HeaderMap, 
 }
 
 async fn put_entrypoint(State(state): State<Arc<Admin>>, headers: HeaderMap, Path(name): Path<String>, Json(body): Json<EntryPoint>) -> Response {
-    edit(&state, &headers, |config| {
+    let key = name.clone();
+    edit_checked(&state, &headers, |config| config.entry_points.contains_key(&key), |config| {
         config.entry_points.insert(name, body);
     })
     .await
@@ -882,6 +839,16 @@ async fn metrics(State(state): State<Arc<Admin>>) -> impl IntoResponse {
 }
 
 async fn assets(uri: axum::http::Uri) -> Response {
+    let mut response = console_asset(uri);
+    let headers = response.headers_mut();
+    headers.insert(header::X_FRAME_OPTIONS, "DENY".parse().unwrap());
+    headers.insert(header::X_CONTENT_TYPE_OPTIONS, "nosniff".parse().unwrap());
+    headers.insert(header::REFERRER_POLICY, "no-referrer".parse().unwrap());
+    headers.insert(header::CONTENT_SECURITY_POLICY, "frame-ancestors 'none'; base-uri 'none'; object-src 'none'".parse().unwrap());
+    response
+}
+
+fn console_asset(uri: axum::http::Uri) -> Response {
     if uri.path() == "/api" || uri.path().starts_with("/api/") {
         return (StatusCode::NOT_FOUND, Json(msg("endpoint not found"))).into_response();
     }
@@ -905,9 +872,16 @@ async fn assets(uri: axum::http::Uri) -> Response {
 }
 
 async fn edit(state: &Arc<Admin>, headers: &HeaderMap, change: impl FnOnce(&mut Config)) -> Response {
+    edit_checked(state, headers, |_| false, change).await
+}
+
+async fn edit_checked(state: &Arc<Admin>, headers: &HeaderMap, exists: impl FnOnce(&Config) -> bool, change: impl FnOnce(&mut Config)) -> Response {
     let _guard = state.write.lock().await;
     if let Err(response) = check_revision(state, headers) { return response; }
     let old = state.snapshot.load_full();
+    if headers.get(header::IF_NONE_MATCH).is_some_and(|h| h == "*") && exists(&old.config) {
+        return (StatusCode::CONFLICT, Json(msg("That name is already in use. Choose a different name or edit the existing item."))).into_response();
+    }
     let mut config = old.config.clone();
     change(&mut config);
     restore_secrets(&mut config, &old.config);
@@ -1111,17 +1085,6 @@ fn restore_secrets(config: &mut Config, previous: &Config) {
     }
 }
 
-fn session_token(state: &Admin, headers: &HeaderMap) -> Option<String> {
-    let token = cookie(headers, "pinghub_session")?;
-    let mut sessions = state.sessions.lock().expect("sessions");
-    let expires = sessions.get(&token).copied()?;
-    if expires < Instant::now() {
-        sessions.remove(&token);
-        return None;
-    }
-    Some(token)
-}
-
 fn cookie(headers: &HeaderMap, name: &str) -> Option<String> {
     let raw = headers.get(header::COOKIE)?.to_str().ok()?;
     for part in raw.split(';') {
@@ -1199,12 +1162,6 @@ fn content_type(path: &str) -> &'static str {
 }
 
 #[derive(Deserialize)]
-struct LoginBody {
-    user: String,
-    password: String,
-}
-
-#[derive(Deserialize)]
 struct YamlBody {
     yaml: String,
 }
@@ -1258,14 +1215,6 @@ struct ExplainRow {
 struct ExplainClause {
     text: String,
     matched: bool,
-}
-
-#[derive(Serialize)]
-struct SessionView {
-    #[serde(rename = "cicdEnabled")]
-    cicd_enabled: bool,
-    authenticated: bool,
-    user: String,
 }
 
 #[derive(Serialize)]

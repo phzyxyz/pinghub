@@ -1,0 +1,9 @@
+.guide { width: min(37rem, 94vw); max-height: min(43rem, 88dvh); padding: 0 1.35rem 1.35rem; }
+.guide header, .guide nav { display: flex; flex-wrap: wrap; align-items: center; gap: .65rem 1rem; }
+.guide header { position: sticky; top: 0; justify-content: space-between; padding-block: 1rem; background: var(--panel); }
+.guide h2, .guide h3 { margin: 0; }
+.guide h3 { font-size: 1.15rem; }
+.guide section { border-top: 1px solid var(--line); padding-block: 1rem; }
+.guide p { line-height: 1.55; margin: .6rem 0; }
+.guide .hint { font-size: .92rem; }
+.guide nav { margin-top: 1rem; font-size: .9rem; }

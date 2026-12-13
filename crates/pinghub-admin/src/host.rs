@@ -432,6 +432,10 @@ pub(crate) async fn attach(state: &Arc<Admin>, name: &str, host: &str, upstream:
 }
 
 pub(crate) async fn attach_restoring(state: &Arc<Admin>, name: &str, host: &str, upstream: &str, saved: Option<&RouteSpec>) -> Response {
+    attach_with_certificate(state, name, host, upstream, saved, "", "").await
+}
+
+pub(crate) async fn attach_with_certificate(state: &Arc<Admin>, name: &str, host: &str, upstream: &str, saved: Option<&RouteSpec>, resolver: &str, email: &str) -> Response {
     if host.trim().is_empty() { return detach(state, name).await; }
     let _guard = state.write.lock().await;
     let mut config = state.snapshot.load().config.clone();
@@ -442,7 +446,10 @@ pub(crate) async fn attach_restoring(state: &Arc<Admin>, name: &str, host: &str,
     }) {
         return fail("Enter a valid hostname for the attached route.".into());
     }
-    let result = update_route(&mut config, name, &host, upstream);
+    let result = update_route(&mut config, name, &host, upstream).and_then(|_| {
+        if saved.is_some() { return Ok(()); }
+        choose_certificate(state, &mut config, name, &host, resolver, email)
+    });
     if let Err(error) = result {
         return (StatusCode::CONFLICT, Json(json!({"message": error}))).into_response();
     }
@@ -452,6 +459,51 @@ pub(crate) async fn attach_restoring(state: &Arc<Admin>, name: &str, host: &str,
     }
     if config == state.snapshot.load().config { return StatusCode::NO_CONTENT.into_response(); }
     crate::commit_locked(state, config).await
+}
+
+/// Preview and attachment share this check. No writes, challenges or issuer calls in preview.
+pub(crate) fn choose_certificate(state: &Admin, config: &mut pinghub_config::Config, name: &str,
+    host: &str, requested: &str, email: &str) -> Result<(), String> {
+    if requested.is_empty() { return Ok(()); }
+    let tls = config.http.routers.get_mut(name).and_then(|router| router.tls.as_mut())
+        .ok_or("Enable an HTTPS listener before selecting an issuer.")?;
+    let resolvers = &mut config.certificates_resolvers;
+    let choice = if requested == "@public" {
+        // Preserve the first resolver, also used for existing implicit routes and storage.
+        let (last, _) = resolvers.last_key_value().ok_or("Configure certificate storage in Config first.")?;
+        let key = resolvers.iter().find(|(_, r)| r.acme.ca == "letsencrypt" && r.acme.email == email && r.acme.http_challenge.is_some())
+            .map(|(key, _)| key.clone());
+        if let Some(key) = key { key } else {
+            if resolvers.values().any(|r| r.acme.ca == "letsencrypt") {
+                return Err("Select the existing Let's Encrypt issuer or update its account in Config.".into());
+            }
+            let key = if last.as_str() < "public" { "public".to_string() } else { format!("{last}-public") };
+            let storage = resolvers.values().next().unwrap().acme.storage.clone();
+            let point = config.entry_points.iter().find(|(_, e)| e.tcp.is_none() && e.http.tls.is_none())
+                .ok_or("HTTP-01 needs a plain HTTP listener reachable on public port 80.")?.0.clone();
+            let (user, domain) = email.split_once('@').unwrap_or_default();
+            if user.is_empty() || !domain.contains('.') || domain.contains('@') || email.len() > 254 ||
+                email.bytes().any(|b| !b.is_ascii_graphic()) {
+                return Err("Enter a valid email for the ACME account.".into());
+            }
+            resolvers.insert(key.clone(), pinghub_config::CertResolver { acme: pinghub_config::AcmeConfig {
+                ca: "letsencrypt".into(), storage, email: email.into(), dns_challenge: None,
+                http_challenge: Some(pinghub_config::HttpChallenge { entry_point: point }),
+            }});
+            key
+        }
+    } else { requested.to_owned() };
+    let ca = &resolvers.get(&choice).ok_or("Issuer changed. Review the available issuers.")?.acme.ca;
+    if ca != "internal" && (pinghub_acme::is_local_name(host) || !host.contains('.')) {
+        return Err("Use the private issuer for a local name or IP address.".into());
+    }
+    if let Some(record) = state.certs.get(host) {
+        if !record.cert_pem.is_empty() && record.issuer != *ca {
+            return Err("An existing certificate uses a different issuer. Review Certificates before changing trust.".into());
+        }
+    }
+    tls.cert_resolver = Some(choice);
+    Ok(())
 }
 
 fn owned(config: &pinghub_config::Config, name: &str) -> Result<bool, String> {

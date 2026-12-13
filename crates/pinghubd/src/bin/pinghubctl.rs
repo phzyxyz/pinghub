@@ -120,7 +120,7 @@ fn run() -> Result<()> {
         base,
         "POST",
         "/api/login",
-        Some(&json!({"user": user, "password": password})),
+        Some(&json!({"user": user, "password": password, "code": std::env::var("PINGHUB_ADMIN_CODE").unwrap_or_default()})),
         None,
     )?;
     let token = login

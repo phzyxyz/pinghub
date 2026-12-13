@@ -18,7 +18,7 @@ use tokio::process::Command;
 
 use crate::{
     fresh_token,
-    host::{attach_restoring, detach},
+    host::{attach_with_certificate, detach},
     msg, Admin,
 };
 
@@ -162,6 +162,10 @@ struct Spec {
     existing: String,
     #[serde(default)]
     hostname: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    certificate_resolver: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    acme_email: String,
     #[serde(default = "default_readiness")]
     readiness: String,
     #[serde(default)]
@@ -242,6 +246,8 @@ struct Draft {
     start: bool,
     #[serde(default)]
     create_only: bool,
+    #[serde(default)]
+    reviewed_revision: Option<String>,
     #[serde(default)]
     generation: Option<u64>,
 }
@@ -548,6 +554,8 @@ async fn index(
         }
     }
     Json(json!({
+        "issuers": state.snapshot.load().config.certificates_resolvers.iter()
+            .map(|(name,r)| json!({"name":name,"ca":r.acme.ca})).collect::<Vec<_>>(),
         "catalog": CATALOG, "executionEngine": execution_engine(),
         "network": std::env::var("PINGHUB_DEPLOYMENT_NETWORK").ok(),
         "networks": allowed_networks(),
@@ -609,7 +617,17 @@ async fn archive(
 
 async fn detail(State(state): State<Arc<Admin>>, IdPath(name): IdPath<String>) -> Response {
     match read_record(&root(&state), &name) {
-        Ok(record) => Json(record.view(true)).into_response(),
+        Ok(record) => {
+            let mut result = record.view(true);
+            if let Some(active) = &record.current {
+                let snapshot = state.snapshot.load();
+                let key = format!("deployment-{name}");
+                if let Some(route) = snapshot.config.http.routers.get(&key) {
+                    result["listener"] = listener(&state, &snapshot.config, route, &active.spec.hostname);
+                }
+            }
+            Json(result).into_response()
+        },
         Err(error) => problem(StatusCode::NOT_FOUND, error),
     }
 }
@@ -690,6 +708,11 @@ fn validate_options(s: &Spec, r: Recipe) -> Result<(), String> {
 }
 
 fn validate(spec: &Spec) -> Result<Recipe, String> {
+    if (spec.hostname.is_empty() && !spec.certificate_resolver.is_empty()) ||
+        (spec.certificate_resolver != "@public" && !spec.acme_email.is_empty()) ||
+        spec.acme_email.len() > 254 || spec.certificate_resolver.len() > 256 {
+        return Err("Review the domain and certificate selection.".into());
+    }
     let mut recipe = recipe(&spec.recipe)?;
     if let Some(port) = spec.container_port {
         if port == 0 || recipe.private || recipe.id == "worker" {
@@ -806,6 +829,16 @@ fn check_edit(
     Ok(())
 }
 
+fn listener(state: &Admin, config: &pinghub_config::Config, route: &pinghub_config::Router, host: &str) -> Value {
+    let resolver = route.tls.as_ref().and_then(|t| t.cert_resolver.as_ref());
+    let acme = resolver.and_then(|key| config.certificates_resolvers.get(key)).map(|r| &r.acme);
+    let issuer = acme.map(|a| if pinghub_acme::is_local_name(host) { "internal" } else { &a.ca });
+    let current = route.tls.as_ref().and_then(|_| state.certs.get(host)).map(|r|
+        json!({"issuer": r.issuer, "status":r.status, "expires": r.not_after_unix}));
+    json!({"entry":route.entry_points, "tls":route.tls.is_some(), "policy":route.access_policy.is_some(),
+        "issuer":issuer, "current":current, "resolver":resolver, "dns":acme.is_some_and(|a|a.dns_challenge.is_some())})
+}
+
 async fn preview(State(state): State<Arc<Admin>>, Json(draft): Json<Draft>) -> Response {
     if !slug(&draft.name) {
         return problem(StatusCode::BAD_REQUEST, "Invalid name.");
@@ -826,7 +859,8 @@ async fn preview(State(state): State<Arc<Admin>>, Json(draft): Json<Draft>) -> R
     if let Err(e) = check_edit(&draft, record.as_ref(), recipe) {
         return problem(StatusCode::CONFLICT, e);
     }
-    let mut candidate = state.snapshot.load().config.clone();
+    let snapshot = state.snapshot.load_full();
+    let mut candidate = snapshot.config.clone();
     let route = format!("deployment-{}", draft.name);
     let endpoint = if spec.existing.is_empty() {
         "http://127.0.0.1:8000"
@@ -844,10 +878,17 @@ async fn preview(State(state): State<Arc<Admin>>, Json(draft): Json<Draft>) -> R
         ) {
             return problem(StatusCode::CONFLICT, e);
         }
-        candidate.http.routers.get(&route).map(|r|json!({"entry":r.entry_points, "tls":r.tls.is_some(), "policy":r.access_policy.is_some()}))
+        let host = spec.hostname.to_ascii_lowercase();
+        if let Err(e) = crate::host::choose_certificate(&state, &mut candidate, &route, &host, &spec.certificate_resolver, &spec.acme_email) {
+            return problem(StatusCode::CONFLICT, e);
+        }
+        if let Some(error) = pinghub_config::validate(&candidate).first() {
+            return problem(StatusCode::CONFLICT, error.message.clone());
+        }
+        candidate.http.routers.get(&route).map(|r| listener(&state, &candidate, r, &host))
     };
     let external = !spec.existing.is_empty();
-    Json(json!({"listener":listener,"external":external,"private":recipe.private,
+    Json(json!({"revision":crate::revision(&state, snapshot.version),"listener":listener,"external":external,"private":recipe.private,
         "inPlace":!external && (recipe.private || !spec.storage_path.is_empty() || recipe.id=="worker" ||
             (spec.host_port.is_some() && std::env::var_os("PINGHUB_DEPLOYMENT_NETWORK").is_none())),
         "exportOnly":!external && execution_engine()!=Some(spec.engine)})).into_response()
@@ -868,6 +909,9 @@ async fn save(State(state): State<Arc<Admin>>, Json(draft): Json<Draft>) -> Resp
         Err(error) => return problem(StatusCode::BAD_REQUEST, error),
     };
     let _gate = state.deployment.lock().await;
+    if draft.reviewed_revision.as_ref().is_some_and(|r| r != &crate::revision(&state, state.snapshot.load().version)) {
+        return problem(StatusCode::CONFLICT, "Routes changed. Go back to settings and review the plan again.");
+    }
     let root = root(&state);
     let existing = read_record(&root, &draft.name);
     if let Err(e) = check_edit(&draft, existing.as_ref().ok(), template) {
@@ -1109,7 +1153,8 @@ async fn execute(
 }
 
 async fn recover(state: &Arc<Admin>, root: &Path, record: &mut Record, message: impl Into<String>) {
-    if record.event(root, "reverting", message).is_err() {
+    let message = message.into();
+    if record.event(root, "reverting", message.clone()).is_err() {
         return;
     }
     let result = async {
@@ -1142,7 +1187,7 @@ async fn recover(state: &Arc<Admin>, root: &Path, record: &mut Record, message: 
             let _ = record.event(
                 root,
                 "failed",
-                "The attempted deployment failed and the prior state was restored",
+                format!("{message} Prior state restored."),
             );
         }
         Err(error) => {
@@ -1465,7 +1510,7 @@ fn compose_file(slot: Option<&str>) -> String {
 fn engine_command(engine: Engine, root: &Path, name: &str, slot: Option<&str>) -> Command {
     let mut command = Command::new(engine.program());
     for (key, _) in std::env::vars_os() {
-        if key.to_string_lossy().starts_with("PH_SECRET_") {
+        if ["PH_SECRET_", "PINGHUB_ADMIN_", "PINGHUB_VIEWER_"].iter().any(|prefix| key.to_string_lossy().to_ascii_uppercase().starts_with(prefix)) {
             command.env_remove(key);
         }
     }
@@ -1544,30 +1589,25 @@ async fn activate(
 }
 
 // A missing executable cannot recover by retrying an HTTP check.
-async fn http_ready(url: &str, seconds: u64) -> Result<bool, String> {
+// Discard the response body, including error bodies. Only curl's three-digit status is captured.
+async fn http_ready(url: &str, seconds: u64) -> Result<(), String> {
     let mut probe = Command::new("curl");
-    probe
-        .args([
-            "-q",
-            "--noproxy",
-            "*",
-            "--fail",
-            "--silent",
-            "--max-time",
-            &seconds.to_string(),
-            "--",
-            url,
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .kill_on_drop(true);
-    match tokio::time::timeout(Duration::from_secs(seconds + 1), probe.status()).await {
-        Ok(Ok(status)) => Ok(status.success()),
-        Ok(Err(_)) => Err(
-            "Cannot run curl for HTTP readiness. Check the daemon's PATH and permissions.".into(),
-        ),
-        Err(_) => Ok(false),
+    probe.args(["-q", "--noproxy", "*", "--globoff", "--silent", "--output",
+        if cfg!(windows) { "NUL" } else { "/dev/null" }, "--write-out", "%{http_code}",
+        "--max-time", &seconds.to_string(), "--", url])
+        .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).kill_on_drop(true);
+    let result = tokio::time::timeout(Duration::from_secs(seconds + 1), probe.output()).await
+        .map_err(|_| "The readiness request timed out.")?
+        .map_err(|_| "Cannot run curl for readiness. Check the daemon's PATH and permissions.")?;
+    let code = std::str::from_utf8(&result.stdout).unwrap_or_default().trim().parse::<u16>().unwrap_or_default();
+    match result.status.code() {
+        Some(0) if (200..400).contains(&code) => Ok(()),
+        Some(0) => Err(format!("HTTP {code}. Choose a path that returns 2xx or 3xx, such as /health.")),
+        Some(6) => Err("The destination name could not be resolved.".into()),
+        Some(7) => Err("Cannot connect. Check the port and address from the Pinghub host.".into()),
+        Some(28) => Err("The readiness request timed out.".into()),
+        Some(35 | 60) => Err("Upstream TLS failed. Check the certificate name and trust chain.".into()),
+        _ => Err("No usable HTTP response. Check the protocol and endpoint.".into()),
     }
 }
 
@@ -1632,17 +1672,17 @@ async fn activate_with_route(
     let readiness = format!("{endpoint}{}", spec.readiness);
     let until = Instant::now() + Duration::from_secs(60);
     loop {
-        if http_ready(&readiness, 2).await? {
-            break;
-        }
-        if Instant::now() >= until {
-            return Err("Application did not become ready on the configured path.".into());
+        match http_ready(&readiness, 2).await {
+            Ok(()) => break,
+            Err(reason) if Instant::now() >= until || (!spec.existing.is_empty() && reason.starts_with("HTTP 4")) ||
+                reason.starts_with("Cannot run curl") => return Err(format!("Readiness {} failed. {reason}", spec.readiness)),
+            Err(_) => {}
         }
         tokio::time::sleep(Duration::from_millis(650)).await;
     }
     let route = format!("deployment-{name}");
     let changed = if !spec.hostname.is_empty() {
-        attach_restoring(state, &route, &spec.hostname, &endpoint, saved)
+        attach_with_certificate(state, &route, &spec.hostname, &endpoint, saved, &spec.certificate_resolver, &spec.acme_email)
             .await
             .status()
             .is_success()

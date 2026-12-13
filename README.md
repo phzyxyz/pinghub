@@ -1,6 +1,6 @@
 # Pinghub
 
-Pinghub is a reverse proxy. The data plane is [Pingora](https://github.com/cloudflare/pingora). The objects are the ones Traefik uses: entrypoints, routers, services, and ordered middleware. Certificates behave the way Caddy's do: public names get a free certificate over HTTP-01, and names that cannot be on the public internet (`localhost`, `.localhost`, `.internal`, `.local`, and IP addresses) are signed by a local CA.
+Pinghub is a reverse proxy. The data plane is [Pingora](https://github.com/cloudflare/pingora). The objects are the ones Traefik uses: entrypoints, routers, services, and ordered middleware. The starter configurations use a private CA. Choose a public issuer explicitly for a public domain. Local names and IP addresses stay local.
 
 The admin console is served by the same process, on `127.0.0.1:9080` by default.
 
@@ -48,7 +48,9 @@ TLS uses rustls, including on Windows. The lockfile includes Pingora 0.9.1 with 
 
 ## Admin
 
-Set `PINGHUB_ADMIN_USER` and `PINGHUB_ADMIN_PASSWORD`. The password is not read from the YAML file. Five failed signs from one address lock that address for five minutes. `/metrics` is open only when the admin listener is a loopback address.
+Start at **System → Add reverse proxy** for an existing app, **Deployments** for containers, or **Processes** for a prepared directory. Press **?** on a console page for help. See the [first connection and access guide](docs/first-use.md) for TLS, authenticator setup and the restricted viewer account.
+
+Set `PINGHUB_ADMIN_USER` and `PINGHUB_ADMIN_PASSWORD`. The password is not read from the YAML file. By default five failed sign-ins from one address lock that address for five minutes. `/metrics` is open only when the admin listener is a loopback address.
 
 Basic-auth users are stored as `name:password`. The API returns `name:***`. Applying that redacted value keeps the stored password.
 

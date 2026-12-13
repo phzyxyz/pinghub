@@ -36,6 +36,7 @@ const PAGES = [
   ["overview", "System"],
   ["workloads", "Workloads"],
   ["migration", "Migration"],
+  ["routes", "Routes"],
   ["deployments", "Deployments"],
   ["projects", "Processes"],
   ["insights", "Insights"],
@@ -171,6 +172,82 @@ async function deep(browserType, name) {
     await login(page);
     await page.getByRole("heading", { name: "System" }).waitFor();
     blame();
+  });
+
+  await check(name + " adds a proxy directly, preserves settings on Back and opens local help", async () => {
+    await page.goto(BASE + "/#/overview");
+    await page.getByRole("link",{name:"Add reverse proxy"}).click();
+    const url = page.getByLabel("Service URL");
+    await url.fill("http://127.0.0.1:3000");
+    await page.getByLabel("Route hostname").fill("guide.localhost");
+    await page.getByRole("button", {name:"Help", exact:true}).click();
+    const guide = page.getByRole("dialog",{name:"Console guide"});
+    await guide.getByLabel("Search help").fill("FastAPI");
+    await guide.getByText(/Already running FastAPI/).waitFor();
+    await page.keyboard.press("Escape");
+    await guide.waitFor({state:"hidden"});
+    if (!await page.getByRole("button",{name:"Help",exact:true}).evaluate(el => document.activeElement === el)) throw new Error("Help lost focus");
+    await page.getByRole("button",{name:"Review deployment"}).click();
+    await page.getByText(/Private CA/).first().waitFor();
+    await page.goBack();
+    if (await url.inputValue() !== "http://127.0.0.1:3000") throw new Error("Review lost draft");
+    await page.goBack();
+    await page.getByRole("heading",{name:"System",exact:true}).waitFor();
+    await page.goto(BASE + "/#/deployments");
+    await page.getByRole("button",{name:"New deployment"}).click();
+    await page.getByRole("button",{name:/^Deploy application/}).click();
+    await page.goBack();
+    await page.getByRole("button",{name:/^Deploy application/}).waitFor();
+  });
+
+  await check(name + " keeps new items separate and resizes both themes", async () => {
+    for (const route of ["entrypoints","routers","middlewares","services"]) {
+      await page.goto(BASE + "/#/" + route);
+      await page.getByRole("button",{name:"New",exact:true}).click();
+      const input = page.getByLabel("Name",{exact:true}).first();
+      await input.fill("fresh");
+      if (await input.inputValue() !== "fresh" || await page.locator(".item.on").count()) throw new Error("New reselected an item");
+    }
+    await page.getByLabel("Server URL 1").waitFor();
+    if (await page.getByLabel("Retries").isVisible()) throw new Error("Timeout defaults should be folded");
+    await page.getByText(/^Timeouts, retries/).click();
+    await page.getByLabel("Retries").fill("2");
+    await page.getByText(/^Timeouts, retries/).click();
+    for (const theme of ["aurora","clean"]) {
+      await setTheme(page, theme);
+      for (const route of ["services", "routes", "deployments?task=proxy"]) {
+        await page.goto(BASE + "/#/" + route);
+        if (route === "services") await page.getByLabel("Server URL 1").waitFor();
+        if (route === "routes") await page.getByLabel("Filter routes").waitFor();
+        if (route.includes("?")) await page.getByLabel("Service URL").waitFor();
+        for (const [width,height] of [[1440,900],[1280,720],[1024,600],[900,900],[850,430],[640,840],[390,844]]) {
+          await page.setViewportSize({width,height});
+          if (await page.evaluate(() => document.documentElement.scrollWidth > innerWidth + 1)) throw new Error("Overflow " + route + " " + width);
+          if (width === 1024 || width === 850) await page.screenshot({path:join(shots, name + "-" + theme + "-" + route.split("?")[0] + width + ".png")});
+        }
+      }
+    }
+    await page.setViewportSize({width:1440,height:900});
+    await page.goto(BASE + "/#/routes");
+    await page.getByRole("link",{name:"whoami",exact:true}).last().click();
+    await page.getByLabel("Server URL 1").waitFor();
+    blame();
+  });
+
+  await check(name + " confirms a pending preview once and preserves the form", async () => {
+    await page.goto(BASE + "/#/deployments?task=proxy");
+    await page.getByLabel("Service URL").fill("http://127.0.0.1:3000");
+    await page.getByLabel("Route hostname").fill("stepup.localhost");
+    const endpoint = "**/api/deployments/preview-plan";
+    await page.route(endpoint, route => route.fulfill({ status:428, json:{reauth:true} }), {times:1});
+    await page.getByRole("button",{name:"Review deployment"}).click();
+    const dialog = page.getByRole("dialog",{name:"Confirm identity"});
+    await dialog.getByLabel("Password").fill(PASSWORD);
+    await dialog.getByRole("button",{name:"Confirm and continue"}).click();
+    await page.getByRole("heading",{name:"Review stepup-localhost"}).waitFor();
+    await page.getByRole("button",{name:"Back to settings"}).click();
+    await page.getByLabel("Service URL").waitFor();
+    pageErrors.length = 0;
   });
 
   for (const [route, title] of PAGES) {
@@ -491,7 +568,7 @@ async function deep(browserType, name) {
     await page.getByRole("heading", {name:"pw-group"}).waitFor();
     await page.locator(".log.plan").getByText(/also-inert/).waitFor();
     await page.locator(".log.plan").getByText(/never-start --verbose/).waitFor();
-    if (!page.url().endsWith("#/deployments")) throw new Error("Group left the deployment inventory.");
+    if (!page.url().includes("#/deployments?task=group")) throw new Error("Group left the deployment inventory.");
     page.once("dialog", dialog => dialog.accept());
     await page.getByRole("button", {name:"Delete",exact:true}).click();
     await page.getByRole("button", {name:"New deployment"}).waitFor();
@@ -500,7 +577,7 @@ async function deep(browserType, name) {
   await check(name + " reviews a PostgreSQL Compose bundle", async () => {
     await page.goto(BASE + "/#/deployments");
     await page.getByRole("button", {name:"New deployment"}).click();
-    await page.getByRole("button", {name:/^Create infrastructure/}).click();
+    await page.getByRole("button", {name:/^Create database or cache/}).click();
     await page.locator(".recipe").filter({ has: page.getByText("PostgreSQL", { exact: true }) }).click();
     await page.getByLabel("Name", { exact: true }).fill("pw-postgres");
     await page.getByRole("button", { name: "Review deployment" }).click();

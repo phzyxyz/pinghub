@@ -71,6 +71,7 @@ export function ProjectsPage() {
             <button className="btn" type="submit">Create</button>
           </form>
         </article>
+        <TemplateCard projects={projects} onError={setError} />
         <div className="projects cluster">
           {!projects.length && (
             <article className="card">
@@ -88,7 +89,7 @@ export function ProjectsPage() {
             />
           ))}
         </div>
-        <TemplateCard projects={projects} onError={setError} />
+
         {editor && (
           <ServiceForm
             project={editor.project}
@@ -225,7 +226,7 @@ function TemplateCard({ projects, onError }: { projects: ProjectView[]; onError:
   };
 
   return (
-    <details className="sheet template-disclosure">
+    <details className="sheet template-disclosure" open={location.hash.includes("task=template")}>
       <summary><Icon name="box" /> Framework template <Icon name="down" /></summary>
       <div className="cluster">
         <div>

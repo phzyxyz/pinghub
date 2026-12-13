@@ -236,8 +236,6 @@ async fn observe(state: &Admin, name: &str, current: &Revision) -> Result<&'stat
             .clone()
     };
     let url = format!("{}{}", endpoint.trim_end_matches('/'), s.readiness);
-    if !http_ready(&url, 3).await? {
-        return Err("Readiness failed.".into());
-    }
+    http_ready(&url, 3).await.map_err(|e| format!("Readiness {} failed. {e}", s.readiness))?;
     Ok("HTTP ready")
 }

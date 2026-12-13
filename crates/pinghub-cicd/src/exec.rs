@@ -260,7 +260,7 @@ async fn run_process(
         if upper.starts_with("PINGHUB_SECRET_") || upper.starts_with("PH_SECRET_")
             || upper.starts_with("PINGHUB_DEPLOYMENT_")
             || upper.starts_with("PINGHUB_PLUGIN_") || upper.starts_with("PINGHUB_HOSTINGER_")
-            || matches!(upper.as_str(), "PINGHUB_ADMIN_PASSWORD" | "PINGHUB_PUBLISH_TOKEN") {
+            || upper.starts_with("PINGHUB_ADMIN_") || upper.starts_with("PINGHUB_VIEWER_") || upper == "PINGHUB_PUBLISH_TOKEN" {
             command.env_remove(key);
         }
     }

@@ -135,6 +135,7 @@ fn boot() -> anyhow::Result<()> {
         supervisor.clone(),
         host.clone(),
     );
+    admin.configure_security().map_err(anyhow::Error::msg)?;
     admin.cicd = cicd;
     let reservations = listeners.clone();
     admin.stage_listeners = Some(Arc::new(move |next| reservations.stage(next)));

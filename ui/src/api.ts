@@ -168,6 +168,8 @@ export interface Service {
 export type Middleware = Record<string, unknown>;
 
 export interface PingConfig {
+  managedRoutes?: Record<string, { host: string; upstream: string }>;
+  dockerDiscovery?: Record<string, { hostname: string }>;
   entryPoints: Record<string, EntryPoint>;
   certificatesResolvers: Record<string, { acme: { email: string; ca: string; storage: string; httpChallenge?: { entryPoint: string } | null; dnsChallenge?: { hookEnv: string } } }>;
   http: {
@@ -196,6 +198,9 @@ export interface MonitorSummary {
 }
 
 export interface Overview {
+  routeCount?: number;
+  upstreamCount?: number;
+  certificateCount?: number;
   plugins?: MonitorSummary[];
   system?: { cpuPercent: number; memoryUsed: number; memoryTotal: number };
   degraded?: number;
@@ -246,12 +251,35 @@ export interface AccessEvent {
   requestId: string;
 }
 
-export async function send<T>(path: string, init?: RequestInit): Promise<T> {
+export type Session = {
+  user: string; authenticated: boolean; viewer: boolean; mfa: boolean;
+  cicdEnabled: boolean; codeAvailable: boolean; secureCookie: boolean;
+};
+
+let interacted = false;
+if (typeof window !== "undefined") {
+  for (const type of ["keydown", "pointerdown", "wheel"]) {
+    window.addEventListener(type, () => { interacted = true; }, { passive: true, capture: true });
+  }
+}
+let confirmIdentity: Promise<boolean> | undefined;
+export async function send<T>(path: string, init?: RequestInit, retried = false): Promise<T> {
   const headers = new Headers(init?.headers);
   if (init?.body && !headers.has("content-type")) headers.set("content-type", "application/json");
+  if (interacted && !document.hidden) { headers.set("X-Pinghub-Activity", "1"); interacted = false; }
   const response = await fetch(path, { ...init, headers, credentials: "same-origin" });
   const text = await response.text();
   const data = text ? JSON.parse(text) : null;
+  if (response.status === 428 && data?.reauth === true && !retried) {
+    confirmIdentity ??= new Promise<boolean>((resolve) => {
+      window.dispatchEvent(new CustomEvent("pinghub-verify", { detail: resolve }));
+    }).finally(() => { confirmIdentity = undefined; });
+    if (await confirmIdentity && !init?.signal?.aborted) return send<T>(path, init, true);
+    throw new Error("Confirmation cancelled. No changes applied.");
+  }
+  if (response.status === 401 && !["/api/login", "/api/reauth"].includes(path)) {
+    window.dispatchEvent(new Event("pinghub-expired"));
+  }
   if (!response.ok) {
     const message =
       data?.message ||
@@ -267,9 +295,9 @@ export async function send<T>(path: string, init?: RequestInit): Promise<T> {
 const matchRevision = (revision: string) => ({ "If-Match": JSON.stringify(revision) });
 
 export const api = {
-  session: () => send<{ authenticated: boolean; user: string; cicdEnabled: boolean }>("/api/session"),
-  login: (user: string, password: string) =>
-    send<{ authenticated: boolean; cicdEnabled: boolean }>("/api/login", { method: "POST", body: JSON.stringify({ user, password }) }),
+  session: () => send<Session>("/api/session"),
+  login: (user: string, password: string, code = "", renew = false) =>
+    send<Session>(renew ? "/api/reauth" : "/api/login", { method: "POST", body: JSON.stringify({ user, password, code }) }),
   logout: () => send("/api/logout", { method: "POST" }),
   overview: (signal?: AbortSignal) => send<Overview>("/api/overview", { signal }),
   config: () => send<ConfigView>("/api/config"),
@@ -293,18 +321,18 @@ export const api = {
     `/api/routers/${encodeURIComponent(name)}/access-policy/preview`, { method: "POST", body: JSON.stringify(body) }),
   applyRouteAccess: (name: string, body: RouteAccessDraft) => send<ConfigView>(
     `/api/routers/${encodeURIComponent(name)}/access-policy`, { method: "PUT", body: JSON.stringify(body) }),
-  putRouter: (revision: string, name: string, body: Router) => send<ConfigView>(`/api/routers/${encodeURIComponent(name)}`, { headers: matchRevision(revision), method: "PUT", body: JSON.stringify(body) }),
+  putRouter: (revision: string, name: string, body: Router, create = false) => send<ConfigView>(`/api/routers/${encodeURIComponent(name)}`, { headers: { ...matchRevision(revision), ...(create ? { "If-None-Match": "*" } : {}) }, method: "PUT", body: JSON.stringify(body) }),
   deleteRouter: (revision: string, name: string) => send<ConfigView>(`/api/routers/${encodeURIComponent(name)}`, { headers: matchRevision(revision), method: "DELETE" }),
-  putService: (revision: string, name: string, body: Service) => send<ConfigView>(`/api/services/${encodeURIComponent(name)}`, { headers: matchRevision(revision), method: "PUT", body: JSON.stringify(body) }),
+  putService: (revision: string, name: string, body: Service, create = false) => send<ConfigView>(`/api/services/${encodeURIComponent(name)}`, { headers: { ...matchRevision(revision), ...(create ? { "If-None-Match": "*" } : {}) }, method: "PUT", body: JSON.stringify(body) }),
   deleteService: (revision: string, name: string) => send<ConfigView>(`/api/services/${encodeURIComponent(name)}`, { headers: matchRevision(revision), method: "DELETE" }),
-  putMiddleware: (revision: string, name: string, body: Middleware) => send<ConfigView>(`/api/middlewares/${encodeURIComponent(name)}`, { headers: matchRevision(revision), method: "PUT", body: JSON.stringify(body) }),
+  putMiddleware: (revision: string, name: string, body: Middleware, create = false) => send<ConfigView>(`/api/middlewares/${encodeURIComponent(name)}`, { headers: { ...matchRevision(revision), ...(create ? { "If-None-Match": "*" } : {}) }, method: "PUT", body: JSON.stringify(body) }),
   purgeMiddleware: (name: string, host = "", path = "") =>
     send<{ removed: number }>(`/api/middlewares/${encodeURIComponent(name)}/purge`, { method: "POST", body: JSON.stringify({ host, path }) }),
   setAccessLog: (revision: string, enabled: boolean) => send<ConfigView>("/api/config/access-log", { headers: matchRevision(revision), method: "POST", body: JSON.stringify({ enabled }) }),
   setTrafficProtection: (revision: string, policy: TrafficProtection) => send<ConfigView>("/api/config/traffic-protection", { headers: matchRevision(revision), method: "POST", body: JSON.stringify(policy) }),
   setTraces: (revision: string, endpoint: string) => send<ConfigView>("/api/config/traces", { headers: matchRevision(revision), method: "POST", body: JSON.stringify({ endpoint }) }),
   deleteMiddleware: (revision: string, name: string) => send<ConfigView>(`/api/middlewares/${encodeURIComponent(name)}`, { headers: matchRevision(revision), method: "DELETE" }),
-  putEntrypoint: (revision: string, name: string, body: EntryPoint) => send<ConfigView>(`/api/entrypoints/${encodeURIComponent(name)}`, { headers: matchRevision(revision), method: "PUT", body: JSON.stringify(body) }),
+  putEntrypoint: (revision: string, name: string, body: EntryPoint, create = false) => send<ConfigView>(`/api/entrypoints/${encodeURIComponent(name)}`, { headers: { ...matchRevision(revision), ...(create ? { "If-None-Match": "*" } : {}) }, method: "PUT", body: JSON.stringify(body) }),
   deleteEntrypoint: (revision: string, name: string) => send<ConfigView>(`/api/entrypoints/${encodeURIComponent(name)}`, { headers: matchRevision(revision), method: "DELETE" }),
   certificates: () => send<Certificate[]>("/api/certificates"),
   installCertificate: (name: string, certPem: string, keyPem: string) =>

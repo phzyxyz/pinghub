@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { send } from "../api";
+import { send, type Session } from "../api";
 import "./diagnostics.css";
 
 type Build = { revision: string; pinghub: string; pingora: string; platform: string; architecture: string };
@@ -9,7 +9,7 @@ type Report = { build: Build; atUnix: number; checks: Check[] };
 const STATUS = { pass: "Passed", warning: "Attention", fail: "Failed", skipped: "Skipped" };
 const TONE = { pass: "healthy", warning: "checking", fail: "failed", skipped: "draft" };
 
-export default function Diagnostics() {
+export default function Diagnostics({session}: {session?: Session}) {
   const [build, setBuild] = useState<Build>();
   const [report, setReport] = useState<Report>();
   const [busy, setBusy] = useState(false);
@@ -61,6 +61,16 @@ export default function Diagnostics() {
           <dt>Pingora</dt><dd className="mono">{build?.pingora ?? "—"}</dd>
           <dt>Platform</dt><dd className="mono">{build ? build.platform + " · " + build.architecture : "—"}</dd>
         </dl>
+      </article>
+      <article className="card">
+        <h2>Console access</h2>
+        <dl className="job-summary">
+          <dt>Identity</dt><dd>{session?.user} · Administrator</dd>
+          <dt>Authenticator</dt><dd>{session?.mfa ? "Required" : "Password only"}</dd>
+          <dt>Cookie</dt><dd>{session?.secureCookie ? "HTTPS only" : "Local or tunneled access recommended"}</dd>
+          <dt>Session</dt><dd>30 min idle · 12 h maximum · confirm writes after 5 min</dd>
+        </dl>
+        <p className="hint">Keep management private. Set PINGHUB_ADMIN_TOTP_FILE for an authenticator and PINGHUB_VIEWER_PASSWORD_FILE for a monitoring account at startup.</p>
       </article>
       <article className="card" aria-busy={busy}>
         <div className="job-heading">

@@ -1,4 +1,4 @@
-import { lazy, Suspense, useState, type FormEvent } from "react";
+import { lazy, Suspense, useState, useEffect, type FormEvent } from "react";
 import { Icon, IconButton, type IconName } from "../icons";
 import { send } from "../api";
 import { useLive } from "../live";
@@ -10,7 +10,10 @@ const ServiceGroup = lazy(() => import("./ServiceGroup"));
 const DockerDiscovery = lazy(() => import("./DockerDiscovery"));
 type Engine = "docker" | "podman";
 type Recipe = { id: string; title: string; private: boolean; versions: string[]; repository: string; port: number; memory: number; summary: string };
+type Listener = { entry: string[]; tls: boolean; policy: boolean; issuer?: string; resolver?: string; dns?: boolean;
+  current?: { issuer: string; status: string; expires: number } };
 type Spec = {
+  certificateResolver?: string; acmeEmail?: string;
   recipe: string; version: string; engine: Engine; image?: string; existing?: string; hostname?: string;
   readiness?: string; hostPort?: number; memoryMib?: number; cpus?: number;
   containerPort?: number; environment?: Record<string,string>; command?: string[]; secretRefs?: string[];
@@ -18,6 +21,7 @@ type Spec = {
 };
 type Step = { atUnix: number; message: string; phase: string };
 type Deployment = {
+  listener?: Listener;
   name: string; spec: Spec; template: Recipe; phase: string; runtime: string; current?: Spec; events: Step[];
   generation: number; lastAction?: Step; pendingChanges: boolean; publisherEnabled: boolean; operation?: string;
   connection?: { network: string; address: string }; canArchive?: boolean; imagePolicy?: string;
@@ -29,8 +33,8 @@ type Summary = Pick<Deployment, "name" | "runtime" | "phase"> & {
 };
 const destinations = { sites: "Website", projects: "Processes", stacks: "Service group", discover: "Discovered container" };
 type Related = { type: keyof typeof destinations; name: string; detail: number | string };
-type Index = { unreadable: number; catalog: Recipe[]; deployments: Summary[]; related: Related[]; executionEngine?: Engine; networks: string[]; network?: string };
-type Preview = { external: boolean; private: boolean; inPlace: boolean; exportOnly: boolean; listener?: { entry: string[]; tls: boolean; policy: boolean } };
+type Index = { issuers: {name: string; ca: string}[]; unreadable: number; catalog: Recipe[]; deployments: Summary[]; related: Related[]; executionEngine?: Engine; networks: string[]; network?: string };
+type Preview = { external: boolean; private: boolean; inPlace: boolean; exportOnly: boolean; revision: string; listener?: Listener };
 type Page = "home" | "new" | "connect" | "app" | "infra" | "discover" | "group" | "compose" | "form" | "detail";
 const PHASES: Record<string,string> = {
   draft: "Draft", queued: "Queued", preparing: "Preparing", starting: "Checking readiness",
@@ -57,8 +61,44 @@ function owner(d: Deployment | Summary) {
   return spec.existing ? "External" : (spec.engine === "docker" ? "Docker" : "Podman");
 }
 
+function issuerLabel(ca?: string) {
+  switch (ca) {
+    case "internal": return "Private CA · install its root on each client";
+    case "letsencrypt": return "Let’s Encrypt · public ACME";
+    case "letsencrypt-staging": return "Staging · test only";
+    case "provided": return "Provided certificate";
+    case "": case undefined: return "No automatic issuer";
+    default: return "Custom ACME";
+  }
+}
+
+function Trust({ listener }: { listener: Listener }) {
+  const current = listener.current;
+  return <>
+    <dt>Certificate</dt><dd>{issuerLabel(listener.issuer)}
+      {listener.issuer && listener.issuer !== "internal" && <small>{listener.dns ? " · DNS-01" : " · HTTP-01 needs public DNS and port 80"}</small>}
+    </dd>
+    <dt>Current state</dt><dd>{current ? [current.status, issuerLabel(current.issuer), current.expires && current.expires * 1000 < Date.now() ? "expired" : ""].filter(Boolean).join(" · ") : "No certificate recorded yet"} · <a href="#/certificates">Certificates</a></dd>
+  </>;
+}
+
+function params() { return new URLSearchParams(location.hash.split("?")[1]); }
+function step() {
+  const id = params().get("task");
+  if (id === "proxy") return "form";
+  return (["new","connect","app","infra","discover","group","compose","form","detail"].includes(id || "") ? id : "home") as Page;
+}
+
 export function DeploymentsPage() {
-  const [page, go] = useState<Page>("home");
+  const [page, setPage] = useState<Page>(step);
+  function go(next: Page, extra: Record<string,string> = {}, replace = false) {
+    const url = "#/deployments" + (next === "home" ? "" : "?" + new URLSearchParams({ task: next, ...extra }));
+    if (url !== location.hash) {
+      if (replace) history.replaceState(null, "", url);
+      else history.pushState(null, "", url);
+    }
+    setPage(next);
+  }
   const [group, setGroup] = useState("");
   const [data, setData] = useState<Index>();
   const [item, select] = useState<Deployment>();
@@ -70,9 +110,40 @@ export function DeploymentsPage() {
   const [filter, setFilter] = useState("All");
   const [refresh, reload] = useState(0);
 
+  useEffect(() => {
+    if (!data) return;
+    function navigate() {
+      if (location.hash.split("?")[0] !== "#/deployments") return;
+      const route = step();
+      const query = params();
+      const key = query.get("name");
+      const proxy = query.get("task") === "proxy";
+      setPage(route); show(""); fail("");
+      if (route === "group") setGroup(key || "");
+      if (route === "form" && !key) {
+        const recipe = data!.catalog.find((r) => r.id === (proxy ? "image" : query.get("recipe")));
+        if (!recipe) { go("home", {}, true); return; }
+        select(undefined);
+        rename(recipe.private ? recipe.id : "");
+        setSpec({ ...start(recipe, data!.executionEngine), existing: proxy || query.has("external") ? "" : undefined });
+      } else if (route === "detail" || route === "form") {
+        if (!key || !/^[a-z][a-z0-9-]{0,39}$/.test(key)) { go("home", {}, true); return; }
+        select(undefined); setSpec(undefined);
+        const target = location.hash;
+        void request(() => send<Deployment>(path(key)), (d) => {
+          if (location.hash !== target) return;
+          select(d); rename(key); if (route === "form") setSpec(d.spec);
+        });
+      }
+    }
+    navigate();
+    window.addEventListener("hashchange", navigate);
+    return () => window.removeEventListener("hashchange", navigate);
+  }, [!!data]);
+
   useLive(async (signal) => {
     try {
-      if (page === "detail" && item) {
+      if (page === "detail" && item && data) {
         const d = await send<Deployment>(path(item.name), { signal });
         if (!signal.aborted) select((old) => old && old.generation <= d.generation ? d : old);
       } else {
@@ -82,10 +153,10 @@ export function DeploymentsPage() {
     } catch (e) { if (!signal.aborted) fail((e as Error).message); }
   }, !busy && (page === "home" || page === "detail" || !data), page + refresh + item?.name);
 
-  function open(next: Page) { show(""); fail(""); select(undefined); setSpec(undefined); go(next); }
+  function open(next: Page, extra: Record<string,string> = {}) { show(""); fail(""); select(undefined); setSpec(undefined); go(next, extra); }
   function choose(id: string, connection = false) {
     const r = data!.catalog.find((t) => t.id === id)!;
-    open("form");
+    open("form", { recipe: id, ...(connection ? {external:"1"} : {}) });
     rename(connection || !r.private ? "" : id);
     setSpec({ ...start(r, data?.executionEngine), existing: connection ? "" : undefined });
   }
@@ -93,7 +164,7 @@ export function DeploymentsPage() {
     setBusy(true); fail(""); show("");
     try { ok(await fn()); } catch (e) { fail((e as Error).message); } finally { setBusy(false); }
   }
-  function detail(d: Deployment) { select(d); go("detail"); setSpec(undefined); }
+  function detail(d: Deployment) { select(d); go("detail", {name:d.name}, page === "form"); setSpec(undefined); }
   function load(d: Summary) { void request(() => send<Deployment>(path(d.name)), detail); }
 
   function action(id: string) {
@@ -128,7 +199,7 @@ export function DeploymentsPage() {
     <Choice label="Connect existing service" icon="branch" hint="Running endpoint or containers" click={() => open("connect")} />
     <Choice label="Deploy application" icon="box" hint="Image, worker or native process" click={() => open("app")} />
     <Choice label="Publish website" icon="image" hint="Static build or pipeline" click={() => location.hash = "/sites"} />
-    <Choice label="Create infrastructure" icon="database" hint="Private database or cache" click={() => open("infra")} />
+    <Choice label="Create database or cache" icon="database" hint="Private network and persistent data" click={() => open("infra")} />
   </div>;
 
   return <div className="releases">
@@ -158,7 +229,7 @@ export function DeploymentsPage() {
           </li>)}{related.map((r) => <li key={r.type + ":" + r.name}>
             <button className="release-row" onClick={() => {
               if (r.type === "discover") open("discover");
-              else if (r.type === "stacks") { setGroup(r.name); open("group"); }
+              else if (r.type === "stacks") { setGroup(r.name); open("group", {name:r.name}); }
               else location.hash = "/" + r.type;
             }}>
               <span><strong>{r.name}</strong><small>{destinations[r.type]}</small></span>
@@ -180,10 +251,12 @@ export function DeploymentsPage() {
         <Choice icon="box" label="Container discovery" hint="Docker or Podman · preview routes" click={() => open("discover")} />
         <Choice icon="branch" label="Existing Compose project" hint="Connect selected services" click={() => open("compose")} />
       </div>}
+      {page === "app" && <p className="hint">Already running the app? <a href="#/deployments?task=proxy">Connect it without moving it</a>. Use Processes for a prepared working directory or an image for containers.</p>}
       {page === "app" && <div className="release-grid">
         <Choice icon="box" label="Container image" hint="Any HTTP app · registry digest" click={() => choose("image")} />
         <Choice icon="terminal" label="Background worker" hint="Image without a route" click={() => choose("worker")} />
         <Choice icon="branch" label="Service group" hint="Native or Docker Compose services" click={() => { setGroup(""); open("group"); }} />
+        <Choice icon="terminal" label="Framework commands" hint="FastAPI, Node.js or other prepared source" click={() => location.hash = "/projects?task=template"} />
         <Choice icon="rocket" label="Native process" hint="Run a prepared command" click={() => location.hash = "/projects"} />
       </div>}
       {page === "infra" && <>
@@ -193,10 +266,10 @@ export function DeploymentsPage() {
       {page === "group" && <Suspense fallback={<p>Loading group…</p>}><ServiceGroup name={group} close={() => open("home")} /></Suspense>}
       {page === "compose" && <ComposeRoute discover={() => open("discover")} />}
       {page === "discover" && <Suspense fallback={<p>Loading discovery…</p>}><DockerDiscovery /></Suspense>}
-      {page === "form" && spec && <Plan key={name + ":" + (item?.generation || 0)} data={data} initial={spec} name={name} item={item}
+      {page === "form" && spec && <Plan key={name + ":" + (item?.generation || 0) + ":" + spec.recipe + String(spec.existing)} data={data} initial={spec} name={name} item={item}
         done={detail} cancel={() => item ? detail(item) : open("home")} />}
       {page === "detail" && item && <Release item={item} data={data} busy={busy} result={result} action={action}
-        reload={() => reload((i) => i+1)} edit={() => { fail(""); rename(item.name); setSpec(item.spec); go("form"); }} />}
+        reload={() => reload((i) => i+1)} edit={() => { fail(""); rename(item.name); setSpec(item.spec); go("form", {name:item.name}); }} />}
     </>}
   </div>;
 }
@@ -210,6 +283,15 @@ function Plan({data, initial, name: initialName, item, done, cancel}: {
   const [refs, setRefs] = useState(spec.secretRefs?.join(", ") || "");
   const [cmd, setCmd] = useState(spec.command?.join("\n") || "");
   const [review, preview] = useState<Preview>();
+  const direct = params().get("task") === "proxy";
+  const suggested = (spec.hostname || "").toLowerCase().replace(/[^a-z0-9-]+/g,"-").replace(/^[^a-z]+/,"").slice(0,40);
+  const [manual, setManual] = useState(false);
+  const planName = manual || !direct ? name : suggested;
+  useEffect(() => {
+    const back = () => { if (!history.state?.review) { preview(undefined); fail(""); } };
+    window.addEventListener("popstate", back);
+    return () => window.removeEventListener("popstate", back);
+  }, []);
   const [busy, setBusy] = useState(false);
   const [error, fail] = useState("");
   const recipe = data.catalog.find((r) => r.id === spec.recipe) || item!.template;
@@ -238,9 +320,14 @@ function Plan({data, initial, name: initialName, item, done, cancel}: {
       const config = { ...spec, environment, secretRefs: refs.split(",").map((r) => r.trim()).filter(Boolean),
         command: cmd ? cmd.split("\n") : [], image: spec.image?.trim(), existing: spec.existing?.trim(), hostname: spec.hostname?.trim().toLowerCase() };
       if (external && !config.existing) throw new Error("Enter the running endpoint.");
-      const body = { name, spec: config, generation: item?.generation, createOnly: !item };
+      const body = { name: planName, reviewedRevision: review?.revision, spec: config, generation: item?.generation, createOnly: !item };
       if (!review) {
-        preview(await send<Preview>(base + "/preview-plan", { method: "POST", body: JSON.stringify(body) }));
+        const target = location.hash;
+        const result = await send<Preview>(base + "/preview-plan", { method: "POST", body: JSON.stringify(body) });
+        if (location.hash === target) {
+          history.pushState({ review:true }, "", location.href);
+          preview(result);
+        }
       } else {
         const launch = !item && (external || (!review.exportOnly && !!(recipe.repository || config.image)));
         done(await send<Deployment>(base, { method: "POST", body: JSON.stringify({ ...body, start:launch }) }));
@@ -248,20 +335,21 @@ function Plan({data, initial, name: initialName, item, done, cancel}: {
     } catch (e) { fail((e as Error).message); } finally { setBusy(false); }
   }
   return <form className="card job-form release-plan" onSubmit={submit}>
-    <h2>{external ? "Connect existing service" : recipe.title}</h2>
+    <h2>{direct ? "Add reverse proxy" : external ? "Connect existing service" : recipe.title}</h2>
+    {direct && !review && <p className="hint">Point a domain at a running app. Pinghub manages the route. Your existing tool still runs the app.</p>}
     <fieldset disabled={busy || !!review} hidden={!!review}>
-      <div className="form-pair">
+      {!direct && <div className="form-pair">
         <label><span>Name</span><input required pattern="[a-z][a-z0-9\-]*" maxLength={40} value={name} readOnly={!!item} onChange={(e) => rename(e.target.value)} /></label>
         {!item && pg && <label><span>PostgreSQL variant</span>
           <select value={spec.recipe} onChange={(e) => pick(e.target.value)}>{data.catalog.filter((r) => ["postgres","pgvector"].includes(r.id))
             .map((r) => <option value={r.id} key={r.id}>{r.title}</option>)}</select></label>}
         {recipe.private && <label><span>Version</span><select disabled={!!item?.current} value={spec.version} onChange={(e)=>update({version:e.target.value})}>
           {recipe.versions.map((v) => <option key={v}>{v}</option>)}</select></label>}
-      </div>
+      </div>}
       {external ? <>
         <label><span>Service URL</span><input required value={spec.existing || ""} placeholder="http://127.0.0.1:8000"
           onChange={(e) => update({existing:e.target.value})} /></label>
-        <p className="hint">Your existing deployment tool keeps control of the application.</p>
+        {!direct && <p className="hint">Your existing deployment tool keeps control of the application.</p>}
       </> : <>
         <div className="form-pair">
           <label><span>Engine</span><select disabled={!!item?.current} value={spec.engine} onChange={(e) => update({engine:e.target.value as Engine})}>
@@ -274,10 +362,26 @@ function Plan({data, initial, name: initialName, item, done, cancel}: {
         {recipe.private && <p className="hint">Private network · persistent volume · no published port. Back up data separately.</p>}
         {spec.recipe === "pgvector" && <p className="hint">Enable the vector extension in each database that needs it.</p>}
       </>}
-      {http && <div className="form-pair">
-        <label><span>Route hostname</span><input value={spec.hostname || ""} placeholder="Optional · app.example.com" onChange={(e) => update({hostname:e.target.value})} /></label>
-        <label><span>Readiness path</span><input required value={spec.readiness ?? "/"} onChange={(e) => update({readiness:e.target.value})} /></label>
-      </div>}
+      {http && <>
+        <div className="form-pair">
+          <label><span>Route hostname</span><input required={direct} value={spec.hostname || ""} placeholder={direct ? "app.example.com" : "Optional · app.example.com"}
+            onChange={(e) => update({hostname:e.target.value, ...(!e.target.value ? {certificateResolver:"", acmeEmail:""} : {})})} /></label>
+          <label><span>Readiness path</span><input required value={spec.readiness ?? "/"} onChange={(e) => update({readiness:e.target.value})} /></label>
+        </div>
+        <p className="hint">Choose a path that answers with 2xx or 3xx. If your app has no home page, try /health.</p>
+        {spec.hostname && <div className="form-pair">
+          <label><span>HTTPS issuer</span>
+            <select value={spec.certificateResolver || ""} onChange={(e) => update({certificateResolver:e.target.value, acmeEmail:""})}>
+              <option value="">{item ? "Keep route settings" : data.issuers?.length ? "Default · " + issuerLabel(data.issuers[0].ca) : "Listener default"}</option>
+              {data.issuers?.map((r) => <option key={r.name} value={r.name}>{r.name} · {issuerLabel(r.ca)}</option>)}
+              {(!data.issuers?.some((r) => r.ca === "letsencrypt") || spec.certificateResolver === "@public") && <option value="@public">Set up Let’s Encrypt · public HTTPS</option>}
+            </select>
+          </label>
+          {spec.certificateResolver === "@public" && <label><span>ACME account email</span><input type="email" required value={spec.acmeEmail || ""} onChange={(e) => update({acmeEmail:e.target.value})} />
+            <small className="hint">Requires public DNS and inbound port 80. Applying requests issuance under the Let’s Encrypt terms.</small></label>}
+        </div>}
+        {direct && <label><span>Name</span><input required pattern="[a-z][a-z0-9-]*" maxLength={40} value={planName} onChange={(e) => { setManual(true); rename(e.target.value); }} /></label>}
+      </>}
       {!external && <details className="job-advanced"><summary>Advanced settings</summary>
         <div className="form-pair">
           {field("Memory limit (MiB)","memoryMib",recipe.memory,64,32768)}
@@ -304,13 +408,14 @@ function Plan({data, initial, name: initialName, item, done, cancel}: {
     {!external && <p className="hint">{engine} · {spec.memoryMib || recipe.memory} MiB · {spec.cpus || 1} CPU
       {spec.engine !== data.executionEngine && " · Export only"}</p>}
     {review && <section aria-label="Deployment preview">
-      <h3>Review {name}</h3>
+      <h3>Review {planName}</h3>
       <dl className="job-summary">
         <dt>Owner</dt><dd>{external ? "External · Pinghub will not start or stop this service" : review.exportOnly ? "External · Compose export" : "Pinghub"}</dd>
         {!external && review.exportOnly && <><dt>Routing</dt><dd>Run the bundle with your own pipeline. Connect its endpoint or use discovery to add a route.</dd></>}
         <dt>Target</dt><dd>{spec.existing || spec.image || (recipe.repository ? recipe.repository + ":" + spec.version : "Draft · supply an image before deployment")}</dd>
         <dt>Traffic</dt><dd>{review.exportOnly ? "No route will be added" : review.listener ? [spec.hostname, review.listener.entry.join(", "),review.listener.tls ? "HTTPS" : "HTTP", review.listener.policy ? "Access policy" : "No access policy"].join(" · ") : "No public route"}</dd>
-        {http && <><dt>Readiness</dt><dd>{spec.readiness}</dd></>}
+        {!review.exportOnly && review.listener?.tls && <Trust listener={review.listener} />}
+        {http && !review.exportOnly && <><dt>Readiness</dt><dd>{spec.readiness}</dd></>}
         {!external && !review.exportOnly && <><dt>Updates</dt><dd>{review.inPlace ? "In place · interruption possible" : "Separate candidate · switch after readiness"}</dd></>}
       </dl>
     </section>}
@@ -318,7 +423,7 @@ function Plan({data, initial, name: initialName, item, done, cancel}: {
     <div className="job-actions">
       <button className="btn" disabled={busy}>{busy ? "Working…" : !review ? "Review deployment" : item ? "Save plan" : external ? "Connect service" :
         review.exportOnly ? "Prepare Compose" : app && !spec.image ? "Save draft" : "Deploy"}</button>
-      {review && <button className="btn ghost" type="button" disabled={busy} onClick={() => preview(undefined)}>Back to settings</button>}
+      {review && <button className="btn ghost" type="button" disabled={busy} onClick={() => history.back()}>Back to settings</button>}
       <button className="btn ghost" type="button" disabled={busy} onClick={cancel}>Cancel</button>
     </div>
   </form>;
@@ -332,25 +437,29 @@ function Release({item:d, data, action, busy, result, edit, reload}: { item: Dep
   const stopped = d.runtime === "stopped";
   const locked = busy || ACTIVE.includes(d.phase);
   const managed = d.spec.engine === data.executionEngine;
+  const exported = !active && !external && !managed && !!d.compose;
   const recover = d.phase === "recoveryRequired";
   const enabled = (external || managed) && (external || !!d.template.repository || !!d.spec.image);
   const command = (id: string, label: string, style = "ghost") =>
     <button className={"btn " + style} type="button" disabled={locked} onClick={() => action(id)}>{label}</button>;
   return <div className="job-layout">
     <article className="card">
-      <div className="job-heading"><h2>{d.name}</h2><span className="state-tag" data-state={d.runtime}>{PHASES[d.runtime]}</span></div>
+      <div className="job-heading"><h2>{d.name}</h2><span className="state-tag" data-state={d.runtime}>{exported ? "Compose ready" : PHASES[d.runtime]}</span></div>
       <dl className="job-summary">
         <dt>Ownership</dt><dd>{external ? "External · connection only" : active ? "Pinghub · " + owner(d) : owner(d) + " plan"}</dd>
         <dt>Service</dt><dd>{external ? "HTTP endpoint" : d.template.title}{!external && d.template.private && " · " + d.spec.version}</dd>
         {external && <><dt>Endpoint</dt><dd>{d.current?.existing || d.spec.existing}</dd></>}
         {d.current?.hostname && <><dt>Route</dt><dd>{d.current.hostname}{stopped || d.retired ? " · detached" : ""}</dd></>}
+        {d.listener?.tls && <Trust listener={d.listener} />}
         {d.connection && <><dt>Network</dt><dd>{d.connection.network}</dd><dt>Service address</dt><dd>{d.connection.address}</dd></>}
         {d.healthy && <><dt>{stopped || d.retired ? "Saved image" : "Active image"}</dt><dd className="mono">{d.healthy}</dd></>}
         {d.pendingChanges && <><dt>Saved draft</dt><dd>{d.spec.existing || d.spec.image || d.spec.version} · {d.spec.hostname || "No public route"}</dd></>}
         {!external && d.imagePolicy && <><dt>Image policy</dt><dd>{d.imagePolicy}</dd></>}
         {!external && !!d.secrets?.length && <><dt>Secret names</dt><dd>{d.secrets.join(", ")}</dd></>}
-        <dt>Last action</dt><dd data-state={d.lastAction?.phase}>{d.lastAction?.message || "Awaiting deployment"}</dd>
+        <dt>Last action</dt><dd data-state={d.lastAction?.phase}>{d.lastAction?.message || (exported ? "Export only · nothing started" : "Awaiting deployment")}</dd>
       </dl>
+      {exported && <p className="hint">Review Compose, supply the listed credentials and run it with your own engine. No container or route was created here.</p>}
+      {d.current?.hostname && !stopped && <a href="#/routes">View routing and TLS</a>}
       {result && <p role="status" className="hint">{result}</p>}
       <div className="job-actions">
         {recover ? command(d.operation || "rollback", d.operation ? "Retry " + d.operation : "Recover", "") :
