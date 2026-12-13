@@ -87,15 +87,14 @@ fn boot() -> anyhow::Result<()> {
     let chain = Arc::new(ChainEnv::new());
 
     let user = env::var("PINGHUB_ADMIN_USER").unwrap_or_else(|_| "admin".into());
-    let (password, generated) = if let Some(path) = env::var_os("PINGHUB_ADMIN_PASSWORD_FILE") {
+    let password = if let Some(path) = env::var_os("PINGHUB_ADMIN_PASSWORD_FILE") {
         let secret = std::fs::read_to_string(path).context("read admin password file")?;
         let secret = secret.trim_end_matches(['\r', '\n']);
         if secret.is_empty() { bail!("admin password file is empty"); }
-        (secret.to_owned(), false)
-    } else { match env::var("PINGHUB_ADMIN_PASSWORD") {
-        Ok(password) if !password.is_empty() => (password, false),
-        _ => (generated_password(), true),
-    }};
+        secret.to_owned()
+    } else {
+        env::var("PINGHUB_ADMIN_PASSWORD").unwrap_or_default()
+    };
 
     let bound = Arc::new(ArcSwap::from_pointee(Vec::<BoundListener>::new()));
 
@@ -238,12 +237,12 @@ fn boot() -> anyhow::Result<()> {
     println!("Pinghub");
     println!("  console   http://{admin_address}");
     println!("  config    {}", args.config_file.canonicalize().unwrap_or_else(|_| args.config_file.clone()).display());
-    println!("  user      {user}");
-    if generated {
-        println!("  password  {password}");
-        println!("  set PINGHUB_ADMIN_PASSWORD to choose the next one");
+    if let Some(code) = admin.setup_code() {
+        println!("  setup code  {code}");
+        println!("  Open the console to create your first administrator. Keep this code private.");
     } else {
-        println!("  password  from {}", if env::var_os("PINGHUB_ADMIN_PASSWORD_FILE").is_some() { "PINGHUB_ADMIN_PASSWORD_FILE" } else { "PINGHUB_ADMIN_PASSWORD" });
+        println!("  owner     {}", admin.user);
+        println!("  password  {}", if password.is_empty() { "managed in Account security" } else if env::var_os("PINGHUB_ADMIN_PASSWORD_FILE").is_some() { "from PINGHUB_ADMIN_PASSWORD_FILE" } else { "from PINGHUB_ADMIN_PASSWORD" });
     }
     println!("  projects  {}", root.join("projects.yaml").display());
     println!("  routes    http://{admin_address}/#/routes");
@@ -370,22 +369,6 @@ fn worker_threads() -> usize {
 
 fn worker_threads_from(cores: usize) -> usize {
     cores.clamp(1, 32)
-}
-
-fn generated_password() -> String {
-    let mut bytes = [0u8; 12];
-    let _ = getrandom_bytes(&mut bytes);
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
-}
-
-fn getrandom_bytes(bytes: &mut [u8]) {
-    use std::time::{SystemTime, UNIX_EPOCH};
-    let tick = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(1);
-    let mut state = tick ^ (std::process::id() as u128) << 32;
-    for byte in bytes.iter_mut() {
-        state = state.wrapping_mul(0x6c62272e07bb0142).wrapping_add(0x517cc1b727220a95);
-        *byte = (state >> 33) as u8;
-    }
 }
 
 struct HttpService {

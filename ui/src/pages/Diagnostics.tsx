@@ -66,11 +66,11 @@ export default function Diagnostics({session}: {session?: Session}) {
         <h2>Console access</h2>
         <dl className="job-summary">
           <dt>Identity</dt><dd>{session?.user} · Administrator</dd>
-          <dt>Authenticator</dt><dd>{session?.mfa ? "Required" : "Password only"}</dd>
+          <dt>Authenticator</dt><dd>{session?.mfa ? "Required with password" : "Off"}</dd>
           <dt>Cookie</dt><dd>{session?.secureCookie ? "HTTPS only" : "Local or tunneled access recommended"}</dd>
           <dt>Session</dt><dd>30 min idle · 12 h maximum · confirm writes after 5 min</dd>
         </dl>
-        <p className="hint">Keep management private. Set PINGHUB_ADMIN_TOTP_FILE for an authenticator and PINGHUB_VIEWER_PASSWORD_FILE for a monitoring account at startup.</p>
+        <p className="hint">Keep management private. Manage sign-in methods, sessions and users in <a href="#/security">Account security</a>.</p>
       </article>
       <article className="card" aria-busy={busy}>
         <div className="job-heading">

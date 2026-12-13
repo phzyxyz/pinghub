@@ -7,6 +7,9 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+argon2 = "0.6"
+qrcodegen = "1.8"
+webauthn-rs = { version = "0.6.3", default-features = false }
 ring = "0.17"
 data-encoding = "2"
 semver = "1"

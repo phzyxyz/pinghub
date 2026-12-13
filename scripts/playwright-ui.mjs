@@ -55,6 +55,7 @@ const PAGES = [
   ["certificates", "Certificates"],
   ["config", "Config"],
   ["plugins", "Plugins"],
+  ["security", "Account security"],
   ["diagnostics", "About & Diagnostics"],
 ];
 

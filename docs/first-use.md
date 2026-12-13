@@ -24,23 +24,43 @@ When the inventory is populated, choose **New deployment** first. A Compose expo
 
 ## Management access
 
+### First launch
+
 Keep the admin listener on loopback. For remote administration use a private tunnel such as `ssh -N -L 19080:127.0.0.1:9080 user@host` and open `http://127.0.0.1:19080`. An administrator can run code with the daemon's privileges. Use a dedicated OS account. Never give an untrusted project or runner read access to the daemon's files. Environment filtering is not process isolation.
+
+On a fresh host without an externally supplied password, copy the setup code from the current startup output. It is valid only until the first account is created or the daemon restarts. Enter it in the console and choose an owner name and a password of at least 15 characters. You can add an authenticator immediately. If you already supply an admin password, Pinghub keeps using it and skips initial setup. For headless installations use the file settings below before first launch.
+
+### Account security
+
+Open **Runtime → Account security**. Viewers can open their own **Account security** directly in the navigation.
+
+- **Sign-in methods** supports password changes for local users. Scan the QR code with an authenticator or paste the manual setup key into the app. Confirm the six-digit code within five minutes. The browser and server generate the enrollment screen locally.
+- Save all ten recovery codes in a separate secure location. Each code replaces the authenticator step once, alongside the password. Select **Use recovery code** on the login or confirmation form. Generate a replacement set if codes run low or are lost. A replacement invalidates the previous set. Password changes, authenticator changes, recovery code rotation and passkey changes end other sessions for this account.
+- **Passkeys** work in current browsers on `http://localhost` or an explicitly configured HTTPS origin. Use `http://localhost:19080` for an SSH forward. The numeric address `127.0.0.1` is suitable for password access. Keep using the original hostname and port for the same passkey. Select **Add passkey**, name the device and approve the browser prompt. Enter the account name and choose **Use a passkey** next time. Device verification replaces both password and OTP in that flow. Keep a password and recovery method available for CLI use and other browsers. Removing a passkey here revokes it on this installation. Your device may retain its own copy.
+- **Sessions** displays the peer address, device, sign-in method, creation and most recent activity. A tunnel or frontend can make many peers appear under one address. Refresh the list on demand. Revoke a session to reject future authenticated calls. Use **Sign out** for this browser. An already running deployment continues. Sessions and pending challenges are held in memory and end on daemon restart.
+- **Login history** lists the last 256 recorded sign-ins and confirmations across accounts, using local display time. Unknown users appear as Unknown. Rejected malformed requests, requests throttled before checking credentials, and cancelled browser prompts are excluded. The list is intended for administration, not long-term compliance logging.
+- **Users** is for administrators. Create an administrator or a viewer and privately deliver the displayed temporary password. The user must replace it before accessing the dashboard. A role change or deletion revokes the affected sessions. **Reset access** removes the user's passkeys, authenticator and codes and issues a replacement temporary password. Administrators cannot reset or remove the owner or change their own role. Host-managed accounts stay under operator control. Capacity is 64 accounts, eight passkeys per account and 128 live sessions.
+
+Keep the private `.console` directory alongside the active configuration on persistent storage writable only by the service identity. On Windows restrict its ACL to the service identity and administrators. It contains Argon2id password hashes, authenticator seeds, hashed recovery codes, passkey public credentials and recent login records. Keep it outside sites, shares, repository commits and build contexts. Protect backups like credentials. Keep a tested offline backup and an independent recovery method for the owner. A restore can revive older credentials and codes. Rotate them immediately. Protect the server account and any applications running under it. An administrator can execute code with that account's permissions.
+
+### Host-managed credentials
 
 Set these environment variables before starting Pinghub. Store files outside app directories and the repository, readable only by the daemon account. Restart to load changes. Maintain trusted console access to the machine for recovery.
 
 | Variable | Use |
 | --- | --- |
-| `PINGHUB_ADMIN_PASSWORD_FILE` | Plaintext admin password file, preferred over a password in the environment. |
+| `PINGHUB_ADMIN_PASSWORD_FILE` | Plaintext admin password file, preferred over a password in the environment. Keep supplying it for an externally provisioned owner. Never mix a local owner with an external password. |
 | `PINGHUB_ADMIN_TOTP_FILE` | Optional Base32-encoded random key of at least 20 bytes. Configure your authenticator with this same secret, SHA-1, 6 digits and 30 seconds. |
-| `PINGHUB_VIEWER_PASSWORD_FILE` | Enables the reserved username `viewer`. Use a distinct randomly generated password with at least 12 bytes. Only aggregate System monitoring is available. |
+| `PINGHUB_VIEWER_PASSWORD_FILE` | Enables the reserved username `viewer`. Use a distinct randomly generated password with at least 12 bytes. Aggregate System monitoring and personal security controls only. |
 | `PINGHUB_VIEWER_TOTP_FILE` | Independent optional authenticator key for the viewer. |
+| `PINGHUB_ADMIN_ORIGIN` | Exact HTTPS console origin with a DNS hostname, for example `https://admin.example.org`. Preserve the original Host header and port. HTTPS origins automatically enable Secure cookies. Without this setting, WebAuthn is limited to localhost. |
 | `PINGHUB_ADMIN_SECURE_COOKIE=1` | Require HTTPS for the session cookie when using a trusted HTTPS frontend. Preserve the original Host and restrict direct listener access. This flag alone does not add TLS. |
 
-To generate a key on Unix in a private directory use `(umask 077 && python3 -c 'import base64,secrets; open("admin.totp","xb").write(base64.b32encode(secrets.token_bytes(20)))')`. Enroll it privately, back it up offline, and point the file variable to its absolute path. Never paste keys into tickets or URLs. For lost access replace the file from the host and restart. Invalid configured files prevent startup. Keep clocks synchronized. Accepted [TOTP](https://www.rfc-editor.org/rfc/rfc6238) steps cannot be reused in the running daemon. Replay state and sessions are in memory and reset on restart.
+To generate a key on Unix in a private directory use `(umask 077 && python3 -c 'import base64,secrets; open("admin.totp","xb").write(base64.b32encode(secrets.token_bytes(20)))')`. Enroll it privately, back it up offline, and point the file variable to its absolute path. Never paste keys into tickets or URLs. For lost access replace the file from the host and restart. Invalid configured files prevent startup. Keep clocks synchronized. Accepted [TOTP](https://www.rfc-editor.org/rfc/rfc6238) steps cannot be reused in the running daemon. The last accepted step is stored with the account. File-managed authenticators use host recovery and cannot be replaced or assigned recovery codes in the dashboard.
 
 The dashboard limits sessions to 30 minutes idle and 12 hours total. Passive polling does not refresh idle time. After five minutes confirm identity before the next protected non-read request, including POST previews. API clients receiving HTTP 428 with `reauth: true` should POST credentials to `/api/reauth`, retain the new cookie and retry once. A missing revision also uses HTTP 428 without that flag. Do not retry writes on uncertain network outcomes. A fresh CLI login accepts the current single-use code from `PINGHUB_ADMIN_CODE`. Remove it from your environment immediately afterwards.
 
-The restricted viewer does not receive configuration, logs or per-service addresses. Independently authenticated webhooks and publisher endpoints retain their own authorization. Local Prometheus access on loopback is separate. Review [session management](https://cheatsheetseries.owasp.org/cheatsheets/Session_Management_Cheat_Sheet.html) when exposing an admin frontend.
+The restricted viewer receives no proxy configuration, workload logs or per-service addresses. Its security page shows only its own sessions and login events. Independently authenticated webhooks and publisher endpoints retain their own authorization. Local Prometheus access on loopback is separate. Review [session management](https://cheatsheetseries.owasp.org/cheatsheets/Session_Management_Cheat_Sheet.html) when exposing an admin frontend.
 
 ## Prefer YAML
 

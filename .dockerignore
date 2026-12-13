@@ -1,6 +1,7 @@
 .git
 target
 data
+**/.console
 ui/node_modules
 ui/dist
 

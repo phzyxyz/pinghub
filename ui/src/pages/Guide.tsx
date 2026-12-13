@@ -24,6 +24,7 @@ const topics: Record<string, [string,string,string,string[]]> = {
   services: ["Services", "A service is a destination or pool. A router directs traffic to it. Keep connection defaults unless the app has specific requirements.", "Use http://127.0.0.1:8000 for a local app. Add another URL for balancing. Enable health checks only for a path that answers reliably. Split traffic when you already have separate services.", ["deployments?task=proxy","routers","workloads"]],
   middlewares: ["Middlewares", "Apply reusable behavior to matching requests. Create a policy here, then attach it to a router in the intended order.", "Set a request limit for a busy API. Monitor normal users before tightening it or adding exceptions.", ["routers","insights"]],
   certificates: ["Certificates", "A private CA requires client trust. Staging is for tests. For a public certificate verify issuance and test the domain from outside.", "Point DNS at your server and make port 80 reachable for HTTP-01. Wildcards need DNS-01. Uploaded certificates need a matching key and manual replacement.", ["routes","entrypoints","diagnostics"]],
+  security: ["Account security", "Manage your sign-in methods and see recent access. Administrators can also manage other local accounts.", "Use a private connection. Add an authenticator and store recovery codes offline. Use localhost or your configured HTTPS name for passkeys. End sessions you no longer use.", ["diagnostics","config"]],
   config: ["Config", "Use YAML for the complete proxy configuration. Validate and review the diff before applying. Redacted values keep their stored secrets.", "If the revision changes, reload and reconcile your edits. Review history before restoring. Changes to the admin listener require a restart.", ["routes","entrypoints","diagnostics"]],
 };
 const shortcuts: Record<string,string> = { "projects?task=template&framework=fastapi":"FastAPI commands", "deployments?task=proxy":"Add reverse proxy", "deployments?task=app":"Start an app", "deployments?task=infra":"Database or cache" };
@@ -43,7 +44,7 @@ export default function Guide({route, viewer, onClose}: {route:string; viewer:bo
     if (event.key === "Escape") { event.preventDefault(); onClose(); }
   }}>
     <header><h2 id="guide-title">Console guide</h2><button className="btn ghost" onClick={onClose}>Close</button></header>
-    {viewer ? <p>{topics.overview[1]} Your monitoring account can only see aggregate System health.</p> : <>
+    {viewer ? <p>{route === "security" ? topics.security[2] : topics.overview[1]} Your account can monitor System and manage its own sign-in settings.</p> : <>
       <input type="search" aria-label="Search help" autoFocus placeholder="Find a task, menu or setting" value={query} onChange={(e) => search(e.target.value)} />
       {!results.length && <p role="status">No matches. Try domain, certificate, FastAPI or logs.</p>}
       {results.map((id) => {

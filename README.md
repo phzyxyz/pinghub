@@ -8,7 +8,7 @@ The admin console is served by the same process, on `127.0.0.1:9080` by default.
 pinghubd --demo
 ```
 
-That writes `data/config.yaml` if it is missing, starts a small whoami on `127.0.0.1:3000`, and prints a one-time admin password when `PINGHUB_ADMIN_PASSWORD` is unset.
+That writes `data/config.yaml` if it is missing, starts a small whoami on `127.0.0.1:3000`, and prints a one-time setup code on a fresh installation without supplied credentials. Enter the code in the console to create your owner account. Keep startup output private.
 
 | Surface | Address |
 | --- | --- |
@@ -50,7 +50,7 @@ TLS uses rustls, including on Windows. The lockfile includes Pingora 0.9.1 with 
 
 Start at **System → Add reverse proxy** for an existing app, **Deployments** for containers, or **Processes** for a prepared directory. Press **?** on a console page for help. See the [first connection and access guide](docs/first-use.md) for TLS, authenticator setup and the restricted viewer account.
 
-Set `PINGHUB_ADMIN_USER` and `PINGHUB_ADMIN_PASSWORD`. The password is not read from the YAML file. By default five failed sign-ins from one address lock that address for five minutes. `/metrics` is open only when the admin listener is a loopback address.
+Open **Runtime → Account security** for authenticators, recovery codes, passkeys, users, sessions and login history. For unattended setup supply `PINGHUB_ADMIN_USER` and `PINGHUB_ADMIN_PASSWORD_FILE` at first boot. See the [account guide](docs/first-use.md#management-access). By default five failed sign-ins from one address lock that address for five minutes. `/metrics` is open only when the admin listener is a loopback address.
 
 Basic-auth users are stored as `name:password`. The API returns `name:***`. Applying that redacted value keeps the stored password.
 
@@ -115,7 +115,7 @@ Linux reads `/proc` for process and host counters, including Alpine. Clock ticks
 
 Production Compose starts without a demo route. Set `PINGHUB_ADMIN_SECRET` to an absolute path outside the build context containing a unique password, readable by container UID 10001. Run `docker compose -f deploy/compose.yaml up -d --build`. Keep this network dedicated to trusted services. Administration is on the host loopback at 9080. Containers on the bridge can also reach the admin port. Use a private management network or local forwarding. Verify volume permissions before upgrading a root-owned data directory.
 
-For a disposable demo run `docker compose -f deploy/compose.demo.yaml up -d --build`. The demo maps loopback 8080 and 8443, includes a sample backend and generates a password on startup. Keep logs private. Set `PINGHUB_HTTP_PORT`, `PINGHUB_HTTPS_PORT` and `PINGHUB_ADMIN_PORT` to change host ports. The minimal image supports Compose export. Managed deployments require a separately installed and configured provider. Discovery also requires explicit engine access.
+For a disposable demo run `docker compose -f deploy/compose.demo.yaml up -d --build`. The demo maps loopback 8080 and 8443, includes a sample backend and prints a setup code on first startup. Keep logs private. Set `PINGHUB_HTTP_PORT`, `PINGHUB_HTTPS_PORT` and `PINGHUB_ADMIN_PORT` to change host ports. The minimal image supports Compose export. Managed deployments require a separately installed and configured provider. Discovery also requires explicit engine access.
 
 ## Layout
 

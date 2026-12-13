@@ -254,6 +254,7 @@ export interface AccessEvent {
 export type Session = {
   user: string; authenticated: boolean; viewer: boolean; mfa: boolean;
   cicdEnabled: boolean; codeAvailable: boolean; secureCookie: boolean;
+  setup: boolean; changePassword: boolean; passkeys: boolean; hasPasskey: boolean;
 };
 
 let interacted = false;
@@ -277,7 +278,7 @@ export async function send<T>(path: string, init?: RequestInit, retried = false)
     if (await confirmIdentity && !init?.signal?.aborted) return send<T>(path, init, true);
     throw new Error("Confirmation cancelled. No changes applied.");
   }
-  if (response.status === 401 && !["/api/login", "/api/reauth"].includes(path)) {
+  if (response.status === 401 && !["/api/login", "/api/reauth", "/api/passkey"].includes(path)) {
     window.dispatchEvent(new Event("pinghub-expired"));
   }
   if (!response.ok) {

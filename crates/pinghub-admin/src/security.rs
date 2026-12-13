@@ -1,23 +1,73 @@
-//! Authentication belongs to the admin listener only. No proxy worker reads these locks.
+//! Local console identities. Password hashing and file updates run on a bounded
+//! blocking worker. Proxy traffic never needs this store or these locks.
 use super::*;
 use axum::http::{Method, Uri};
 use ring::hmac;
+use serde_json::{json, Value};
+use std::{
+    collections::HashMap,
+    path::PathBuf,
+    time::{SystemTime, UNIX_EPOCH},
+};
+use webauthn_rs::prelude::Url;
 
+mod accounts;
+mod keys;
+mod manage;
+use accounts::{Account, Store};
+use keys::Pending;
+
+tokio::task_local! {pub(super) static ACTOR: String;}
 const IDLE: Duration = Duration::from_secs(30 * 60);
 const ABSOLUTE: Duration = Duration::from_secs(12 * 60 * 60);
 const FRESH: Duration = Duration::from_secs(5 * 60);
+type Failure = (StatusCode, Json<Message>);
+type Outcome = Result<Response, Failure>;
+
+fn bad(reason: &str) -> Failure {
+    (StatusCode::BAD_REQUEST, Json(msg(reason)))
+}
+fn unavailable() -> Failure {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        Json(msg(
+            "Cannot save account security. Check storage and permissions.",
+        )),
+    )
+}
+fn expired() -> Failure {
+    (StatusCode::UNAUTHORIZED, Json(msg("Sign in again.")))
+}
+fn denied() -> Failure {
+    (
+        StatusCode::FORBIDDEN,
+        Json(msg("This action requires an administrator.")),
+    )
+}
+fn invalid() -> Failure {
+    (StatusCode::UNAUTHORIZED,Json(msg("Check your username, password and any authenticator or recovery code. Use a fresh code.")))
+}
+fn ok(value: Value) -> Outcome {
+    Ok(Json(value).into_response())
+}
+fn unix() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
 
 #[derive(Default)]
 pub(super) struct Settings {
-    admin_factor: Option<Factor>,
-    viewer_factor: Option<Factor>,
+    admin_factor: Option<String>,
+    viewer_factor: Option<String>,
     viewer: Option<String>,
     secure: bool,
-}
-
-struct Factor {
-    key: hmac::Key,
-    last: Mutex<Option<u64>>,
+    bootstrap: Option<String>,
+    dir: PathBuf,
+    store: ArcSwap<Store>,
+    origin: Option<Url>,
+    work: Mutex<Pending>,
 }
 
 fn secret(name: &str) -> Result<Option<String>, String> {
@@ -32,87 +82,58 @@ fn secret(name: &str) -> Result<Option<String>, String> {
     Ok(Some(value.to_owned()))
 }
 
-impl Factor {
-    fn load(name: &str) -> Result<Option<Self>, String> {
-        let Some(value) = secret(name)? else {
-            return Ok(None);
-        };
-        let bytes = data_encoding::BASE32_NOPAD
-            .decode(value.trim_end_matches('=').to_ascii_uppercase().as_bytes())
-            .map_err(|_| format!("{name} must contain a Base32 key"))?;
-        if bytes.len() < 20 {
-            return Err(format!("{name} needs at least 160 bits"));
-        }
-        Ok(Some(Self::new(&bytes)))
+fn factor_file(name: &str) -> Result<Option<String>, String> {
+    let Some(value) = secret(name)? else {
+        return Ok(None);
+    };
+    let key = value.trim_end_matches('=').to_ascii_uppercase();
+    if data_encoding::BASE32_NOPAD
+        .decode(key.as_bytes())
+        .map_err(|_| format!("{name} must contain a Base32 key"))?
+        .len()
+        < 20
+    {
+        return Err(format!("{name} needs at least 160 bits"));
     }
+    Ok(Some(key))
+}
 
-    fn new(bytes: &[u8]) -> Self {
-        Self {
-            key: hmac::Key::new(hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY, bytes),
-            last: Mutex::new(None),
-        }
+fn verify_otp(secret: &str, code: &str, last: Option<u64>, now: u64) -> Option<u64> {
+    if code.len() != 6 {
+        return None;
     }
-
-    fn code(&self, step: u64) -> String {
-        let tag = hmac::sign(&self.key, &step.to_be_bytes());
+    let bytes = data_encoding::BASE32_NOPAD.decode(secret.as_bytes()).ok()?;
+    let key = hmac::Key::new(hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY, &bytes);
+    let step = now / 30;
+    for i in step.saturating_sub(1)..=step + 1 {
+        let tag = hmac::sign(&key, &i.to_be_bytes());
         let bytes = tag.as_ref();
-        let i = (bytes[19] & 15) as usize;
-        let value = u32::from_be_bytes(bytes[i..i + 4].try_into().unwrap()) & 0x7fff_ffff;
-        format!("{:06}", value % 1_000_000)
-    }
-
-    fn accept(&self, code: &str, now: u64) -> bool {
-        let step = now / 30;
-        let mut last = self.last.lock().expect("factor");
-        for i in step.saturating_sub(1)..=step + 1 {
-            if ct_eq(code, &self.code(i)) && last.is_none_or(|prev| prev < i) {
-                *last = Some(i);
-                return true;
-            }
+        let j = (bytes[19] & 15) as usize;
+        let digits = u32::from_be_bytes(bytes[j..j + 4].try_into().unwrap()) & 0x7fff_ffff;
+        if ct_eq(code, &format!("{:06}", digits % 1_000_000)) && last.is_none_or(|v| v < i) {
+            return Some(i);
         }
-        false
+    }
+    None
+}
+
+fn host_factor<'a>(state: &'a Admin, name: &str) -> Option<&'a str> {
+    if name == state.user {
+        state.security.admin_factor.as_deref()
+    } else if name == "viewer" {
+        state.security.viewer_factor.as_deref()
+    } else {
+        None
     }
 }
 
-impl Admin {
-    pub fn configure_security(&mut self) -> Result<(), String> {
-        let viewer = secret("PINGHUB_VIEWER_PASSWORD_FILE")?;
-        let viewer_factor = Factor::load("PINGHUB_VIEWER_TOTP_FILE")?;
-        if self.user.trim().is_empty() || self.password.trim().is_empty() {
-            return Err("Set a nonempty admin user and password".into());
-        }
-        if viewer
-            .as_ref()
-            .is_some_and(|pw| self.user == "viewer" || pw.len() < 12 || pw == &self.password)
-        {
-            return Err(
-                "Use distinct admin and viewer accounts and a viewer password of at least 12 bytes"
-                    .into(),
-            );
-        }
-        if viewer_factor.is_some() && viewer.is_none() {
-            return Err("Set PINGHUB_VIEWER_PASSWORD_FILE for viewer MFA".into());
-        }
-        let secure = match std::env::var_os("PINGHUB_ADMIN_SECURE_COOKIE")
-            .as_deref()
-            .and_then(|s| s.to_str())
-        {
-            None | Some("0") => false,
-            Some("1") => true,
-            _ => return Err("PINGHUB_ADMIN_SECURE_COOKIE must be 0 or 1".into()),
-        };
-        self.security = Settings {
-            viewer,
-            viewer_factor,
-            admin_factor: Factor::load("PINGHUB_ADMIN_TOTP_FILE")?,
-            secure,
-        };
-        Ok(())
-    }
-}
-
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(super) struct Session {
+    id: String,
+    user: String,
+    ip: IpAddr,
+    agent: String,
+    method: String,
     viewer: bool,
     started: Instant,
     verified: Instant,
@@ -120,11 +141,10 @@ pub(super) struct Session {
 }
 
 impl Session {
-    fn needs_confirmation(self, now: Instant) -> bool {
+    fn needs_confirmation(&self, now: Instant) -> bool {
         now.duration_since(self.verified) >= FRESH
     }
-
-    fn live(self, now: Instant) -> bool {
+    fn live(&self, now: Instant) -> bool {
         now.duration_since(self.started) < ABSOLUTE && now.duration_since(self.active) < IDLE
     }
 }
@@ -140,13 +160,23 @@ fn lookup(state: &Admin, token: &str, activity: bool) -> Option<Session> {
     if activity {
         session.active = now;
     }
-    Some(*session)
+    Some(session.clone())
 }
 
 fn current(state: &Admin, headers: &HeaderMap) -> Option<Session> {
     lookup(state, &cookie(headers, "pinghub_session")?, false)
 }
 
+pub(super) fn routes(app: Router<Arc<Admin>>) -> Router<Arc<Admin>> {
+    let auth = post(dispatch).layer(DefaultBodyLimit::max(64 * 1024));
+    app.route("/api/login", auth.clone())
+        .route("/api/reauth", auth.clone())
+        .route("/api/setup", auth.clone())
+        .route("/api/passkey", auth.clone())
+        .route("/api/security", auth.get(manage::summary))
+        .route("/api/session", get(session))
+        .route("/api/logout", post(logout))
+}
 fn same_origin(headers: &HeaderMap) -> bool {
     if headers
         .get("sec-fetch-site")
@@ -194,7 +224,11 @@ pub(super) async fn require_session(
             .into_response();
     }
     let token = cookie(request.headers(), "pinghub_session").unwrap_or_default();
-    if !matches!(path.as_str(), "/api/login" | "/api/session" | "/api/logout") {
+    let mut actor = String::new();
+    if !matches!(
+        path.as_str(),
+        "/api/login" | "/api/session" | "/api/logout" | "/api/setup" | "/api/passkey"
+    ) {
         let activity = request
             .headers()
             .get("x-pinghub-activity")
@@ -202,7 +236,24 @@ pub(super) async fn require_session(
         let Some(s) = lookup(&state, &token, activity) else {
             return (StatusCode::UNAUTHORIZED, Json(msg("Sign in again."))).into_response();
         };
-        if s.viewer && (request.method() != Method::GET || path != "/api/overview") {
+        let restricted = state
+            .security
+            .store
+            .load()
+            .accounts
+            .get(&s.user)
+            .is_none_or(|a| a.temporary);
+        if restricted && !matches!(path.as_str(), "/api/security" | "/api/reauth") {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(msg("Choose a personal password to continue.")),
+            )
+                .into_response();
+        }
+        if s.viewer
+            && !matches!(path.as_str(), "/api/reauth" | "/api/security")
+            && (request.method() != Method::GET || path != "/api/overview")
+        {
             return (
                 StatusCode::FORBIDDEN,
                 Json(msg("This account can only monitor System.")),
@@ -212,13 +263,14 @@ pub(super) async fn require_session(
         if write && path != "/api/reauth" && s.needs_confirmation(Instant::now()) {
             return (StatusCode::PRECONDITION_REQUIRED, Json(serde_json::json!({"reauth":true, "message":"Confirm your identity before continuing."}))).into_response();
         }
+        actor = s.user;
         request.extensions_mut().insert(Observer(s.viewer));
     }
     let operation = request
         .extensions()
         .get::<axum::extract::MatchedPath>()
         .cloned();
-    let mut response = next.run(request).await;
+    let mut response = ACTOR.scope(actor, next.run(request)).await;
     if write {
         // Only the static route pattern and outcome, never a URL, header or body.
         tracing::info!(
@@ -248,28 +300,29 @@ pub(super) async fn require_session(
 pub(super) struct Observer(pub bool);
 
 #[derive(Deserialize)]
-pub(super) struct LoginBody {
+struct Credentials {
     user: String,
     password: String,
     #[serde(default)]
     code: String,
 }
 
-fn view(state: &Admin, session: Option<Session>) -> serde_json::Value {
+fn view(state: &Admin, session: Option<&Session>) -> Value {
+    let db = state.security.store.load();
+    let user = session.map(|s| s.user.as_str()).unwrap_or_default();
     let viewer = session.is_some_and(|s| s.viewer);
-    let user = if session.is_none() {
-        ""
-    } else if viewer {
-        "viewer"
-    } else {
-        &state.user
+    let mfa = |name: &str| {
+        host_factor(state, name).is_some()
+            || db.accounts.get(name).is_some_and(|a| a.totp.is_some())
     };
-    serde_json::json!({
-        "authenticated": session.is_some(), "user":user, "viewer":viewer,
-        "cicdEnabled": session.is_some() && !viewer && state.cicd.is_enabled(),
-        "secureCookie": state.security.secure,
-        "mfa": if viewer { state.security.viewer_factor.is_some() } else { state.security.admin_factor.is_some() },
-        "codeAvailable": state.security.admin_factor.is_some() || state.security.viewer_factor.is_some()
+    json!({
+        "changePassword":db.accounts.get(user).is_some_and(|a|a.temporary),
+        "authenticated":session.is_some(),"user":user,"viewer":viewer,"setup":db.owner.is_empty(),
+        "cicdEnabled":session.is_some() && !viewer && state.cicd.is_enabled(),
+        "secureCookie":state.security.secure,"mfa":session.is_some() && mfa(user),
+        "codeAvailable":db.accounts.keys().any(|k|mfa(k)),
+        "passkeys":db.accounts.values().any(|a|!a.keys.is_empty()),
+        "hasPasskey":db.accounts.get(user).is_some_and(|a|!a.keys.is_empty()),
     })
 }
 
@@ -283,116 +336,229 @@ fn set_cookie(state: &Admin, token: &str) -> String {
     format!("pinghub_session={token}; HttpOnly; SameSite=Strict; Path=/{secure}{expires}")
 }
 
-pub(super) async fn login(
-    State(state): State<Arc<Admin>>,
-    ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    uri: Uri,
-    headers: HeaderMap,
-    credentials: Result<Json<LoginBody>, axum::extract::rejection::JsonRejection>,
-) -> Response {
-    let body = match credentials {
-        Ok(Json(body)) => body,
-        Err(error) => {
-            let status = error.status();
-            let message = if status == StatusCode::PAYLOAD_TOO_LARGE {
-                "Sign-in details exceed the 64 KiB limit."
-            } else {
-                "Provide sign-in details as JSON with a username and password."
-            };
-            return (status, Json(msg(message))).into_response();
+struct Request<'a> {
+    state: &'a Admin,
+    ip: IpAddr,
+    headers: &'a HeaderMap,
+}
+
+impl Request<'_> {
+    fn throttle(&self, valid: Option<bool>) -> Option<Response> {
+        let policy = self
+            .state
+            .snapshot
+            .load()
+            .config
+            .traffic_protection
+            .login_lockout
+            .unwrap_or_default();
+        let mut lock = self.state.lockouts.lock().expect("lockouts");
+        let now = Instant::now();
+        if valid.is_none()
+            && (!policy.enabled
+                || lock.policy != policy
+                || !lock.clients.get(&self.ip).is_some_and(|a| {
+                    a.failures >= policy.failed_attempts.get()
+                        && now.duration_since(a.last_failure)
+                            < Duration::from_secs(policy.lock_seconds.get())
+                }))
+        {
+            return None;
         }
-    };
-    let renew = uri.path() == "/api/reauth";
-    let old = current(&state, &headers);
-    let security = &state.security;
-    let viewer = body.user == "viewer" && security.viewer.is_some();
-    let (password, factor) = if viewer {
-        (security.viewer.as_ref().unwrap(), &security.viewer_factor)
-    } else {
-        (&state.password, &security.admin_factor)
-    };
-    let policy = state
-        .snapshot
-        .load()
-        .config
-        .traffic_protection
-        .login_lockout
-        .unwrap_or_default();
-    let result = {
-        let mut attempts = state.lockouts.lock().expect("lockouts");
-        let valid = (!renew || old.is_some_and(|s| s.viewer == viewer))
-            && (viewer || ct_eq(&body.user, &state.user))
-            && ct_eq(&body.password, password)
-            && factor.as_ref().is_none_or(|f| {
-                f.accept(
-                    &body.code,
-                    SystemTime::now()
-                        .duration_since(UNIX_EPOCH)
-                        .unwrap_or_default()
-                        .as_secs(),
-                )
-            });
-        attempts.check(policy, peer.ip(), valid, Instant::now())
-    };
-    match result {
-        Ok(true) => {}
-        Ok(false) => {
-            return (
-                StatusCode::UNAUTHORIZED,
-                Json(msg(
-                    "Check your username, password and any authenticator code. Use a fresh code.",
-                )),
-            )
-                .into_response()
-        }
-        Err(wait) => {
-            state
-                .metrics
-                .record_protection(pinghub_observe::ProtectionEvent::LoginLockout);
-            return (
+        let wait = lock
+            .check(policy, self.ip, valid.unwrap_or(false), now)
+            .err()?;
+        self.state
+            .metrics
+            .record_protection(pinghub_observe::ProtectionEvent::LoginLockout);
+        Some(
+            (
                 StatusCode::TOO_MANY_REQUESTS,
                 [(header::RETRY_AFTER, wait.to_string())],
                 Json(msg(format!(
                     "Sign-in limited. Try again in {wait} seconds."
                 ))),
             )
-                .into_response();
+                .into_response(),
+        )
+    }
+
+    fn failed(&self, mut db: Store, user: &str, method: &str) -> Outcome {
+        if let Some(reply) = self.throttle(Some(false)) {
+            return Ok(reply);
         }
+        if !db.owner.is_empty() {
+            db.event(user, self.ip, method, "Failed");
+            db.commit(self.state)?;
+        }
+        Err(invalid())
     }
-    let mut sessions = state.sessions.lock().expect("sessions");
-    let now = Instant::now();
-    sessions.retain(|_, s| s.live(now));
-    let removed = cookie(&headers, "pinghub_session").and_then(|id| sessions.remove(&id));
-    if renew && removed.is_none() {
-        return (StatusCode::UNAUTHORIZED, Json(msg("Session ended."))).into_response();
+
+    fn issue(
+        &self,
+        mut db: Store,
+        user: &str,
+        method: &str,
+        renew: bool,
+        codes: Option<Vec<String>>,
+    ) -> Outcome {
+        if let Some(reply) = self.throttle(Some(true)) {
+            return Ok(reply);
+        }
+        let state = self.state;
+        let viewer = db.accounts.get(user).ok_or_else(expired)?.viewer;
+        db.event(
+            user,
+            self.ip,
+            method,
+            if renew { "Confirmed" } else { "Signed in" },
+        );
+        db.commit(state)?;
+        let now = Instant::now();
+        let mut sessions = state.sessions.lock().expect("sessions");
+        sessions.retain(|_, s| s.live(now));
+        let old = cookie(self.headers, "pinghub_session").and_then(|id| sessions.remove(&id));
+        if renew && old.as_ref().is_none_or(|s| s.user != user) {
+            return Err(expired());
+        }
+        if sessions.len() >= 128 {
+            let oldest = sessions
+                .iter()
+                .min_by_key(|(_, s)| s.active)
+                .unwrap()
+                .0
+                .clone();
+            sessions.remove(&oldest);
+        }
+        let token = fresh_token();
+        let s = Session {
+            id: fresh_token(),
+            user: user.to_owned(),
+            ip: self.ip,
+            viewer,
+            method: method.into(),
+            agent: self
+                .headers
+                .get(header::USER_AGENT)
+                .and_then(|a| a.to_str().ok())
+                .unwrap_or("Unknown client")
+                .chars()
+                .take(180)
+                .collect(),
+            started: if renew { old.unwrap().started } else { now },
+            verified: now,
+            active: now,
+        };
+        let mut response = view(state, Some(&s));
+        if let Some(codes) = codes {
+            response["codes"] = json!(codes);
+        }
+        sessions.insert(token.clone(), s);
+        Ok((
+            [(header::SET_COOKIE, set_cookie(state, &token))],
+            Json(response),
+        )
+            .into_response())
     }
-    if sessions.len() >= 128 {
-        let oldest = sessions
-            .iter()
-            .min_by_key(|(_, s)| s.active)
-            .unwrap()
-            .0
-            .clone();
-        sessions.remove(&oldest);
+
+    fn login(&self, mut db: Store, credentials: Credentials, renew: bool) -> Outcome {
+        let Credentials {
+            user,
+            password,
+            code,
+        } = credentials;
+        if renew && current(self.state, self.headers).is_none_or(|s| s.user != user) {
+            return self.failed(db, &user, "Confirmation");
+        }
+        let mut method = "Password";
+        let verified = db.accounts.get_mut(&user).is_some_and(|account| {
+            if !account.verify_password(self.state, &password) {
+                return false;
+            }
+            let factor = host_factor(self.state, &user)
+                .map(String::from)
+                .or_else(|| account.totp.clone());
+            if let Some(secret) = factor {
+                method = if code.len() > 6 {
+                    "Recovery code"
+                } else {
+                    "Authenticator"
+                };
+                return account.verify_code(&secret, &code).is_some();
+            }
+            true
+        });
+        if !verified || db.owner.is_empty() {
+            return self.failed(db, &user, method);
+        }
+        self.issue(db, &user, method, renew, None)
     }
-    let token = fresh_token();
-    let started = if renew { removed.unwrap().started } else { now };
-    let session = Session {
-        viewer,
-        started,
-        verified: now,
-        active: now,
-    };
-    sessions.insert(token.clone(), session);
-    drop(sessions);
-    (
-        [(header::SET_COOKIE, set_cookie(&state, &token))],
-        Json(view(&state, Some(session))),
-    )
-        .into_response()
 }
 
-pub(super) async fn logout(State(state): State<Arc<Admin>>, headers: HeaderMap) -> Response {
+async fn dispatch(
+    State(state): State<Arc<Admin>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Result<Json<Value>, axum::extract::rejection::JsonRejection>,
+) -> Outcome {
+    let Json(body) = body.map_err(|e| {
+        let status = e.status();
+        let reason = if status == StatusCode::PAYLOAD_TOO_LARGE {
+            "Sign-in details exceed the 64 KiB limit."
+        } else {
+            "Provide valid JSON."
+        };
+        (status, Json(msg(reason)))
+    })?;
+    let slot = state
+        .access_slots
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| {
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(msg("Account service is busy. Retry shortly.")),
+            )
+        })?;
+    tokio::task::spawn_blocking(move || {
+        let _slot = slot;
+        let mut work = state.security.work.lock().map_err(|_| unavailable())?;
+        work.expire();
+        let req = Request {
+            state: &state,
+            ip: peer.ip(),
+            headers: &headers,
+        };
+        let path = uri.path();
+        if path != "/api/security" {
+            if let Some(response) = req.throttle(None) {
+                return Ok(response);
+            }
+        }
+        let db = (**state.security.store.load()).clone();
+        match path {
+            "/api/login" | "/api/reauth" => req.login(
+                db,
+                serde_json::from_value(body).map_err(|_| {
+                    (
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                        Json(msg("Provide JSON with a username and password.")),
+                    )
+                })?,
+                path == "/api/reauth",
+            ),
+            "/api/setup" => req.setup(db, body, &mut work),
+            "/api/passkey" => req.passkey(db, body, &mut work),
+            "/api/security" => req.change(db, body, &mut work),
+            _ => Err(denied()),
+        }
+    })
+    .await
+    .map_err(|_| unavailable())?
+}
+
+async fn logout(State(state): State<Arc<Admin>>, headers: HeaderMap) -> Response {
     if let Some(token) = cookie(&headers, "pinghub_session") {
         state.sessions.lock().expect("sessions").remove(&token);
     }
@@ -403,30 +569,36 @@ pub(super) async fn logout(State(state): State<Arc<Admin>>, headers: HeaderMap) 
         .into_response()
 }
 
-pub(super) async fn session(State(state): State<Arc<Admin>>, headers: HeaderMap) -> Response {
+async fn session(State(state): State<Arc<Admin>>, headers: HeaderMap) -> Response {
     let activity = headers.get("x-pinghub-activity").is_some_and(|v| v == "1");
     let signed_in =
         cookie(&headers, "pinghub_session").and_then(|id| lookup(&state, &id, activity));
-    Json(view(&state, signed_in)).into_response()
+    Json(view(&state, signed_in.as_ref())).into_response()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn authenticator_vectors_and_replay() {
-        let key = Factor::new(b"12345678901234567890");
-        assert!(key.accept("287082", 59));
-        assert!(!key.accept("287082", 61));
-        assert!(key.accept("081804", 1111111109));
-        assert!(!key.accept("287082", 1111111109));
+        let secret = data_encoding::BASE32_NOPAD.encode(b"12345678901234567890");
+        let step = verify_otp(&secret, "287082", None, 59);
+        assert_eq!(step, Some(1));
+        assert_eq!(verify_otp(&secret, "287082", step, 61), None);
+        assert_eq!(
+            verify_otp(&secret, "081804", step, 1111111109),
+            Some(37037036)
+        );
     }
-
     #[test]
     fn sessions_expire_even_when_active() {
         let now = Instant::now();
         let mut session = Session {
+            id: String::new(),
+            user: String::new(),
+            ip: "127.0.0.1".parse().unwrap(),
+            agent: String::new(),
+            method: String::new(),
             viewer: false,
             started: now,
             verified: now,

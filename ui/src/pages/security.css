@@ -1,0 +1,189 @@
+.account {
+  max-width: 1160px;
+  margin-inline: auto;
+}
+.access-setup {
+  min-width: 0;
+  grid-template-columns: minmax(0, 1fr);
+  padding: clamp(12px, 3vw, 36px);
+}
+.access-setup .login-card {
+  width: min(100%, 520px);
+  padding: clamp(16px, 3vw, 32px);
+}
+.access-setup .login-card:has(.access-qr, .access-secrets) {
+  width: min(100%, 780px);
+}
+.access-setup .login-card h1 {
+  font-size: clamp(24px, 3vw, 32px);
+}
+.access-setup .mark,
+.account h2 {
+  color: var(--ink);
+}
+.access-setup small,
+.account small {
+  color: var(--muted);
+  display: block;
+}
+.access-setup label,
+.account label {
+  font-weight: 540;
+}
+.access-setup input,
+.account input,
+.account select {
+  margin-top: 5px;
+  font-weight: 450;
+}
+.access-setup label:has([name="password"]),
+.access-form label:has([name="password"]) {
+  margin-bottom: 4px;
+}
+.access-body {
+  min-width: 0;
+  padding: 0;
+  margin: 0;
+  border: 0;
+}
+.access-body > nav,
+.access-actions {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+  align-items: center;
+}
+.access-body > nav {
+  margin: 0 0 16px;
+}
+.access-body > nav .btn[aria-pressed="true"] {
+  color: var(--ink);
+  border-color: var(--copper-2);
+  background: color-mix(in srgb, var(--copper-2) 12%, var(--panel));
+}
+.access-body .card {
+  padding: 4px clamp(14px, 2vw, 26px) 14px;
+}
+.access-body h2,
+.access-secrets h2 {
+  font-size: 1.12rem;
+  line-height: 1.3;
+  margin: 0;
+}
+.access-body p,
+.access-secrets p,
+.access-qr p {
+  font-size: 0.93rem;
+  color: var(--muted);
+  margin: 4px 0;
+}
+.access-row,
+.access-event {
+  border-top: 1px solid var(--line);
+  padding: 18px 0;
+  align-items: center;
+  overflow-wrap: anywhere;
+  gap: 12px;
+}
+.access-row {
+  display: flex;
+  justify-content: space-between;
+  flex-wrap: wrap;
+}
+.access-row:first-child {
+  border: none;
+}
+.access-row > div:first-child {
+  flex: 1 1 270px;
+  min-width: 0;
+}
+.access-row select {
+  width: auto;
+}
+.access-event {
+  display: grid;
+  grid-template-columns: 1.5fr 1fr 1fr 1fr 0.8fr;
+  font-size: 0.9rem;
+  font-variant-numeric: tabular-nums;
+  padding: 12px 0;
+}
+.access-status {
+  color: var(--ok);
+}
+.access-fail {
+  color: var(--bad);
+}
+.access-form {
+  background: var(--panel-2);
+  padding: 16px;
+  border: 1px solid var(--line);
+  margin-block: 0 16px;
+}
+.access-form label {
+  max-width: 480px;
+  margin-top: 0;
+}
+.access-form small {
+  margin-block: 10px;
+}
+.access-qr {
+  display: grid;
+  align-items: center;
+  grid-template-columns: 180px minmax(0, 1fr);
+  gap: 22px;
+  margin-block: 12px;
+}
+.access-qr svg {
+  width: 180px;
+  height: 180px;
+}
+.access-qr details {
+  margin: 12px 0;
+}
+.access-qr summary {
+  cursor: pointer;
+  color: var(--copper-2);
+}
+.access-qr code,
+.access-list code {
+  font-family: var(--mono);
+  overflow-wrap: anywhere;
+}
+.access-list {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 310px), 1fr));
+  gap: 6px;
+  margin: 20px 0;
+}
+.access-list code {
+  font-size: 0.88rem;
+  background: var(--panel-2);
+  border: 1px solid var(--line);
+  padding: 10px;
+  user-select: all;
+}
+.access-list code:only-child {
+  max-width: 420px;
+}
+.access-secrets {
+  padding-block: 12px;
+}
+@media (max-width: 850px) {
+  .access-event {
+    grid-template-columns: 1.4fr 1fr 1fr;
+    gap: 4px 12px;
+  }
+}
+@media (max-width: 570px) {
+  .access-qr,
+  .access-event {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .access-qr svg {
+    justify-self: center;
+  }
+  .access-body > nav {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}

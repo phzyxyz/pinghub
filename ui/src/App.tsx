@@ -36,6 +36,8 @@ const DiagnosticsPage = lazy(() => import("./pages/Diagnostics"));
 const RouteAccess = lazy(() => import("./pages/RouteAccess"));
 
 const RoutesPage = lazy(() => import("./pages/Routes"));
+const Security = lazy(() => import("./pages/Security"));
+const Setup = lazy(() => import("./pages/Security").then(m => ({default:m.Setup})));
 const Guide = lazy(() => import("./pages/Guide"));
 
 const RUN = [
@@ -59,6 +61,7 @@ const OPERATE = [
   ["quotas", "Quotas", "Caps"],
   ["logs", "Logs", "Access"],
   ["plugins", "Plugins", "Optional monitors"],
+  ["security", "Account security", "Sign-in and sessions"],
   ["diagnostics", "About & Diagnostics", "Build and health"],
 ] as const;
 
@@ -219,12 +222,19 @@ export function App() {
   }, [authed, route, pipelines]);
 
   if (authed === null) return <main className="login"><p className="sub">Opening the console…</p></main>;
-  if (!authed) return <Login codeAvailable={!!identity?.codeAvailable} onIn={(session) => {
+  const enter = (session: Session) => {
     localStorage.setItem("pinghub-auth", String(Date.now()));
     signedIn(session);
-  }} />;
+  };
+  if (identity && ((!authed && identity.setup) || (authed && identity.changePassword))) {
+    return <Suspense fallback={<main className="login">Opening setup…</main>}>
+      {verify && <Verify session={identity} done={(ok) => { verify(ok); setVerify(null); }} />}
+      <Setup initial={identity} onIn={enter} />
+    </Suspense>;
+  }
+  if (!authed) return <Login codeAvailable={!!identity?.codeAvailable} passkeys={identity?.passkeys} onIn={enter} />;
 
-  const active = viewer ? "overview" : route;
+  const active = viewer && route !== "security" ? "overview" : route;
   const groups = [
     { name: "Runtime", items: [...RUN.filter(([id]) => !PRIMARY.has(id) && id !== "migration"), ...SHIP, ...OPERATE] },
     { name: "Hosting", items: DELIVER },
@@ -238,7 +248,7 @@ export function App() {
       <a className="skip-link" href="#main" onClick={(event) => { event.preventDefault(); main.current?.focus(); }}>Skip to content</a>
       <header className="console-bar">
         <a href="#/overview" className="brand" aria-label="Pinghub System"><BrandGlyph /><strong>Pinghub</strong></a>
-        <nav className="console-nav" ref={primary} aria-label="Console">{viewer ? <span className="sub">Monitor only</span> : RUN.filter(([id]) => PRIMARY.has(id)).map(navigationLink)}
+        <nav className="console-nav" ref={primary} aria-label="Console">{viewer ? <><span className="sub">Monitor only</span>{navigationLink(RUN[0])}<a href="#/security" aria-current={active==="security" ? "page":undefined}>Account security</a></> : RUN.filter(([id]) => PRIMARY.has(id)).map(navigationLink)}
 
         </nav>
         <div className="console-controls">
@@ -299,6 +309,7 @@ export function App() {
         {active === "certificates" && <Certificates />}
         {active === "logs" && <Logs />}
         {active === "plugins" && <PluginsPage />}
+        {active === "security" && <Security key={user} onIdentity={signedIn} />}
         {active === "diagnostics" && <DiagnosticsPage session={identity} />}
         {active === "config" && view && <ConfigPage view={view} setView={setView} />}
         </Suspense>
@@ -328,12 +339,13 @@ function Verify({ session, done }: { session: Session; done: (ok: boolean) => vo
   const ref = useRef<HTMLDialogElement>(null);
   useEffect(() => { const dialog = ref.current!; dialog.showModal(); return () => dialog.close(); }, []);
   return <dialog ref={ref} className="ph-dialog verify" aria-label="Confirm identity" onCancel={() => done(false)}>
-    <Login renew={session.user} codeAvailable={session.mfa} onIn={() => done(true)} />
+    <Login renew={session.user} passkeys={session.hasPasskey} codeAvailable={session.mfa} onIn={() => done(true)} />
     <button className="btn ghost" onClick={() => done(false)}>Cancel</button>
   </dialog>;
 }
 
-function Login({ onIn, codeAvailable, renew }: { onIn: (session: Session) => void; codeAvailable: boolean; renew?: string }) {
+function Login({ onIn, codeAvailable, renew, passkeys }: { onIn: (session: Session) => void; codeAvailable: boolean; renew?: string; passkeys?: boolean }) {
+  const [recovery, setRecovery] = useState(false);
   const [code, setCode] = useState("");
   const [user, setUser] = useState("admin");
   const [password, setPassword] = useState("");
@@ -347,16 +359,28 @@ function Login({ onIn, codeAvailable, renew }: { onIn: (session: Session) => voi
           event.preventDefault();
           setBusy(true);
           setError("");
-          api.login(renew ?? user, password, code, !!renew).then(onIn).catch((reason: Error) => setError(reason.message)).finally(() => setBusy(false));
+          api.login(renew ?? user, password, code.trim(), !!renew).then(onIn).catch((reason: Error) => setError(reason.message)).finally(() => setBusy(false));
         }}
       >
         <div className="mark"><BrandGlyph /> Pinghub</div>
         <h1>{renew ? "Confirm identity" : "Sign in"}</h1>
         {renew ? <p className="sub">Confirm as {renew} to continue the pending action.</p> : <label><span>User</span><input value={user} onChange={(event) => setUser(event.target.value)} autoComplete="username" /></label>}
         <label><span>Password</span><input type="password" value={password} onChange={(event) => setPassword(event.target.value)} autoComplete="current-password" autoFocus /></label>
-        {codeAvailable && <label><span>Authenticator code{!renew && " if configured"}</span><input autoComplete="one-time-code" inputMode="numeric" pattern="[0-9]{6}" maxLength={6} value={code} onChange={(event) => setCode(event.target.value)} /></label>}
+        {codeAvailable && <div>
+          <label><span>{recovery ? "Recovery code" : "Authenticator code" + (renew ? "" : " if configured")}</span>
+            <input autoComplete="one-time-code" type={recovery ? "password" : "text"} inputMode={recovery ? "text" : "numeric"}
+              pattern={recovery ? undefined : "[0-9]{6}"} maxLength={recovery ? 48 : 6} value={code} onChange={e => setCode(e.target.value)} /></label>
+          <button type="button" className="btn ghost" onClick={() => {setRecovery(!recovery); setCode("");setError("");}}>
+            {recovery ? "Use authenticator" : "Use recovery code"}</button>
+        </div>}
         {error && <p className="error" role="alert">{error}</p>}
         <button className="btn" disabled={busy}>{busy ? "Checking…" : renew ? "Confirm and continue" : "Enter"}</button>
+        {passkeys && <button type="button" className="btn ghost" disabled={busy} onClick={async () => {
+          setBusy(true); setError("");
+          try { onIn(await (await import("./passkeys")).authenticate(renew ?? user, !!renew)); }
+          catch (e) { setError((e as Error).message); }
+          finally { setBusy(false); }
+        }}>Use a passkey</button>}
       </form>
     </main>
   );

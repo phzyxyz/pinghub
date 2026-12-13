@@ -1,6 +1,7 @@
 /target
 **/target
 /data
+**/.console/
 /ui/node_modules
 /ui/dist
 *.pem

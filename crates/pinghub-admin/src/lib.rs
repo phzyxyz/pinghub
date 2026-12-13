@@ -4,7 +4,7 @@
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwap;
 use axum::extract::{ConnectInfo, DefaultBodyLimit, Path, State};
@@ -45,7 +45,7 @@ mod docker_discovery;
 mod plugins;
 mod diagnostics;
 mod security;
-use security::{require_session, login, session, logout};
+use security::require_session;
 use sha2::Digest;
 use subtle::ConstantTimeEq;
 use tokio_stream::wrappers::BroadcastStream;
@@ -97,6 +97,7 @@ pub struct Admin {
     log_readers: Arc<tokio::sync::Semaphore>,
     insights: tokio::sync::Mutex<HashMap<(bool, bool), (Instant, Arc<serde_json::Value>)>>,
     security: security::Settings,
+    access_slots: Arc<tokio::sync::Semaphore>,
     sessions: Mutex<HashMap<String, security::Session>>,
     lockouts: Mutex<LoginAttempts>,
 }
@@ -152,6 +153,7 @@ impl Admin {
             log_readers: Arc::new(tokio::sync::Semaphore::new(2)),
             insights: tokio::sync::Mutex::new(HashMap::new()),
             security: Default::default(),
+            access_slots: Arc::new(tokio::sync::Semaphore::new(4)),
             sessions: Mutex::new(HashMap::new()),
             lockouts: Mutex::new(LoginAttempts::default()),
         }
@@ -252,13 +254,7 @@ pub async fn serve(state: Arc<Admin>, socket: std::net::TcpListener, shutdown: i
 }
 
 fn router(state: Arc<Admin>) -> Router {
-    // Sign-in requests contain only credentials. Keep them separate from large uploads.
-    let credentials = post(login).layer(DefaultBodyLimit::max(64 * 1024));
-    let app = Router::new()
-        .route("/api/login", credentials.clone())
-        .route("/api/reauth", credentials)
-        .route("/api/logout", post(logout))
-        .route("/api/session", get(session))
+    let app = security::routes(Router::new())
         .route("/api/overview", get(overview))
         .route("/api/config", get(config_view))
         .route("/api/config/validate", post(validate_only))
@@ -924,7 +920,8 @@ async fn commit_locked(state: &Arc<Admin>, config: Config) -> Response {
         Err(CheckError::Invalid(errors)) => return errors_response(errors),
     };
     let previous = state.snapshot.load_full();
-    let audit = protection::audit(&previous.config, &config, &state.user);
+    let actor = security::ACTOR.try_with(Clone::clone).unwrap_or_else(|_| state.user.clone());
+    let audit = protection::audit(&previous.config, &config, &actor);
     let compiled = pinghub_config::compile_next(&config, version, &previous);
     if let Err(error) = access::warm_new(&previous, &compiled).await {
         return (StatusCode::UNPROCESSABLE_ENTITY, Json(msg(error))).into_response();
@@ -1118,11 +1115,7 @@ fn ct_eq(left: &str, right: &str) -> bool {
 
 fn fresh_token() -> String {
     let mut bytes = [0u8; 32];
-    let _ = getrandom::getrandom(&mut bytes);
-    if bytes.iter().all(|byte| *byte == 0) {
-        let tick = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
-        bytes.copy_from_slice(&sha2::Sha256::digest(tick.to_le_bytes()));
-    }
+    getrandom::getrandom(&mut bytes).expect("OS randomness unavailable");
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
