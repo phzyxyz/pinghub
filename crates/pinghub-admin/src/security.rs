@@ -12,8 +12,10 @@ use std::{
 use webauthn_rs::prelude::Url;
 
 mod accounts;
+mod journal;
 mod keys;
 mod manage;
+mod safeguards;
 use accounts::{Account, Store};
 use keys::Pending;
 
@@ -68,6 +70,8 @@ pub(super) struct Settings {
     store: ArcSwap<Store>,
     origin: Option<Url>,
     work: Mutex<Pending>,
+    recovery: bool,
+    journal: journal::Journal,
 }
 
 fn secret(name: &str) -> Result<Option<String>, String> {
@@ -173,6 +177,8 @@ pub(super) fn routes(app: Router<Arc<Admin>>) -> Router<Arc<Admin>> {
         .route("/api/reauth", auth.clone())
         .route("/api/setup", auth.clone())
         .route("/api/passkey", auth.clone())
+        .route("/api/logout/all", auth.clone())
+        .route("/api/security/activity", get(journal::read))
         .route("/api/security", auth.get(manage::summary))
         .route("/api/session", get(session))
         .route("/api/logout", post(logout))
@@ -202,16 +208,86 @@ fn same_origin(headers: &HeaderMap) -> bool {
 
 pub(super) async fn require_session(
     State(state): State<Arc<Admin>>,
+    request: axum::extract::Request,
+    next: Next,
+) -> Response {
+    let path = request.uri().path();
+    // Dedicated automation endpoints have their own authentication.
+    if cicd::is_public(path) || (path == "/metrics" && is_loopback(&state)) {
+        return next.run(request).await;
+    }
+    let peer = request
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|p| p.0.ip().to_canonical());
+    if peer.map_or_else(
+        || state.security.recovery || state.security.store.load().policy.restrict,
+        |p| !safeguards::allowed(&state, p),
+    ) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(msg("Dashboard access is restricted to approved networks.")),
+        )
+            .into_response();
+    }
+    if !path.starts_with("/api") && path != "/metrics" {
+        return next.run(request).await;
+    }
+    let method = request.method().clone();
+    let audit = !matches!(method, Method::GET | Method::HEAD | Method::OPTIONS)
+        && !matches!(
+            path,
+            "/api/login" | "/api/reauth" | "/api/passkey" | "/api/setup"
+        );
+    let limit = state.security.store.load().policy.audit_limit;
+    let session = if audit || matches!(path, "/api/session" | "/api/overview" | "/api/security") {
+        current(&state, request.headers())
+    } else {
+        None
+    };
+    let route = if audit {
+        request
+            .extensions()
+            .get::<axum::extract::MatchedPath>()
+            .map(|p| format!("{} {}", method, p.as_str()))
+    } else {
+        None
+    };
+    let mut response = protected(State(state.clone()), request, next).await;
+    if let Some(s) = session {
+        if let (Some(ip), Some(route)) = (peer, route) {
+            let action = response
+                .extensions_mut()
+                .remove::<journal::Action>()
+                .map(|v| v.0)
+                .unwrap_or(route);
+            if limit != 0 || state.security.store.load().policy.audit_limit != 0 {
+                journal::record(
+                    state.clone(),
+                    s.user.clone(),
+                    ip,
+                    action,
+                    response.status().as_u16(),
+                    limit,
+                )
+                .await;
+            }
+        }
+        let db = state.security.store.load();
+        let count = db.unread(&s.user);
+        response
+            .headers_mut()
+            .insert("x-pinghub-alerts", count.to_string().parse().unwrap());
+    }
+    response
+}
+
+async fn protected(
+    State(state): State<Arc<Admin>>,
     mut request: axum::extract::Request,
     next: Next,
 ) -> Response {
     let path = request.uri().path().to_string();
-    if cicd::is_public(&path)
-        || (!path.starts_with("/api") && path != "/metrics")
-        || (path == "/metrics" && is_loopback(&state))
-    {
-        return next.run(request).await;
-    }
     let write = !matches!(
         *request.method(),
         Method::GET | Method::HEAD | Method::OPTIONS
@@ -243,7 +319,12 @@ pub(super) async fn require_session(
             .accounts
             .get(&s.user)
             .is_none_or(|a| a.temporary);
-        if restricted && !matches!(path.as_str(), "/api/security" | "/api/reauth") {
+        if restricted
+            && !matches!(
+                path.as_str(),
+                "/api/security" | "/api/reauth" | "/api/logout/all"
+            )
+        {
             return (
                 StatusCode::FORBIDDEN,
                 Json(msg("Choose a personal password to continue.")),
@@ -251,7 +332,10 @@ pub(super) async fn require_session(
                 .into_response();
         }
         if s.viewer
-            && !matches!(path.as_str(), "/api/reauth" | "/api/security")
+            && !matches!(
+                path.as_str(),
+                "/api/reauth" | "/api/security" | "/api/logout/all"
+            )
             && (request.method() != Method::GET || path != "/api/overview")
         {
             return (
@@ -260,7 +344,10 @@ pub(super) async fn require_session(
             )
                 .into_response();
         }
-        if write && path != "/api/reauth" && s.needs_confirmation(Instant::now()) {
+        if write
+            && !matches!(path.as_str(), "/api/reauth" | "/api/logout/all")
+            && s.needs_confirmation(Instant::now())
+        {
             return (StatusCode::PRECONDITION_REQUIRED, Json(serde_json::json!({"reauth":true, "message":"Confirm your identity before continuing."}))).into_response();
         }
         actor = s.user;
@@ -323,6 +410,7 @@ fn view(state: &Admin, session: Option<&Session>) -> Value {
         "codeAvailable":db.accounts.keys().any(|k|mfa(k)),
         "passkeys":db.accounts.values().any(|a|!a.keys.is_empty()),
         "hasPasskey":db.accounts.get(user).is_some_and(|a|!a.keys.is_empty()),
+        "alerts":db.unread(user),
     })
 }
 
@@ -384,12 +472,14 @@ impl Request<'_> {
     }
 
     fn failed(&self, mut db: Store, user: &str, method: &str) -> Outcome {
-        if let Some(reply) = self.throttle(Some(false)) {
-            return Ok(reply);
-        }
+        let limit = self.throttle(Some(false));
         if !db.owner.is_empty() {
+            db.risk(user, self.ip, method, false);
             db.event(user, self.ip, method, "Failed");
             db.commit(self.state)?;
+        }
+        if let Some(reply) = limit {
+            return Ok(reply);
         }
         Err(invalid())
     }
@@ -407,6 +497,12 @@ impl Request<'_> {
         }
         let state = self.state;
         let viewer = db.accounts.get(user).ok_or_else(expired)?.viewer;
+        db.risk(user, self.ip, method, true);
+        let marker = if renew {
+            None
+        } else {
+            db.browser(self, user, method == "Setup")
+        };
         db.event(
             user,
             self.ip,
@@ -454,11 +550,16 @@ impl Request<'_> {
             response["codes"] = json!(codes);
         }
         sessions.insert(token.clone(), s);
-        Ok((
+        let mut res = (
             [(header::SET_COOKIE, set_cookie(state, &token))],
             Json(response),
         )
-            .into_response())
+            .into_response();
+        if let Some(value) = marker {
+            res.headers_mut()
+                .append(header::SET_COOKIE, value.parse().unwrap());
+        }
+        Ok(res)
     }
 
     fn login(&self, mut db: Store, credentials: Credentials, renew: bool) -> Outcome {
@@ -470,6 +571,7 @@ impl Request<'_> {
         if renew && current(self.state, self.headers).is_none_or(|s| s.user != user) {
             return self.failed(db, &user, "Confirmation");
         }
+        let enforced = db.policy.require_mfa;
         let mut method = "Password";
         let verified = db.accounts.get_mut(&user).is_some_and(|account| {
             if !account.verify_password(self.state, &password) {
@@ -486,7 +588,7 @@ impl Request<'_> {
                 };
                 return account.verify_code(&secret, &code).is_some();
             }
-            true
+            !enforced || account.viewer
         });
         if !verified || db.owner.is_empty() {
             return self.failed(db, &user, method);
@@ -527,11 +629,14 @@ async fn dispatch(
         work.expire();
         let req = Request {
             state: &state,
-            ip: peer.ip(),
+            ip: peer.ip().to_canonical(),
             headers: &headers,
         };
         let path = uri.path();
-        if path != "/api/security" {
+        if !safeguards::allowed(&state, req.ip) {
+            return Err(denied());
+        }
+        if !matches!(path, "/api/security" | "/api/logout/all") {
             if let Some(response) = req.throttle(None) {
                 return Ok(response);
             }
@@ -551,6 +656,20 @@ async fn dispatch(
             "/api/setup" => req.setup(db, body, &mut work),
             "/api/passkey" => req.passkey(db, body, &mut work),
             "/api/security" => req.change(db, body, &mut work),
+            "/api/logout/all" => {
+                let s = current(&state, &headers).ok_or_else(expired)?;
+                work.clear(&s.user);
+                state
+                    .sessions
+                    .lock()
+                    .expect("sessions")
+                    .retain(|_, v| v.user != s.user);
+                Ok((
+                    [(header::SET_COOKIE, set_cookie(&state, ""))],
+                    Json(msg("Signed out everywhere")),
+                )
+                    .into_response())
+            }
             _ => Err(denied()),
         }
     })

@@ -187,3 +187,72 @@
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 }
+.notice-count {
+  display: inline-block;
+  background: var(--panel-2);
+  border: 1px solid var(--line);
+  color: var(--copper-2);
+  padding: 1px 6px;
+  margin-inline-start: 5px;
+  font-variant-numeric: tabular-nums;
+}
+.guard-form fieldset {
+  min-width: 0;
+  border: 0;
+  padding: 0;
+  margin: 0;
+}
+.guard-form details {
+  border-block-start: 1px solid var(--line);
+  padding: 12px 0;
+}
+.guard-form summary {
+  cursor: pointer;
+  font-weight: 600;
+  padding: 5px 0;
+}
+.guard-form summary small {
+  float: right;
+  font-weight: 400;
+}
+.guard-form .check,
+.guard-form .access-actions,
+.guard-form .access-form {
+  margin-block: 12px;
+}
+.guard-form .check input,
+.account .access-row .check input {
+  margin-top: 0;
+}
+.guard-form input[type="number"] {
+  max-width: 10rem;
+  display: block;
+}
+.guard-form textarea {
+  display: block;
+  margin-block: 8px;
+  width: 100%;
+  min-height: 6rem;
+}
+.guard-form p {
+  max-width: 80ch;
+  overflow-wrap: anywhere;
+}
+.guard-form .access-fail {
+  color: var(--bad);
+}
+.account .access-row label {
+  max-width: 100%;
+  min-width: 0;
+}
+@media (max-width: 570px) {
+  .guard-form summary small {
+    float: none;
+    display: block;
+    margin: 5px 0 0 1.2rem;
+  }
+  .access-body > nav .btn {
+    white-space: normal;
+    min-width: 0;
+  }
+}

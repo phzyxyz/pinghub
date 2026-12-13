@@ -254,7 +254,7 @@ export interface AccessEvent {
 export type Session = {
   user: string; authenticated: boolean; viewer: boolean; mfa: boolean;
   cicdEnabled: boolean; codeAvailable: boolean; secureCookie: boolean;
-  setup: boolean; changePassword: boolean; passkeys: boolean; hasPasskey: boolean;
+  alerts?: number; setup: boolean; changePassword: boolean; passkeys: boolean; hasPasskey: boolean;
 };
 
 let interacted = false;
@@ -269,6 +269,8 @@ export async function send<T>(path: string, init?: RequestInit, retried = false)
   if (init?.body && !headers.has("content-type")) headers.set("content-type", "application/json");
   if (interacted && !document.hidden) { headers.set("X-Pinghub-Activity", "1"); interacted = false; }
   const response = await fetch(path, { ...init, headers, credentials: "same-origin" });
+  const alerts=response.headers.get("x-pinghub-alerts");
+  if (response.ok && alerts!==null) window.dispatchEvent(new CustomEvent("pinghub-alerts",{detail:Number(alerts)}));
   const text = await response.text();
   const data = text ? JSON.parse(text) : null;
   if (response.status === 428 && data?.reauth === true && !retried) {

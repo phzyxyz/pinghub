@@ -4,7 +4,28 @@ import { register, supportsPasskeys } from "../passkeys";
 import "./security.css";
 
 type QR = { id: string; size: number; path: string; secret: string };
+type Policy = {
+  requireMfa: boolean;
+  restrict: boolean;
+  networks: string[];
+  newDevice: boolean;
+  suspicious: boolean;
+  failures: number;
+  minutes: number;
+  hostEvents: boolean;
+  confirmLogout: boolean;
+  auditLimit: number;
+};
+type Preview = { id: string; policy: Policy; peer: string; ending: number; backup: boolean };
 type Access = {
+  policy: Policy | null;
+  peer: string;
+  confirmLogout: boolean;
+  required: boolean;
+  recoveryMode: boolean;
+  auditIssue: boolean;
+  alerts: { id: number; at: number; ip: string; kind: string; user: string }[];
+  seen: number;
   user: string;
   owner: boolean;
   viewer: boolean;
@@ -264,7 +285,7 @@ export function Setup({ initial, onIn }: { initial: Session; onIn: OnIn }) {
   );
 }
 
-const tabs = ["Sign-in methods", "Sessions", "Login history", "Users"];
+const tabs = ["Sign-in methods", "Sessions", "Login history", "Users", "Alerts", "Activity", "Protection"];
 const shortDevice = (ua: string) =>
   [
     ua.match(/(Edg|Firefox|Chrome|Safari)\/[\d.]+/)?.[1]?.replace("Edg", "Edge") ??
@@ -279,7 +300,8 @@ export default function Security({ onIdentity }: { onIdentity: OnIn }) {
   const [message, note] = useState("");
   const [error, fail] = useState("");
   const [busy, setBusy] = useState(false);
-  const [tab, select] = useState(0);
+  const [tab, select] = useState(location.hash.endsWith("?tab=alerts") ? 4 : 0);
+  const [revision, refreshed] = useState(0);
   const [qr, setQR] = useState<QR>();
   const [secret, reveal] = useState<Result>();
   const [filter, setFilter] = useState("All");
@@ -330,6 +352,7 @@ export default function Security({ onIdentity }: { onIdentity: OnIn }) {
       setDevice("");
       setRole("viewer");
       await load();
+      refreshed((v) => v + 1);
       onIdentity(await api.session());
     } catch (e) {
       fail((e as Error).message);
@@ -338,6 +361,7 @@ export default function Security({ onIdentity }: { onIdentity: OnIn }) {
     }
   }
   const events = data?.history.filter((e) => filter === "All" || e.result === filter) ?? [];
+  const unread = data?.alerts.filter((a) => a.id > data.seen).length ?? 0;
   const count = data?.sessions.filter((s) => s.user === data.user).length ?? 0;
   const button = (title: string, job: Action, msg: string, confirm?: string) => (
     <button className="btn ghost" type="button" onClick={() => run(job, msg, confirm)}>
@@ -361,6 +385,16 @@ export default function Security({ onIdentity }: { onIdentity: OnIn }) {
           </button>
         )}
       </header>
+      {data?.recoveryMode && (
+        <p className="warn" role="status">
+          Local recovery is active. Repair the address list, then remove PINGHUB_CONSOLE_RECOVERY and restart.
+        </p>
+      )}
+      {data?.auditIssue && (
+        <p className="warn" role="status">
+          Activity records could not be read or saved. Check storage and permissions on the host.
+        </p>
+      )}
       {error && (
         <p role="alert" className="error">
           {error}
@@ -379,20 +413,23 @@ export default function Security({ onIdentity }: { onIdentity: OnIn }) {
         data && (
           <fieldset disabled={busy} className="access-body">
             <nav aria-label="Account settings">
-              {tabs.slice(0, data.viewer ? 3 : 4).map((label, i) => (
-                <button
-                  key={label}
-                  type="button"
-                  className="btn ghost"
-                  aria-pressed={tab === i}
-                  onClick={() => {
-                    clear();
-                    select(i);
-                  }}
-                >
-                  {label}
-                </button>
-              ))}
+              {tabs.map((label, i) =>
+                (data.viewer && (i === 3 || i === 5)) || (i === 6 && !data.owner) ? null : (
+                  <button
+                    key={label}
+                    type="button"
+                    className="btn ghost"
+                    aria-pressed={tab === i}
+                    onClick={() => {
+                      clear();
+                      select(i);
+                    }}
+                  >
+                    {label}
+                    {i === 4 && unread > 0 && <span className="notice-count">{unread}</span>}
+                  </button>
+                ),
+              )}
             </nav>
             {tab === 0 && (
               <article className="card">
@@ -418,6 +455,7 @@ export default function Security({ onIdentity }: { onIdentity: OnIn }) {
                         )}
                       {button(data.mfa ? "Replace app" : "Set up authenticator", { action: "enroll" }, "")}
                       {data.mfa &&
+                        (!data.required || data.viewer) &&
                         button(
                           "Disable",
                           { action: "disable" },
@@ -572,13 +610,40 @@ export default function Security({ onIdentity }: { onIdentity: OnIn }) {
                       {data.viewer ? "Your signed-in devices" : "All accounts · last activity in local time"}
                     </p>
                   </div>
-                  {count > 1 &&
-                    button(
-                      "End my other sessions",
-                      { action: "endOthers" },
-                      "Other sessions ended.",
-                      "Sign out your other devices?",
-                    )}
+                  <div className="access-actions">
+                    <button
+                      className="btn ghost"
+                      type="button"
+                      onClick={async () => {
+                        if (
+                          data.confirmLogout &&
+                          !window.confirm(
+                            "Sign out of every session for " + data.user + ", including this browser?",
+                          )
+                        )
+                          return;
+                        setBusy(true);
+                        try {
+                          await send("/api/logout/all", { method: "POST", body: "{}" });
+                          window.dispatchEvent(new Event("pinghub-expired"));
+                          localStorage.setItem("pinghub-auth", String(Date.now()));
+                        } catch (e) {
+                          fail((e as Error).message);
+                        } finally {
+                          setBusy(false);
+                        }
+                      }}
+                    >
+                      Sign out everywhere
+                    </button>
+                    {count > 1 &&
+                      button(
+                        "End my other sessions",
+                        { action: "endOthers" },
+                        "Other sessions ended.",
+                        "Sign out your other devices?",
+                      )}
+                  </div>
                 </div>
                 {data.sessions.map((s) => (
                   <div key={s.id} className="access-row">
@@ -649,7 +714,11 @@ export default function Security({ onIdentity }: { onIdentity: OnIn }) {
                 <div className="access-row">
                   <div>
                     <h2>Users</h2>
-                    <p>Viewers can monitor System and manage their own security.</p>
+                    <p>
+                      {data.required
+                        ? "Add a viewer first. They must set up an authenticator before promotion. To reset an administrator, make them a viewer first."
+                        : "Viewers can monitor System and manage their own security."}
+                    </p>
                   </div>
                   {!newUser && (
                     <button className="btn" onClick={() => setNewUser(true)}>
@@ -683,7 +752,7 @@ export default function Security({ onIdentity }: { onIdentity: OnIn }) {
                       Role
                       <select value={role} onChange={(e) => setRole(e.target.value)}>
                         <option value="viewer">Viewer</option>
-                        <option value="admin">Administrator</option>
+                        {!data.required && <option value="admin">Administrator</option>}
                       </select>
                     </label>
                     <div className="access-actions">
@@ -712,20 +781,27 @@ export default function Security({ onIdentity }: { onIdentity: OnIn }) {
                     </div>
                     {!u.external && !u.owner && u.name !== data.user && (
                       <div className="access-actions">
-                        {button(
-                          u.viewer ? "Make admin" : "Make viewer",
-                          { action: "role", user: u.name, viewer: !u.viewer },
-                          "Role updated.",
-                          (u.viewer ? "Grant full control to " : "Restrict to monitoring for ") +
-                            u.name +
-                            " and end their sessions?",
+                        {data.required && u.viewer && !u.mfa ? (
+                          <small>Awaiting authenticator</small>
+                        ) : (
+                          button(
+                            u.viewer ? "Make admin" : "Make viewer",
+                            { action: "role", user: u.name, viewer: !u.viewer },
+                            "Role updated.",
+                            (u.viewer ? "Grant full control to " : "Restrict to monitoring for ") +
+                              u.name +
+                              " and end their sessions?",
+                          )
                         )}
-                        {button(
-                          "Reset access",
-                          { action: "reset", user: u.name },
-                          "Access reset.",
-                          "Replace the password, remove all factors and end all sessions for " + u.name + "?",
-                        )}
+                        {(!data.required || u.viewer) &&
+                          button(
+                            "Reset access",
+                            { action: "reset", user: u.name },
+                            "Access reset.",
+                            "Replace the password, remove all factors and end all sessions for " +
+                              u.name +
+                              "?",
+                          )}
                         {button(
                           "Delete",
                           { action: "delete", user: u.name },
@@ -738,9 +814,429 @@ export default function Security({ onIdentity }: { onIdentity: OnIn }) {
                 ))}
               </article>
             )}
+            {tab === 4 && (
+              <Notices
+                data={data}
+                mark={(through) => run({ action: "acknowledge", through }, "Alerts marked as read.")}
+              />
+            )}
+            {tab === 5 && !data.viewer && <Activity key={revision} />}
+            {tab === 6 && data.policy && (
+              <Protection
+                key={revision}
+                current={data.policy}
+                data={data}
+                apply={(id, backup) =>
+                  run({ action: "applyPolicy", id, backup }, "Protection settings saved.")
+                }
+              />
+            )}
           </fieldset>
         )
       )}
     </div>
+  );
+}
+
+function Notices({ data, mark }: { data: Access; mark: (through: number) => void }) {
+  const key = "pinghub-notify-" + data.user;
+  const supported = typeof Notification !== "undefined" && window.isSecureContext;
+  const [enabled, toggle] = useState(
+    () => supported && Notification.permission === "granted" && localStorage.getItem(key) === "1",
+  );
+  const [info, setInfo] = useState("");
+  const [limit, more] = useState(25);
+  const latest = data.alerts[0]?.id ?? 0;
+  return (
+    <article className="card">
+      <div className="access-row">
+        <div>
+          <h2>Security alerts</h2>
+          <p>
+            {data.owner ? "All accounts" : "Your account"} · Private browsing and cleared cookies can look
+            like new devices.
+          </p>
+        </div>
+        {latest > data.seen && (
+          <button className="btn ghost" onClick={() => mark(latest)}>
+            Mark all read
+          </button>
+        )}
+      </div>
+      <div className="access-row">
+        <div>
+          <strong>Browser notifications</strong>
+          <p>
+            On this browser while the console is open and receiving updates. No sign-in details appear on the
+            lock screen.
+          </p>
+          {info && <p role="status">{info}</p>}
+        </div>
+        {supported ? (
+          <button
+            className="btn ghost"
+            onClick={async () => {
+              try {
+                if (!enabled && (await Notification.requestPermission()) !== "granted") {
+                  setInfo("Allow notifications for this site in your browser settings.");
+                  return;
+                }
+                localStorage.setItem(key, enabled ? "0" : "1");
+                toggle(!enabled);
+                setInfo("");
+              } catch {
+                setInfo("Notifications are unavailable. Use this inbox instead.");
+              }
+            }}
+          >
+            {enabled ? "Turn notifications off" : "Enable notifications"}
+          </button>
+        ) : (
+          <small>Requires browser support on HTTPS or localhost.</small>
+        )}
+      </div>
+      {data.alerts.length === 0 && <p>No security alerts yet.</p>}
+      {data.alerts.slice(0, limit).map((a) => (
+        <div className="access-row" key={a.id}>
+          <div>
+            <strong>{a.kind}</strong>
+            <p>
+              {a.user} · {a.ip} · {time(a.at)}
+            </p>
+          </div>
+          {a.id > data.seen && <span className="notice-count">Unread</span>}
+        </div>
+      ))}
+      {limit < data.alerts.length && (
+        <button className="btn ghost" onClick={() => more(limit + 25)}>
+          Show more
+        </button>
+      )}
+    </article>
+  );
+}
+
+type Logbook = {
+  entries: { at: number; user: string; ip: string; action: string; status: number }[];
+  healthy: boolean;
+  limit: number;
+};
+function Activity() {
+  const [log, show] = useState<Logbook>();
+  const [error, fail] = useState("");
+  const [query, search] = useState("");
+  const [onlyErrors, filter] = useState(false);
+  const [size, more] = useState(25);
+  useEffect(() => {
+    const ctrl = new AbortController();
+    send<Logbook>("/api/security/activity", { signal: ctrl.signal })
+      .then(show)
+      .catch((e) => {
+        if (!ctrl.signal.aborted) fail(e.message);
+      });
+    return () => ctrl.abort();
+  }, []);
+  const rows =
+    log?.entries.filter(
+      (r) =>
+        (!onlyErrors || r.status >= 400) &&
+        [r.user, r.ip, r.action, String(r.status)].some((v) =>
+          v.toLowerCase().includes(query.trim().toLowerCase()),
+        ),
+    ) ?? [];
+  return (
+    <article className="card">
+      <div className="access-row">
+        <div>
+          <h2>Administrative activity</h2>
+          <p>
+            {log ? (log.limit ? "Last " + log.limit + " requests" : "Recording paused") : "Loading…"} · Status
+            reflects the request. Check the job for its final outcome.
+          </p>
+        </div>
+      </div>
+      {error && <p role="alert">{error}</p>}
+      {log && !log.healthy && (
+        <p role="alert">Check the activity file on the host. Some entries may be missing.</p>
+      )}
+      <div className="access-row">
+        <label>
+          Search activity
+          <input
+            value={query}
+            type="search"
+            placeholder="Account, address, action or status"
+            onChange={(e) => {
+              search(e.target.value);
+              more(25);
+            }}
+          />
+        </label>
+        <label className="check">
+          <input
+            type="checkbox"
+            checked={onlyErrors}
+            onChange={(e) => {
+              filter(e.target.checked);
+              more(25);
+            }}
+          />
+          Errors only
+        </label>
+      </div>
+      {log && rows.length === 0 && <p>No matching activity.</p>}
+      {rows.slice(0, size).map((a, i) => (
+        <div className="access-row" key={i}>
+          <div>
+            <strong>{a.action}</strong>
+            <p>
+              {a.user} · {a.ip} · {time(a.at)}
+            </p>
+          </div>
+          <strong className={a.status >= 400 ? "access-fail" : "access-status"}>{a.status}</strong>
+        </div>
+      ))}
+      {rows.length > size && (
+        <button className="btn ghost" onClick={() => more(size + 25)}>
+          Show more
+        </button>
+      )}
+    </article>
+  );
+}
+
+function Protection({
+  data,
+  current,
+  apply,
+}: {
+  data: Access;
+  current: Policy;
+  apply: (id: string, backup: boolean) => void;
+}) {
+  const [draft, edit] = useState(current);
+  const [list, setList] = useState(current.networks.join("\n"));
+  const [preview, setPreview] = useState<Preview>();
+  const [backup, ack] = useState(false);
+  const [busy, wait] = useState(false);
+  const [error, fail] = useState("");
+  const missing = data.accounts.filter((a) => !a.viewer && !a.mfa).map((a) => a.name);
+  const update = (change: Partial<Policy>) => {
+    edit({ ...draft, ...change });
+    fail("");
+    setPreview(undefined);
+    ack(false);
+  };
+  const check = (
+    label: string,
+    key: "restrict" | "requireMfa" | "newDevice" | "suspicious" | "confirmLogout" | "hostEvents",
+  ) => (
+    <label className="check">
+      <input type="checkbox" checked={draft[key]} onChange={(e) => update({ [key]: e.target.checked })} />
+      {label}
+    </label>
+  );
+  const addresses = () =>
+    list
+      .split(/[\n,]/)
+      .map((x) => x.trim())
+      .filter(Boolean);
+  return (
+    <article className="card guard-form">
+      <div className="access-row">
+        <div>
+          <h2>Dashboard protection</h2>
+          <p>Owner only · Applies to this console. Public application traffic is unchanged.</p>
+        </div>
+      </div>
+      <form
+        onSubmit={async (e) => {
+          e.preventDefault();
+          if (busy) return;
+          wait(true);
+          fail("");
+          setPreview(undefined);
+          ack(false);
+          try {
+            setPreview(
+              await submit<Preview>({ action: "previewPolicy", policy: { ...draft, networks: addresses() } }),
+            );
+          } catch (e) {
+            fail((e as Error).message);
+          } finally {
+            wait(false);
+          }
+        }}
+      >
+        <fieldset disabled={busy}>
+          <details open>
+            <summary>
+              Administrator sign-in <small>{draft.requireMfa ? "MFA required" : "MFA optional"}</small>
+            </summary>
+            {check("Require MFA for administrators", "requireMfa")}
+            <p>
+              Every administrator needs a verified authenticator. Device-verified passkeys remain available.
+            </p>
+            {draft.requireMfa && missing.length > 0 && (
+              <p className="access-fail">Set up an authenticator first for {missing.join(", ")}.</p>
+            )}
+            {check("Confirm before signing out everywhere", "confirmLogout")}
+          </details>
+          <details>
+            <summary>
+              Allowed addresses{" "}
+              <small>{draft.restrict ? addresses().length + " listed" : "Unrestricted"}</small>
+            </summary>
+            <p>
+              Current peer <code>{data.peer}</code>. A proxy or tunnel may make several users share one
+              address. Forwarded headers are ignored.
+            </p>
+            {check("Restrict dashboard access by IP", "restrict")}
+            {draft.restrict && (
+              <>
+                <label>
+                  Allowed IPs or CIDR networks
+                  <textarea
+                    value={list}
+                    rows={4}
+                    placeholder="One address or network per line"
+                    onChange={(e) => {
+                      setList(e.target.value);
+                      update({});
+                    }}
+                  />
+                </label>
+                <button
+                  className="btn ghost"
+                  type="button"
+                  onClick={() => {
+                    setList([...new Set([...addresses(), data.peer])].join("\n"));
+                    update({});
+                  }}
+                >
+                  Add my address
+                </button>
+                <p>
+                  Keep a stable management address. If it changes, use the documented loopback recovery mode
+                  on the host.
+                </p>
+              </>
+            )}
+          </details>
+          <details>
+            <summary>
+              Sign-in alerts <small>{draft.newDevice || draft.suspicious ? "Active" : "Off"}</small>
+            </summary>
+            {check("Notify on a new browser", "newDevice")}
+            {check("Notify on repeated failures and recovery code use", "suspicious")}
+            {draft.suspicious && (
+              <div className="access-actions">
+                <label>
+                  Failed attempts
+                  <input
+                    type="number"
+                    min="2"
+                    max="20"
+                    required
+                    value={draft.failures || ""}
+                    onChange={(e) => update({ failures: Number(e.target.value) })}
+                  />
+                </label>
+                <label>
+                  Within minutes
+                  <input
+                    type="number"
+                    min="1"
+                    max="60"
+                    required
+                    value={draft.minutes || ""}
+                    onChange={(e) => update({ minutes: Number(e.target.value) })}
+                  />
+                </label>
+              </div>
+            )}
+            {check("Also send alerts to the host log", "hostEvents")}
+            <p>
+              The host log includes the account and peer IP. Browser notification permission is separate under
+              Alerts.
+            </p>
+          </details>
+          <details>
+            <summary>
+              Activity retention <small>{draft.auditLimit ? draft.auditLimit + " records" : "Paused"}</small>
+            </summary>
+            <label>
+              Activity records
+              <input
+                type="number"
+                min="0"
+                max="1024"
+                required
+                value={draft.auditLimit}
+                onChange={(e) => update({ auditLimit: Number(e.target.value) })}
+              />
+            </label>
+            <p>
+              Keep 32–1,024 events. Set 0 to pause recording and retain previous events. Reducing a positive
+              limit discards older records.
+            </p>
+          </details>
+          <div className="access-actions">
+            <button className="btn ghost" type="submit">
+              Review settings
+            </button>
+          </div>
+        </fieldset>
+      </form>
+      {error && (
+        <p className="error" role="alert">
+          {error}
+        </p>
+      )}
+      {preview && (
+        <div className="access-form" role="region" aria-label="Protection preview">
+          <h2>Review changes</h2>
+          <p>
+            Current address {preview.peer} stays allowed. {preview.ending} other sessions would end.
+          </p>
+          <p>
+            {preview.policy.requireMfa ? "MFA required for administrators" : "Optional MFA"} ·{" "}
+            {preview.policy.restrict ? preview.policy.networks.join(", ") : "No address restriction"}
+          </p>
+          <p>
+            New browser alerts {draft.newDevice ? "on" : "off"} ·{" "}
+            {draft.suspicious
+              ? draft.failures + " failures in " + draft.minutes + " min and recovery use"
+              : "Suspicious sign-in alerts off"}{" "}
+            · Host log {draft.hostEvents ? "on" : "off"}
+          </p>
+          <p>
+            {draft.auditLimit ? "Keep " + draft.auditLimit + " activity entries" : "Pause activity recording"}{" "}
+            · Sign-out confirmation {draft.confirmLogout ? "on" : "off"}
+          </p>
+          {preview.backup && (
+            <label className="check">
+              <input type="checkbox" checked={backup} onChange={(e) => ack(e.target.checked)} />I have saved
+              my recovery codes or verified host recovery.
+            </label>
+          )}
+          <div className="access-actions">
+            <button
+              className="btn"
+              disabled={preview.backup && !backup}
+              onClick={() => {
+                apply(preview.id, backup);
+                setPreview(undefined);
+              }}
+            >
+              Apply protection
+            </button>
+            <button className="btn ghost" onClick={() => setPreview(undefined)}>
+              Cancel
+            </button>
+          </div>
+        </div>
+      )}
+    </article>
   );
 }

@@ -28,6 +28,21 @@ try {
   const heading = (name) => page.getByRole("heading", { name, exact: true }).waitFor();
   const errors = [];
   page.on("pageerror", (e) => errors.push(e.name));
+  // Keep OS notifications inside the test context.
+  await page.addInitScript(() => {
+    window.deliveredAlerts = 0;
+    Object.defineProperty(window, "Notification", {
+      value: class {
+        static permission = "granted";
+        static async requestPermission() {
+          return "granted";
+        }
+        constructor() {
+          window.deliveredAlerts++;
+        }
+      },
+    });
+  });
   await page.goto(input.url);
   await heading("Create administrator");
   await label("Setup code").fill(input.token);
@@ -88,8 +103,20 @@ try {
       [390, 844],
     ]) {
       await page.setViewportSize({ width, height });
-      for (const section of ["Users", "Sessions", "Login history", "Sign-in methods"]) {
-        await button(section).click();
+      for (const section of [
+        "Users",
+        "Sessions",
+        "Login history",
+        "Sign-in methods",
+        "Alerts",
+        "Activity",
+        "Protection",
+      ]) {
+        await (
+          section === "Alerts" ? page.getByRole("button", { name: /^Alerts/ }) : button(section)
+        ).click();
+        if (section === "Activity")
+          await page.getByText("Create viewer · observer", { exact: true }).first().waitFor();
         assert(
           await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1),
           section + " overflow " + width,
@@ -97,7 +124,7 @@ try {
         if (
           process.env.PINGHUB_BROWSER_ARTIFACTS &&
           [850, 1024].includes(width) &&
-          ["Sign-in methods", "Users"].includes(section)
+          ["Sign-in methods", "Users", "Activity", "Protection"].includes(section)
         ) {
           mkdirSync(process.env.PINGHUB_BROWSER_ARTIFACTS, { recursive: true });
           await page.screenshot({
@@ -134,8 +161,52 @@ try {
   page.once("dialog", (d) => d.accept());
   await button("Remove").click();
   await page.getByText("Passkey removed.", { exact: true }).waitFor();
-  await button("Sign out").click();
+  await button("Protection").click();
+  await page.getByText("Allowed addresses", { exact: false }).first().click();
+  await page.getByLabel("Restrict dashboard access by IP").check();
+  const addresses = page.getByLabel("Allowed IPs or CIDR networks");
+  await addresses.fill("192.0.2.1");
+  await button("Review settings").click();
+  await page.getByText(/excludes your current address/).waitFor();
+  await addresses.fill("");
+  await button("Add my address").click();
+  await page.getByLabel("Require MFA for administrators").check();
+  await button("Review settings").click();
+  await heading("Review changes");
+  assert(await button("Apply protection").isDisabled());
+  await page.getByLabel(/I have saved my recovery/).check();
+  await button("Apply protection").click();
+  await page.getByText("Protection settings saved.").waitFor();
+  await button("Activity").click();
+  await page.getByLabel("Search activity").fill("Apply console policy");
+  await page.getByText("Apply console policy", { exact: true }).first().waitFor();
+  await button("Sign-in methods").click();
+  assert.equal(await button("Disable").count(), 0);
+  const alertsTab = page.getByRole("button", { name: /^Alerts/ });
+  await alertsTab.click();
+  await button("Mark all read").click();
+  await page.getByText("Alerts marked as read.").waitFor();
+  await button("Enable notifications").click();
+  await button("Turn notifications off").waitFor();
+  const other = await browser.newPage();
+  other.setDefaultTimeout(12000);
+  await other.goto(input.url);
+  await other.getByLabel("Password", { exact: true }).fill(input.password);
+  await other.getByRole("button", { name: "Use recovery code", exact: true }).click();
+  await other.getByLabel("Recovery code", { exact: true }).fill(codes[1]);
+  await other.getByRole("button", { name: "Enter", exact: true }).click();
+  await other.getByRole("heading", { name: "System", exact: true }).waitFor();
+  await button("Refresh").click();
+  await page.getByText("New browser sign-in", { exact: true }).first().waitFor();
+  assert((await page.evaluate(() => window.deliveredAlerts)) > 0);
+  await button("Sessions").click();
+  await button("End my other sessions").waitFor();
+  page.once("dialog", (d) => d.accept());
+  await button("Sign out everywhere").click();
   await heading("Sign in");
+  await other.reload();
+  await other.getByRole("heading", { name: "Sign in", exact: true }).waitFor();
+  await other.close();
   assert.equal(await button("Use a passkey").count(), 0);
   assert.deepEqual(errors, []);
 } finally {

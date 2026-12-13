@@ -95,10 +95,25 @@ export function App() {
   const user = identity?.user ?? "";
   const viewer = !!identity?.viewer;
   const [guide, setGuide] = useState(false);
+  const [alerts, setAlerts] = useState(0);
+  useEffect(() => {
+    if (!authed) return;
+    const notify = (e: Event) => {
+      const count = (e as CustomEvent<number>).detail;
+      if (count > alerts && typeof Notification !== "undefined" && Notification.permission==="granted"
+        && localStorage.getItem("pinghub-notify-"+user)==="1") {
+        try { new Notification("Pinghub security alert", {body:"Review recent sign-ins in Account security.", tag:"pinghub-security"}); } catch { /* In-app notice remains available. */ }
+      }
+      setAlerts(count);
+    };
+    window.addEventListener("pinghub-alerts",notify);
+    return ()=>window.removeEventListener("pinghub-alerts",notify);
+  },[authed,alerts,user]);
   const [verify, setVerify] = useState<((success: boolean) => void) | null>(null);
   const [hash, setHash] = useState(window.location.hash);
   function signedIn(session: Session) {
     setIdentity(session);
+    setAlerts(session.alerts ?? 0);
     setAuthed(session.authenticated);
     setPipelines(session.cicdEnabled);
   }
@@ -121,6 +136,7 @@ export function App() {
       setView(null);
       setError("");
       setAuthed(false);
+      setAlerts(0);
       sessionStorage.removeItem("pinghub-explain");
     };
     const challenge = (event: Event) => setVerify(() => (event as CustomEvent).detail);
@@ -288,6 +304,7 @@ export function App() {
         <Suspense fallback={<p className="sub" role="status">Opening view…</p>}>
         {error && <p className="error" role="alert">{error}</p>}
         {view?.warnings?.length ? <div className="warn">{view.warnings.join(" ")}</div> : null}
+        {alerts>0 && active!=="security" && <div className="warn" role="status"><a href="#/security?tab=alerts">{alerts} unread security {alerts===1?"alert":"alerts"} · Review sign-ins</a></div>}
         {active === "overview" && <SystemPage viewer={viewer} />}
         {active === "routes" && <RoutesPage view={view} />}
         {active === "workloads" && <WorkloadsPage key={hash} />}
@@ -309,7 +326,7 @@ export function App() {
         {active === "certificates" && <Certificates />}
         {active === "logs" && <Logs />}
         {active === "plugins" && <PluginsPage />}
-        {active === "security" && <Security key={user} onIdentity={signedIn} />}
+        {active === "security" && <Security key={user+hash} onIdentity={signedIn} />}
         {active === "diagnostics" && <DiagnosticsPage session={identity} />}
         {active === "config" && view && <ConfigPage view={view} setView={setView} />}
         </Suspense>

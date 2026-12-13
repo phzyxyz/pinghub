@@ -36,6 +36,10 @@ pub(super) struct Account {
     pub recovery: Vec<String>,
     pub keys: Vec<Key>,
     pub created: u64,
+    #[serde(default)]
+    pub devices: VecDeque<String>,
+    #[serde(default)]
+    pub seen: u64,
 }
 
 impl Account {
@@ -50,6 +54,8 @@ impl Account {
             recovery: Vec::new(),
             keys: Vec::new(),
             created: unix(),
+            devices: VecDeque::new(),
+            seen: 0,
         }
     }
 
@@ -140,6 +146,12 @@ pub(super) struct Store {
     pub owner: String,
     pub accounts: BTreeMap<String, Account>,
     pub history: VecDeque<Event>,
+    #[serde(default)]
+    pub policy: safeguards::Policy,
+    #[serde(default)]
+    pub generation: u64,
+    #[serde(default)]
+    pub alerts: VecDeque<safeguards::Alert>,
 }
 
 impl Store {
@@ -186,39 +198,48 @@ impl Store {
     }
 
     pub fn commit(self, state: &Admin) -> Result<(), Failure> {
-        let dir = &state.security.dir;
-        let path = dir.join("accounts.json");
-        let temp = dir.join(format!("{}.tmp", fresh_token()));
-        let data = serde_json::to_vec(&self).map_err(|_| unavailable())?;
-        if data.len() as u64 > MAX_FILE {
-            return Err(bad("Account store size limit reached."));
-        }
-        let mut opt = fs::OpenOptions::new();
-        opt.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opt.mode(0o600);
-        }
-        let write = || -> std::io::Result<()> {
-            let mut file = opt.open(&temp)?;
-            file.write_all(&data)?;
-            file.sync_all()?;
-            drop(file);
-            fs::rename(&temp, &path)?;
-            #[cfg(unix)]
-            if let Ok(folder) = fs::File::open(dir) {
-                let _ = folder.sync_all();
-            }
-            Ok(())
-        };
-        if write().is_err() {
-            let _ = fs::remove_file(&temp);
-            return Err(unavailable());
-        }
+        write_private(&state.security.dir, "accounts.json", &self)?;
+        self.report_alerts(state);
         state.security.store.store(Arc::new(self));
         Ok(())
     }
+}
+
+pub(super) fn write_private(
+    dir: &std::path::Path,
+    name: &str,
+    value: &impl Serialize,
+) -> Result<(), Failure> {
+    let path = dir.join(name);
+    let temp = dir.join(format!("{}.tmp", fresh_token()));
+    let data = serde_json::to_vec(value).map_err(|_| unavailable())?;
+    if data.len() as u64 > MAX_FILE {
+        return Err(bad("Account store size limit reached."));
+    }
+    let mut opt = fs::OpenOptions::new();
+    opt.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opt.mode(0o600);
+    }
+    let write = || -> std::io::Result<()> {
+        let mut file = opt.open(&temp)?;
+        file.write_all(&data)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&temp, &path)?;
+        #[cfg(unix)]
+        if let Ok(folder) = fs::File::open(dir) {
+            let _ = folder.sync_all();
+        }
+        Ok(())
+    };
+    if write().is_err() {
+        let _ = fs::remove_file(&temp);
+        return Err(unavailable());
+    }
+    Ok(())
 }
 
 impl Admin {
@@ -330,7 +351,30 @@ impl Admin {
                 );
             }
         }
+        db.policy
+            .validate()
+            .map_err(|_| "Invalid saved console policy. Restore the last good account store.")?;
+        if db.alerts.len() > safeguards::ALERT_LIMIT
+            || db
+                .accounts
+                .values()
+                .any(|a| a.devices.len() > safeguards::DEVICE_LIMIT)
+        {
+            return Err("Invalid console notification state".into());
+        }
+        let recovery = match std::env::var("PINGHUB_CONSOLE_RECOVERY").as_deref() {
+            Ok("loopback") => true,
+            Err(std::env::VarError::NotPresent) => false,
+            _ => return Err("PINGHUB_CONSOLE_RECOVERY supports only loopback".into()),
+        };
+        if recovery {
+            tracing::warn!(
+                "Console recovery enabled. Only loopback peers can access the dashboard."
+            );
+        }
         self.security = Settings {
+            recovery,
+            journal: journal::Journal::load(&dir),
             admin_factor,
             viewer_factor,
             viewer,

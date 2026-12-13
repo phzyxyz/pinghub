@@ -62,6 +62,35 @@ The dashboard limits sessions to 30 minutes idle and 12 hours total. Passive pol
 
 The restricted viewer receives no proxy configuration, workload logs or per-service addresses. Its security page shows only its own sessions and login events. Independently authenticated webhooks and publisher endpoints retain their own authorization. Local Prometheus access on loopback is separate. Review [session management](https://cheatsheetseries.owasp.org/cheatsheets/Session_Management_Cheat_Sheet.html) when exposing an admin frontend.
 
+## Dashboard protection
+
+Open **Runtime → Account security**. Viewers have a direct **Account security** link. The owner alone can change **Protection**. Existing installations start with optional MFA and no dashboard IP restrictions. Protection settings live in the private account store and apply independently of edits to the proxy configuration.
+
+1. **Enroll administrators.** Add an authenticator under **Sign-in methods** and save the recovery codes offline. Enroll each administrator before enabling **Require MFA for administrators**. Host-managed factors count. Confirm the owner has recovery codes or working host recovery. Enabling enforcement ends the other administrator sessions. A user-verified passkey still works as a complete sign-in. For a password, an authenticator code or single-use recovery code is required.
+2. **Invite new administrators safely.** Create a viewer, let them replace the temporary password and confirm an authenticator, then use **Make admin**. Under enforcement, demote an administrator to viewer before resetting their access. Use **Replace app** to rotate an authenticator. Disabling the factor directly is blocked. If a required host factor file is lost, restore it or configure its replacement on the host and restart. Removing a required file setting does not give password-only admin access.
+3. **Limit network access if appropriate.** Check the address under **Allowed addresses**. Add your current address and a stable management network before enabling restrictions. Use at most 64 literal IPv4 or IPv6 addresses or CIDR networks. Use network boundaries and a nonzero prefix. Pinghub normalizes and deduplicates the list. Disabling restrictions retains the list for later. Check the preview and apply from the same session and address within two minutes. A change in policy or reauthentication invalidates the preview. Other sessions outside the new list end immediately.
+4. **Verify access.** Keep a trusted host terminal open. Sign in from a second approved browser before leaving. The address is the direct socket peer. Client-supplied forwarding headers do not affect the decision. When using a tunnel, NAT or a proxy, clients may share one address. Restrict access at the actual entry point too. These rules cover the console, its assets and API. Public application routes, existing CI webhooks and badges, separately authorized release publishing and local loopback metrics keep their existing behavior.
+
+### Recover a changed management address
+
+With trusted host access, first stop any tunnels or proxies forwarding other users through loopback. Start the same instance with its normal files and credentials and the additional environment variable `PINGHUB_CONSOLE_RECOVERY=loopback`. In this mode only loopback peers can reach the dashboard. The normal password, MFA and role checks still apply. Use a local browser or a private SSH forward. Check the recovery banner, repair the address list and save. Remove the variable, restart and verify access from an approved address. This mode cannot recover lost passwords or replace owner credentials.
+
+### Alerts and emergency sign-out
+
+**Alerts** shows your own notices. The owner sees all accounts. New browser alerts and suspicious sign-in alerts start enabled. A separate 90-day HttpOnly marker recognizes a browser after a successful sign-in. It grants no access. Only hashes for the 12 most recent browsers per account are retained. Browser recognition needs browser fetch metadata. A cleared cookie, a different origin or private browsing can cause a new notice. Device recognition is a hint.
+
+The default threshold is three unsuccessful checks in ten minutes. Adjust it to 2–20 checks and 1–60 minutes. Detection uses the bounded 256-entry sign-in history, grouping known identities by account and unknown attempts by peer. Repeated failures for the same account and peer are coalesced for one minute. A subsequent success after the threshold and recovery-code use also create alerts. Configure the threshold in conjunction with your login lockout. The inbox retains the newest 128 notices across accounts. Marking them read affects only your own view.
+
+While the dashboard is open, ordinary overview and session responses carry an unread count. Open Alerts or refresh Account security to see the details. Enable browser notifications on a trusted HTTPS or localhost browser if desired. Notifications contain no account or network details. No extra polling, push subscriptions or third-party services are used. For unattended monitoring enable **Also send alerts to the host log** and collect the daemon warning events. These include account and peer IP. Protect access to the host logs and apply your own retention policy.
+
+Use **Sessions → Sign out everywhere** to end all of your sessions, including this browser, and cancel pending account challenges. This action remains available when the normal five-minute confirmation window has expired. The owner can turn its confirmation prompt on or off. It cannot end another user's sessions. Existing jobs continue. If access is in doubt, review recent activity, change compromised credentials and remove any unfamiliar sign-in methods.
+
+### Administrative activity
+
+Administrators can search **Activity** by account, IP, action or result and filter errors. The separate `.console/activity.json` file stores the latest 256 authenticated management writes by default, including rejected actions. Keep 32–1,024 or set 0 to pause recording. Positive limit reductions trim older entries. Resuming starts recording again. The change that pauses recording is recorded. Account actions use fixed names. Other writes use the HTTP method and route template. Credentials, request bodies, full URLs and raw query strings are excluded. Sign-ins remain under **Login history**.
+
+A status reports the immediate HTTP outcome. Follow the specific job for completion. A storage warning means the durable log may be incomplete. Fix disk space and permissions or restore an unreadable activity file while stopped. This bounded local record is for operations. Anyone controlling the host can alter it.
+
 ## Prefer YAML
 
 The startup banner shows the active configuration file. To try one native app on a fresh host, merge the following keys into the supplied server configuration. Preserve existing entries under each map. The example uses the starter HTTPS listener and private CA.

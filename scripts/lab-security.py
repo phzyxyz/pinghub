@@ -161,6 +161,173 @@ class Console(unittest.TestCase):
         self.call("security",dict(action="delete",user="sam"))
         self.assertEqual(len(self.call("security")["accounts"]),1)
 
+    def policy(self, **changes):
+        settings=self.call("security")["policy"]
+        return dict(settings,**changes)
+
+    def save_policy(self, **changes):
+        draft=self.policy(**changes)
+        plan=self.call("security",dict(action="previewPolicy",policy=draft))
+        self.call("security",dict(action="applyPolicy",id=plan["id"],backup=True))
+        return plan
+
+    def enroll(self):
+        qr=self.call("security",dict(action="enroll"))
+        otp=first.otp(base64.b32decode(qr["secret"]),int(time.time())//30)
+        return self.call("security",dict(action="confirm",id=qr["id"],code=otp))["codes"]
+
+    def test_require_mfa_and_safe_promotion(self):
+        self.owner()
+        self.call("security",dict(action="previewPolicy",policy=self.policy(requireMfa=True)),400)
+        codes=self.enroll()
+        plan=self.call("security",dict(action="previewPolicy",policy=self.policy(requireMfa=True)))
+        self.call("security",dict(action="applyPolicy",id=plan["id"]),400)
+        owner=self.f.cookie
+        self.f.cookie=""
+        self.call("login",dict(user="alice",password=self.password,code=codes[0]))
+        other=self.f.cookie
+        self.f.cookie=owner
+        self.assertEqual(self.save_policy(requireMfa=True)["ending"],1)
+        self.f.cookie=other
+        self.call("config",expected=401)
+        self.f.cookie=owner
+        self.call("security",dict(action="disable"),400)
+        self.call("security",dict(action="create",user="pat",viewer=False),400)
+        temp=self.call("security",dict(action="create",user="pat",viewer=True))["temporary"]
+        promote=dict(action="role",user="pat",viewer=False)
+        self.call("security",promote,400)
+        self.f.cookie=""
+        self.call("login",dict(user="pat",password=temp))
+        password=secrets.token_hex(18)
+        self.call("security",dict(action="password",password=password))
+        backup=self.enroll()
+        self.f.cookie=owner
+        self.call("security",promote)
+        self.call("security",dict(action="reset",user="pat"),400)
+        self.f.stop()
+        self.start()
+        self.call("login",dict(user="pat",password=password),401)
+        self.call("login",dict(user="pat",password=password,code=backup[0]))
+        self.assertIsNone(self.call("security")["policy"])
+        self.call("security",dict(action="previewPolicy",policy=plan["policy"]),403)
+        self.call("login",dict(user="alice",password=self.password,code=codes[1]))
+        self.save_policy(requireMfa=False)
+        self.call("security",dict(action="disable"))
+
+    def test_network_preview_recovery_and_older_store(self):
+        self.owner()
+        file=self.dir/".console"/"accounts.json"
+        self.f.stop()
+        data=json.loads(file.read_text())
+        for k in ["generation","policy","alerts"]:
+            data.pop(k,None)
+        for a in data["accounts"].values():
+            for k in ["devices","seen"]:
+                a.pop(k,None)
+        file.write_text(json.dumps(data))
+        self.start()
+        auth=dict(user="alice",password=self.password)
+        self.call("login",auth)
+        self.assertFalse(self.policy()["restrict"])
+        def plan(items,expected=200):
+            return self.call("security",dict(action="previewPolicy",policy=self.policy(restrict=True,networks=items)),expected)
+        for items in [[],["bad"],["192.0.2.4"],["127.0.0.1/8"],["0.0.0.0/0"]]:
+            plan(items,400)
+        stale=plan(["127.0.0.1"])
+        good=plan(["127.0.0.1","::1","127.0.0.1/32"])
+        self.assertEqual(good["peer"],"127.0.0.1")
+        self.assertEqual(good["policy"]["networks"],["127.0.0.1/32","::1/128"])
+        self.call("security",dict(action="applyPolicy",id=good["id"]))
+        for p in [good,stale]:
+            self.call("security",dict(action="applyPolicy",id=p["id"]),400)
+        self.f.stop()
+        self.start()
+        self.call("login",auth)
+        self.assertTrue(self.policy()["restrict"])
+        # Simulate an operator's address changing between starts.
+        self.f.stop()
+        data=json.loads(file.read_text())
+        data["policy"]["networks"]=["192.0.2.0/24"]
+        file.write_text(json.dumps(data))
+        self.f.daemon=subprocess.Popen([lab.BIN,"--config",str(self.config)],cwd=self.dir,env=self.env,
+                                       stdout=self.log,stderr=self.log)
+        lab.wait_until(lambda:self.f.request("session")[0]==403)
+        self.call("login",auth,403)
+        self.f.stop()
+        self.env["PINGHUB_CONSOLE_RECOVERY"]="loopback"
+        self.start()
+        self.call("security",expected=401)
+        self.call("login",auth)
+        self.assertTrue(self.call("security")["recoveryMode"])
+        self.save_policy(restrict=False,networks=[])
+        self.f.stop()
+        self.env.pop("PINGHUB_CONSOLE_RECOVERY")
+        self.start()
+        self.call("login",auth)
+        self.assertFalse(self.call("security")["recoveryMode"])
+
+    def test_alerts_audit_scope_and_retention(self):
+        self.owner()
+        self.save_policy(failures=2,minutes=2,auditLimit=32)
+        owner=self.f.cookie
+        temp=self.call("security",dict(action="create",user="watch",viewer=True))["temporary"]
+        self.f.cookie=""
+        self.call("login",dict(user="watch",password=temp))
+        self.call("security",dict(action="password",password=secrets.token_hex(18)))
+        self.call("security/activity",expected=403)
+        self.call("security",dict(action="delete",user="alice"),403)
+        for _ in range(3):
+            self.call("login",dict(user="alice",password="invalid"),401)
+        self.assertEqual(self.call("security")["alerts"],[])
+        self.f.cookie=owner
+        alerts=self.call("security")["alerts"]
+        self.assertEqual([a["kind"] for a in alerts],["Repeated sign-in failures"])
+        self.call("login",dict(user="alice",password=self.password))
+        notices=self.call("security")["alerts"]
+        self.assertEqual(notices[0]["kind"],"Sign-in after repeated failures")
+        self.call("security",dict(action="acknowledge",through=notices[0]["id"]))
+        self.assertEqual(self.call("session")["alerts"],0)
+        info=self.call("security/activity")
+        self.assertTrue(info["healthy"])
+        self.assertTrue(any(x["user"]=="watch" and x["status"]==403 for x in info["entries"]))
+        self.assertTrue(any("Create viewer" in x["action"] for x in info["entries"]))
+        for _ in range(34):
+            self.call("security",dict(action="endOthers"))
+        self.assertEqual(len(self.call("security/activity")["entries"]),32)
+        self.save_policy(auditLimit=0,newDevice=False,suspicious=False)
+        previous=self.call("security/activity")["entries"]
+        self.call("security",dict(action="endOthers"))
+        self.assertEqual(previous,self.call("security/activity")["entries"])
+        self.f.stop()
+        self.start()
+        self.call("login",dict(user="alice",password=self.password))
+        self.assertEqual(self.call("session")["alerts"],0)
+        self.assertEqual(previous,self.call("security/activity")["entries"])
+        path=self.dir/".console"/"activity.json"
+        for secret in [self.password,temp,owner.split("=")[-1]]:
+            self.assertNotIn(secret,path.read_text())
+        if os.name=="posix":
+            self.assertEqual(path.stat().st_mode&0o777,0o600)
+
+    def test_end_all_sessions_scope(self):
+        self.owner()
+        owner=self.f.cookie
+        temp=self.call("security",dict(action="create",user="watch",viewer=True))["temporary"]
+        self.f.cookie=""
+        self.call("login",dict(user="watch",password=temp))
+        viewer=self.f.cookie
+        self.f.cookie=""
+        self.call("login",dict(user="alice",password=self.password))
+        second=self.f.cookie
+        self.call("logout/all",{})
+        for session in (owner,second):
+            self.f.cookie=session
+            self.assertFalse(self.call("session")["authenticated"])
+        self.f.cookie=viewer
+        self.assertTrue(self.call("session")["authenticated"])
+        self.call("logout/all",{})
+        self.assertFalse(self.call("session")["authenticated"])
+
     def test_host_managed_security(self):
         self.f.stop()
         self.env.update(PINGHUB_ADMIN_PASSWORD=self.password, PINGHUB_ADMIN_ORIGIN="https://console.example.org")

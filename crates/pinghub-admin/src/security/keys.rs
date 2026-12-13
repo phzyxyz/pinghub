@@ -7,6 +7,7 @@ const LIFE: Duration = Duration::from_secs(120);
 
 pub(super) enum Ceremony {
     Otp(String),
+    Policy(safeguards::Policy, u64, IpAddr),
     Register(PasskeyRegistration, String),
     Authenticate(PasskeyAuthentication),
 }
@@ -23,6 +24,9 @@ pub(super) struct Pending(HashMap<String, Challenge>);
 impl Pending {
     pub fn expire(&mut self) {
         self.0.retain(|_, c| c.until > Instant::now());
+    }
+    pub fn clear_all(&mut self) {
+        self.0.clear();
     }
     pub fn clear(&mut self, name: &str) {
         self.0.retain(|_, c| c.user != name);

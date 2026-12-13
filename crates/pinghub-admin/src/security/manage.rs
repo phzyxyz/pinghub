@@ -52,7 +52,11 @@ fn url_label(user: &str) -> String {
         .collect()
 }
 
-pub(super) async fn summary(State(state): State<Arc<Admin>>, headers: HeaderMap) -> Outcome {
+pub(super) async fn summary(
+    State(state): State<Arc<Admin>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Outcome {
     let s = current(&state, &headers).ok_or_else(expired)?;
     let db = state.security.store.load();
     let a = db.accounts.get(&s.user).ok_or_else(expired)?;
@@ -92,6 +96,11 @@ pub(super) async fn summary(State(state): State<Arc<Admin>>, headers: HeaderMap)
     ok(
         json!({"user":s.user,"viewer":s.viewer,"owner":s.user==db.owner,"external":a.hash.is_none(),
         "fileFactor":host_factor(&state,&s.user).is_some(),"mfa":a.totp.is_some() || host_factor(&state,&s.user).is_some(),
+        "policy":(db.owner==s.user).then_some(&db.policy),
+        "confirmLogout":db.policy.confirm_logout,"required":db.policy.require_mfa,
+        "recoveryMode":state.security.recovery,"peer":peer.ip().to_canonical(),
+        "alerts":db.notices(&s.user).collect::<Vec<_>>(),"seen":a.seen,
+        "auditIssue":!s.viewer && state.security.journal.unhealthy(),
         "remaining":a.recovery.len(),"accounts":accounts,"history":history,"sessions":sessions,
         "passkeys":passkeys,"canRegister":keys::available(&state,&headers),
         "origin":state.security.origin.as_ref().map(|o|o.origin().ascii_serialization())}),
@@ -101,20 +110,55 @@ pub(super) async fn summary(State(state): State<Arc<Admin>>, headers: HeaderMap)
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "camelCase")]
 enum Change {
-    Password { password: String },
+    Password {
+        password: String,
+    },
     Enroll,
-    Confirm { id: String, code: String },
+    Confirm {
+        id: String,
+        code: String,
+    },
     Disable,
     Regenerate,
-    Register { label: String },
-    Finish { id: String, credential: Value },
-    RemoveKey { id: String },
-    Revoke { id: String },
+    Register {
+        label: String,
+    },
+    Finish {
+        id: String,
+        credential: Value,
+    },
+    RemoveKey {
+        id: String,
+    },
+    Revoke {
+        id: String,
+    },
     EndOthers,
-    Create { user: String, viewer: bool },
-    Role { user: String, viewer: bool },
-    Reset { user: String },
-    Delete { user: String },
+    Acknowledge {
+        through: u64,
+    },
+    PreviewPolicy {
+        policy: safeguards::Policy,
+    },
+    ApplyPolicy {
+        id: String,
+        #[serde(default)]
+        backup: bool,
+    },
+    Create {
+        user: String,
+        viewer: bool,
+    },
+    Role {
+        user: String,
+        viewer: bool,
+    },
+    Reset {
+        user: String,
+    },
+    Delete {
+        user: String,
+    },
 }
 
 impl Request<'_> {
@@ -161,10 +205,49 @@ impl Request<'_> {
         self.issue(db, &p.user, "Setup", false, codes)
     }
 
-    pub(super) fn change(&self, mut db: Store, body: Value, pending: &mut Pending) -> Outcome {
-        let s = current(self.state, self.headers).ok_or_else(expired)?;
+    pub(super) fn change(&self, db: Store, body: Value, pending: &mut Pending) -> Outcome {
         let cmd: Change =
             serde_json::from_value(body).map_err(|_| bad("Check the account settings."))?;
+        let label = match &cmd {
+            Change::PreviewPolicy { .. } => "Review console policy",
+            Change::ApplyPolicy { .. } => "Apply console policy",
+            Change::Password { .. } => "Change password",
+            Change::Enroll => "Start authenticator enrollment",
+            Change::Confirm { .. } => "Confirm authenticator",
+            Change::Disable => "Disable authenticator",
+            Change::Regenerate => "Replace recovery codes",
+            Change::Register { .. } => "Start passkey registration",
+            Change::Finish { .. } => "Add passkey",
+            Change::RemoveKey { .. } => "Remove passkey",
+            Change::Revoke { .. } => "Revoke session",
+            Change::EndOthers => "End other sessions",
+            Change::Create { viewer: true, .. } => "Create viewer",
+            Change::Create { .. } => "Create administrator",
+            Change::Role { viewer: true, .. } => "Assign viewer",
+            Change::Role { .. } => "Assign administrator",
+            Change::Reset { .. } => "Reset account access",
+            Change::Delete { .. } => "Delete account",
+            Change::Acknowledge { .. } => "Acknowledge security alerts",
+        };
+        let target = match &cmd {
+            Change::Role { user, .. } | Change::Reset { user } | Change::Delete { user }
+                if db.accounts.contains_key(user) =>
+            {
+                Some(user.clone())
+            }
+            Change::Create { user, .. } if accounts::valid_name(user) => Some(user.clone()),
+            _ => None,
+        };
+        let mut res = self.perform(db, cmd, pending).into_response();
+        let text = match target {
+            Some(name) if res.status().is_success() => format!("{label} · {name}"),
+            _ => label.into(),
+        };
+        res.extensions_mut().insert(journal::Action(text));
+        Ok(res)
+    }
+    fn perform(&self, mut db: Store, cmd: Change, pending: &mut Pending) -> Outcome {
+        let s = current(self.state, self.headers).ok_or_else(expired)?;
         let name = &s.user;
         let a = db.accounts.get(name).ok_or_else(expired)?;
         if (a.temporary && !matches!(cmd, Change::Password { .. })) || a.viewer != s.viewer {
@@ -174,6 +257,18 @@ impl Request<'_> {
         let mut result = json!({});
         let mut revoke = Some(name.clone());
         match cmd {
+            Change::PreviewPolicy { policy } => return self.preview(&db, &s, policy, pending),
+            Change::ApplyPolicy { id, backup } => {
+                return self.apply_policy(db, &s, &id, backup, pending)
+            }
+            Change::Acknowledge { through } => {
+                if !db.notices(name).any(|v| v.id == through) {
+                    return Err(bad("Refresh alerts and try again."));
+                }
+                let seen = a.seen.max(through);
+                db.accounts.get_mut(name).unwrap().seen = seen;
+                revoke = None;
+            }
             Change::Revoke { id } => {
                 let mut sessions = self.state.sessions.lock().expect("sessions");
                 let before = sessions.len();
@@ -206,6 +301,11 @@ impl Request<'_> {
                 account.temporary = false;
             }
             Change::Enroll | Change::Confirm { .. } | Change::Regenerate | Change::Disable => {
+                if db.policy.require_mfa && !s.viewer && matches!(cmd, Change::Disable) {
+                    return Err(bad(
+                        "Administrator MFA is required. Replace the authenticator instead.",
+                    ));
+                }
                 if external {
                     return Err(bad("This authenticator is managed on the host."));
                 }
@@ -247,6 +347,11 @@ impl Request<'_> {
                 if s.viewer {
                     return Err(denied());
                 }
+                if !viewer && db.policy.require_mfa {
+                    return Err(bad(
+                        "Create a viewer first. Promote them after authenticator enrollment.",
+                    ));
+                }
                 if !accounts::valid_name(&user)
                     || db.accounts.keys().any(|n| n.eq_ignore_ascii_case(&user))
                 {
@@ -274,6 +379,18 @@ impl Request<'_> {
                     .ok_or_else(|| bad("Account unavailable."))?;
                 if target.hash.is_none() {
                     return Err(bad("This identity is managed on the host."));
+                }
+                if db.policy.require_mfa {
+                    if matches!(cmd, Change::Role { viewer: false, .. })
+                        && (target.totp.is_none() || target.temporary)
+                    {
+                        return Err(bad("This user must enroll an authenticator before becoming an administrator."));
+                    }
+                    if matches!(cmd, Change::Reset { .. }) && !target.viewer {
+                        return Err(bad(
+                            "Change the account to viewer before resetting its access.",
+                        ));
+                    }
                 }
                 revoke = Some(user.clone());
                 match cmd {
