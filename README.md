@@ -113,6 +113,8 @@ Linux reads `/proc` for process and host counters, including Alpine. Clock ticks
 
 ## Docker
 
+For prebuilt images, see [Docker release verification and source access](docs/docker-release.md).
+
 Production Compose starts without a demo route. Set `PINGHUB_ADMIN_SECRET` to an absolute path outside the build context containing a unique password, readable by container UID 10001. Run `docker compose -f deploy/compose.yaml up -d --build`. Keep this network dedicated to trusted services. Administration is on the host loopback at 9080. Containers on the bridge can also reach the admin port. Use a private management network or local forwarding. Verify volume permissions before upgrading a root-owned data directory.
 
 For a disposable demo run `docker compose -f deploy/compose.demo.yaml up -d --build`. The demo maps loopback 8080 and 8443, includes a sample backend and prints a setup code on first startup. Keep logs private. Set `PINGHUB_HTTP_PORT`, `PINGHUB_HTTPS_PORT` and `PINGHUB_ADMIN_PORT` to change host ports. The minimal image supports Compose export. Managed deployments require a separately installed and configured provider. Discovery also requires explicit engine access.

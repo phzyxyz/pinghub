@@ -399,6 +399,7 @@ release-controlled signing key for distribution. The script never publishes.
 
 For a standalone notice directory, run
 `python3 scripts/release_notices.py OUTPUT` with an empty destination.
-The Docker build uses the same collector. Review OS packages and their
-corresponding source obligations against the actual image digest before
-publishing an image. Keep the notice directory with the binaries.
+The Docker build uses the same collector. For prebuilt images, follow the
+[Docker release guide](docker-release.md). The image packager pairs the saved
+image with the exact Debian sources in one archive. Use
+`python3 scripts/lab-image-licenses.py` to exercise source matching offline.

@@ -25,7 +25,9 @@ RUN --mount=type=bind,from=ui,source=/ui,target=/src/ui python3 scripts/release_
 FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl tini && rm -rf /var/lib/apt/lists/*
 COPY --from=build /src/target/release/pinghubd /src/target/release/pinghubctl /src/target/release/pinghub-plugin /usr/local/bin/
-LABEL org.opencontainers.image.licenses="Apache-2.0"
+ARG PINGHUB_BUILD_ID=local
+LABEL org.opencontainers.image.licenses="Apache-2.0" org.opencontainers.image.revision="$PINGHUB_BUILD_ID"
+COPY docs/docker-release.md /usr/share/pinghub/docs/
 COPY --from=build /notices/ /usr/share/pinghub/
 COPY deploy/config.yaml deploy/config.demo.yaml /usr/share/pinghub/
 COPY deploy/entrypoint.sh /usr/local/bin/pinghub-entrypoint

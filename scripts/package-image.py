@@ -1,0 +1,185 @@
+"""Bundle a local single-platform Pinghub image with its matching Debian sources."""
+import argparse
+import hashlib
+import json
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import tarfile
+import tempfile
+
+ROOT = Path(__file__).resolve().parent.parent
+# No mounts or Docker socket. Only the disposable Debian helper uses the network.
+FETCH = r"""
+set -eu
+sed -i 's/^Types: deb$/Types: deb-src/' /etc/apt/sources.list.d/debian.sources
+apt-get -o APT::Update::Error-Mode=any -o Acquire::Retries=3 update >&2
+mkdir /tmp/src
+cd /tmp/src
+chown _apt /tmp/src
+for package do echo "${package%%=*}"; done | xargs apt-cache showsrc --only-source > /tmp/index
+apt-get -o Acquire::Retries=3 --only-source --download-only source "$@" >&2
+tar cf - -C /tmp index src
+"""
+INVENTORY = r"""
+set -eu
+cd /usr/share/pinghub
+for path in LICENSE NOTICE TRADEMARKS.md THIRD_PARTY.md dependencies.json licenses/MPL-2.0.txt; do
+    test -s "$path"
+done
+for package in $(dpkg-query -W -f='${Package} '); do
+    test -s "/usr/share/doc/$package/copyright" || { echo "Missing copyright for $package" >&2; exit 1; }
+done
+dpkg-query -W -f='${Package}\t${Architecture}\t${Version}\t${source:Package}\t${source:Version}\t${db:Status-Status}\n'
+"""
+
+
+def sha(path):
+    with path.open("rb") as fp:
+        return hashlib.file_digest(fp, "sha256").hexdigest()
+
+
+def inventory(text):
+    rows = []
+    for line in text.splitlines():
+        name, arch, version, source, sv, status = line.split("\t")
+        if (status != "installed" or not re.fullmatch(r"[a-z0-9][a-z0-9+.-]+", source)
+                or not re.fullmatch(r"[0-9][a-zA-Z0-9.+:~-]*", sv)):
+            raise ValueError(f"Review package state for {name}")
+        rows.append(dict(name=name, architecture=arch, version=version, source=source, sourceVersion=sv))
+    if not rows:
+        raise ValueError("No installed packages found")
+    return rows
+
+
+def source_plan(index, required):
+    """Select complete source records from the same authenticated APT transaction."""
+    plan = {}
+    for block in index.split("\n\n"):
+        fields = dict(re.findall(r"^(Package|Version): (.+)$", block, re.M))
+        key = (fields.get("Package"), fields.get("Version"))
+        if key not in required:
+            continue
+        files = {}
+        lines = block.split("\nChecksums-Sha256:\n", 1)
+        if len(lines) != 2:
+            raise ValueError(f"Missing source checksums for {key}")
+        for line in lines[1].splitlines():
+            if not line.startswith(" "):
+                break
+            digest, size, name = line.split()
+            if (not re.fullmatch(r"[0-9a-f]{64}", digest) or int(size) <= 0 or
+                    not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9+_.~-]*", name) or name in files):
+                raise ValueError(f"Invalid source metadata for {key}")
+            files[name] = dict(sha256=digest, bytes=int(size))
+        if len(files) < 2 or sum(f.endswith(".dsc") for f in files) != 1:
+            raise ValueError(f"Incomplete source record for {key}")
+        if key in plan and plan[key] != files:
+            raise ValueError(f"Conflicting source records for {key}")
+        plan[key] = files
+    if required != plan.keys():
+        raise ValueError(f"Missing exact source versions {sorted(required - plan.keys())}")
+    return plan
+
+
+def collect_sources(archive, required, out):
+    with tarfile.open(archive, "r:") as tar:
+        index = tar.extractfile("index").read().decode()
+        plan = source_plan(index, required)
+        expected = {}
+        for files in plan.values():
+            for name, details in files.items():
+                if expected.setdefault(name, details) != details:
+                    raise ValueError(f"Conflicting source files for {name}")
+        out.mkdir()
+        for name, details in expected.items():
+            entry = tar.getmember("src/" + name)
+            if not entry.isfile() or entry.size != details["bytes"]:
+                raise ValueError(f"Unexpected source size or type for {name}")
+            with (out / name).open("xb") as fp:
+                shutil.copyfileobj(tar.extractfile(entry), fp)
+            if sha(out / name) != details["sha256"]:
+                raise ValueError(f"Source checksum mismatch for {name}")
+    return [dict(name=n, version=v, files=plan[n, v]) for n, v in sorted(plan)]
+
+
+def capture(*args):
+    return subprocess.check_output(args, cwd=ROOT, text=True)
+
+
+def build(image, output):
+    info, = json.loads(capture("docker", "image", "inspect", image))
+    image_id = info["Id"]
+    labels = info["Config"]["Labels"] or {}
+    rev = labels.get("org.opencontainers.image.revision", "")
+    if not re.fullmatch("[a-f0-9]{40}", rev) or info["Os"] != "linux":
+        raise ValueError("Build the Linux release with a full PINGHUB_BUILD_ID")
+    arch = info["Architecture"]
+    platform = "linux/" + arch
+    run = ["docker", "run", "--rm", "--network=none", "--read-only", "--platform", platform]
+    for binary in ("pinghubd", "pinghubctl", "pinghub-plugin"):
+        if rev not in capture(*run, "--entrypoint", binary, image_id, "--version"):
+            raise ValueError(f"Image revision mismatch in {binary}")
+    packages = inventory(capture(*run, "--entrypoint", "sh", image_id, "-ec", INVENTORY))
+    required = {(r["source"], r["sourceVersion"]) for r in packages}
+    stem = f"pinghub-{rev[:12]}-linux-{arch}-docker"
+    output.mkdir(parents=True, exist_ok=True)
+    dest = output / (stem + ".tar")
+    receipt = dest.with_suffix(".tar.sha256")
+    if dest.exists() or receipt.exists():
+        raise FileExistsError(dest)
+    with tempfile.TemporaryDirectory(dir=output) as tmp:
+        work = Path(tmp)
+        root = work / stem
+        root.mkdir()
+        for path in ("LICENSE", "NOTICE", "THIRD_PARTY.md", "TRADEMARKS.md", "deploy/Dockerfile",
+                     "deploy/entrypoint.sh", "deploy/config.yaml", "deploy/config.demo.yaml",
+                     "licenses/MPL-2.0.txt", "licenses/alloc-stdlib-0.2.4.txt", "licenses/valuable-0.1.1.txt",
+                     "scripts/release_notices.py", "scripts/package-image.py", "docs/docker-release.md"):
+            (root / path).parent.mkdir(exist_ok=True)
+            (root / path).write_bytes(subprocess.check_output(["git", "show", f"{rev}:{path}"], cwd=ROOT))
+        (root / "README.md").write_bytes((root / "docs/docker-release.md").read_bytes())
+        base = re.search(r"^FROM (debian:bookworm-slim@sha256:[a-f0-9]{64})", (root / "deploy/Dockerfile").read_text(), re.M)
+        if not base:
+            raise ValueError("Review the Debian source helper for this base image")
+        source_tar = work / "sources.tar"
+        print(f"Fetching {len(required)} source packages for {len(packages)} binaries", flush=True)
+        with source_tar.open("xb") as output_tar:
+            subprocess.run(["docker", "run", "--rm", "-i", base[1], "sh", "-s", "--",
+                            *(f"{n}={v}" for n, v in sorted(required))], input=FETCH.encode(),
+                           stdout=output_tar, check=True)
+        sources = collect_sources(source_tar, required, root / "sources")
+        source_tar.unlink()
+        saved = root / "image.tar"
+        subprocess.run(["docker", "image", "save", "-o", str(saved), image_id], check=True)
+        with tarfile.open(saved) as archive:
+            manifest, = json.load(archive.extractfile("manifest.json"))
+            config = archive.extractfile(manifest["Config"]).read()
+            data = json.loads(config)
+            if (data["architecture"] != arch or data["rootfs"]["diff_ids"] != info["RootFS"]["Layers"]
+                    or data["config"]["Labels"] != labels):
+                raise ValueError("Saved image does not match the inventory")
+        report = dict(revision=rev, platform=platform, imageId=image_id,
+                      configDigest="sha256:" + hashlib.sha256(config).hexdigest(),
+                      imageSha256=sha(saved), packages=packages, sources=sources)
+        (root / "inventory.json").write_text(json.dumps(report, indent=2, sort_keys=True) + "\n")
+        (root / "SHA256SUMS").write_bytes("".join(
+            f"{sha(p)}  {p.relative_to(root).as_posix()}\n" for p in sorted(root.rglob("*"))
+            if p.is_file()).encode())
+        pending = work / dest.name
+        with tarfile.open(pending, "w") as tar:
+            tar.add(root, arcname=stem)
+        digest = sha(pending)
+        pending.rename(dest)
+        receipt.write_bytes(f"{digest}  {dest.name}\n".encode())
+        print(f"Verified {len(list((root / 'sources').iterdir()))} source files for {platform}")
+        print(receipt.read_text().strip())
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("image", help="Trusted local Pinghub release image built from this repository")
+    parser.add_argument("output", type=Path)
+    args = parser.parse_args()
+    build(args.image, args.output.resolve())

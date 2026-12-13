@@ -39,7 +39,7 @@ for name in binaries:
 # Only ship reviewed files. A publisher's working directory may also contain keys.
 for name in (
     "README.md", "CHANGELOG.md", "config.server.yaml", "scripts/publish.py",
-    "docs/first-use.md", "docs/operations.md", "docs/cicd-switch.md", "docs/docker-discovery.md",
+    "docs/first-use.md", "docs/docker-release.md", "docs/operations.md", "docs/cicd-switch.md", "docs/docker-discovery.md",
     "docs/deployment-plan.md", "docs/deployment-validation.md", "docs/stabilization.md",
     "docs/stabilization-validation.md", "docs/stabilization-performance.json", "docs/plugins.md",
     "plugins/hostinger/manifest.json", "plugins/hostinger/config.schema.json",

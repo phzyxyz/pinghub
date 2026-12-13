@@ -18,7 +18,9 @@ Pinghub's [Apache 2.0 license](../LICENSE) matched the [Apache Software Foundati
 
 The native archive SHA-256 was `f2e5c1a668bb38fb2d1a19633ad32a4392124a7bb4f0942cc12a2c8ec7f86b22`. The local image digest was `sha256:f64f37f1cfae7b7894e10597f3246fc8ff00eeabad7c3aea0428587ddaf49457`. These temporary outputs were built for validation only. No release was published.
 
-## Before distributing a prebuilt image
+## Follow-up on the original image
+
+The [Docker release workflow](docker-release.md) now packages matching Debian source alongside the saved image. The observations below describe the earlier test image only.
 
 The tested Debian image contained 107 installed packages. Each had a readable copyright file. They include GPL-licensed software such as Bash and coreutils. The image does not contain the Debian source packages. For the final image digest, capture the installed binary and source package versions, arrange access to matching sources as required by the applicable terms and verify the retrieval instructions before publishing. See [Debian's redistribution guidance](https://www.debian.org/CD/vendors/legal).
 

@@ -1,0 +1,75 @@
+"""Offline fixtures for source matching and failed Docker release assembly."""
+import hashlib
+import io
+from pathlib import Path
+import runpy
+import tarfile
+import tempfile
+import unittest
+
+tool = runpy.run_path(str(Path(__file__).with_name("package-image.py")))
+plan = tool["source_plan"]
+collect = tool["collect_sources"]
+inventory = tool["inventory"]
+key = ("sample", "1:1.2-3")
+files = {"sample_1.2-3.dsc": b"descriptor", "sample_1.2.orig.tar.xz": b"upstream",
+         "sample_1.2-3.debian.tar.xz": b"debian"}
+
+
+def index(items=files):
+    header = "Package: sample\nVersion: 1:1.2-3\nChecksums-Sha256:\n"
+    return header + "".join(f" {hashlib.sha256(data).hexdigest()} {len(data)} {name}\n"
+                            for name, data in items.items()) + "Directory: pool/main/s/sample\n"
+
+
+def archive(items):
+    fp = io.BytesIO()
+    with tarfile.open(fileobj=fp, mode="w") as tar:
+        for name, data in [("index", index().encode()), *(("src/" + n, d) for n, d in items.items())]:
+            entry = tarfile.TarInfo(name)
+            entry.size = len(data)
+            tar.addfile(entry, io.BytesIO(data))
+    return fp.getvalue()
+
+
+class SourceRelease(unittest.TestCase):
+    def test_binary_rebuild_and_epoch(self):
+        rows = inventory("libsample\tamd64\t1:1.2-3+b2\tsample\t1:1.2-3\tinstalled\n"
+                         "sample-doc\tall\t1:1.2-3\tsample\t1:1.2-3\tinstalled\n")
+        required = {(r["source"], r["sourceVersion"]) for r in rows}
+        self.assertEqual(required, {key})
+        self.assertEqual(len(plan(index(), required)[key]), 3)
+
+    def test_incomplete_inventory(self):
+        for data in ["", "foo\tamd64\t2\tfoo\t2\tunpacked", "foo\tamd64\t2\t-x\t2\tinstalled"]:
+            with self.assertRaises(ValueError):
+                inventory(data)
+
+    def test_no_version_fallback_or_partial_sources(self):
+        with self.assertRaises(ValueError):
+            plan(index(), {("sample", "1.2-3")})
+        with self.assertRaises(ValueError):
+            plan(index({"a.dsc": b"one"}), {key})
+        with self.assertRaises(ValueError):
+            plan(index() + "\n" + index(dict(files, extra=b"change")), {key})
+        with self.assertRaises(ValueError):
+            plan(index().replace("sample_1.2-3.dsc", "../sample.dsc"), {key})
+
+    def test_hash_and_missing_file(self):
+        for changed in [dict(files), {**files, "sample_1.2-3.dsc": b"wrong hash"},
+                        {n: v for n, v in files.items() if not n.endswith(".dsc")}]:
+            with tempfile.TemporaryDirectory() as d:
+                path = Path(d) / "raw.tar"
+                path.write_bytes(archive(changed))
+                dest = Path(d) / "sources"
+                if changed == files:
+                    rows = collect(path, {key}, dest)
+                    self.assertEqual(set(rows[0]["files"]), set(files))
+                    self.assertEqual({p.name: p.read_bytes() for p in dest.iterdir()}, files)
+                else:
+                    with self.assertRaises((ValueError, KeyError)):
+                        collect(path, {key}, dest)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

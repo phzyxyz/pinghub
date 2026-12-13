@@ -21,7 +21,8 @@ It is broader than the code linked into any one executable.
   outside the release archive.
 - Debian packages in the image have their own copyright files under
   `/usr/share/doc/<package>/copyright`. The inventory covers Pinghub's
-  dependencies separately from the base operating system.
+  dependencies separately from the base operating system. For corresponding
+  Debian sources, see the [Docker release guide](docs/docker-release.md).
 
 ## Mozilla Public License 2.0 source
 
