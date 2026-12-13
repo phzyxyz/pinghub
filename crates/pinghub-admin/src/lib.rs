@@ -252,9 +252,11 @@ pub async fn serve(state: Arc<Admin>, socket: std::net::TcpListener, shutdown: i
 }
 
 fn router(state: Arc<Admin>) -> Router {
+    // Sign-in requests contain only credentials. Keep them separate from large uploads.
+    let credentials = post(login).layer(DefaultBodyLimit::max(64 * 1024));
     let app = Router::new()
-        .route("/api/login", post(login))
-        .route("/api/reauth", post(login))
+        .route("/api/login", credentials.clone())
+        .route("/api/reauth", credentials)
         .route("/api/logout", post(logout))
         .route("/api/session", get(session))
         .route("/api/overview", get(overview))

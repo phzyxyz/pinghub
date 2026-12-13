@@ -83,6 +83,12 @@ class FirstUse(unittest.TestCase):
             self.assertIn(flag, headers["Set-Cookie"])
         f.cookie = headers["Set-Cookie"].split(";")[0]
 
+    def test_credential_requests_have_a_separate_size_limit(self):
+        oversized = {"user": "admin", "password": "x" * 65536}
+        for route in ("login", "reauth"):
+            self.assertEqual(self.f.request(route, oversized, auth=route == "reauth")[0], 413)
+        self.assertTrue(self.f.request("session")[1]["authenticated"])
+
     def test_replay_rotation_and_logout(self):
         f = self.f
         self.assertEqual(f.request("login", self.admin)[0], 401)

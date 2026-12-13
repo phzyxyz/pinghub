@@ -26,14 +26,15 @@ machine = platform.system().lower() + "-" + platform.machine().lower()
 stem = "pinghub-" + revision[:12] + "-" + machine
 out = args.out / (stem + ".tar.gz")
 files = {}
-binaries = ["pinghubd", "pinghubctl", "pinghub-plugin"]
+suffix = ".exe" if os.name == "nt" else ""
+binaries = [name + suffix for name in ("pinghubd", "pinghubctl", "pinghub-plugin")]
 for name in binaries:
     exe = target / name
     info = subprocess.check_output([str(exe), "--version"], text=True)
     if revision not in info:
         raise SystemExit("Build identifier mismatch in " + name)
     files[name] = exe.read_bytes()
-for name in ["README.md", "LICENSE", "CHANGELOG.md", "config.server.yaml", "docs/operations.md", "docs/stabilization.md", "docs/plugins.md"]:
+for name in ["README.md", "LICENSE", "CHANGELOG.md", "config.server.yaml", "docs/first-use.md", "docs/operations.md", "docs/stabilization.md", "docs/plugins.md"]:
     files[name] = (root / name).read_bytes()
 cargo = json.loads(subprocess.check_output(["cargo", "metadata", "--locked", "--format-version", "1"], cwd=root))
 packages = [{"name": p["name"], "version": p["version"], "license": p["license"], "ecosystem": "cargo"}

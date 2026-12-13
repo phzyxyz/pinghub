@@ -36,7 +36,7 @@ fn run() -> Result<()> {
         println!("pinghubctl plugins list | show ID | inspect FILE | install FILE APPROVAL.json | apply ACTION.json");
         println!("pinghubctl migrate list | preview PLAN.json | show ID | watch ID | start ID | cancel ID | rollback ID");
         println!(
-            "Set PINGHUB_ADMIN_PASSWORD and optionally PINGHUB_ADMIN_USER or PINGHUB_ADMIN_URL."
+            "Set PINGHUB_ADMIN_PASSWORD and optionally PINGHUB_ADMIN_USER or PINGHUB_ADMIN_URL. For MFA, set PINGHUB_ADMIN_CODE to a fresh authenticator code."
         );
         return Ok(());
     }
