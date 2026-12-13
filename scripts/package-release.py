@@ -76,7 +76,9 @@ with out.open("xb") as dest, gzip.GzipFile(fileobj=dest, mode="wb", mtime=0) as 
         info.mode = 0o755 if name in binaries else 0o644
         archive.addfile(info, io.BytesIO(data))
 receipt = Path(str(out) + ".sha256")
-receipt.write_text(sha(out.read_bytes()) + "  " + out.name + "\n")
+# Write identical LF-terminated bytes on every host before optional signing.
+# Some Unix checksum readers treat a Windows CR as part of the filename.
+receipt.write_bytes((sha(out.read_bytes()) + "  " + out.name + "\n").encode("utf-8"))
 if args.signing_key:
     subprocess.run(["openssl", "dgst", "-sha256", "-sign", str(args.signing_key), "-out", str(receipt) + ".sig", str(receipt)], check=True)
 with tempfile.TemporaryDirectory() as tmp, tarfile.open(out) as archive:

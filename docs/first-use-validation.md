@@ -4,7 +4,7 @@
 
 ## Final review and local merge
 
-The review covered the first-use console, the access changes, the inherited monitoring plugin commits and the native packaging path. `main` advanced from `9af599a` to `b76e453` by fast-forward. The builds below use that exact source revision. The validation write-up is a separate documentation change.
+The review covered the first-use console, the access changes, the inherited monitoring plugin commits and the native packaging path. `main` advanced from `9af599a` to `b76e453` by fast-forward. The builds below use that exact source revision. The validation report and a subsequent packaging-only correction leave the tested binaries unchanged.
 
 | Release check | macOS arm64 | Ubuntu 26.04.1 x86-64 | Windows 11 Home Single Language x64, build 26300 |
 | --- | --- | --- | --- |
@@ -28,6 +28,8 @@ The first Mac workspace run at `b76e453` missed two OCSP timing assertions durin
 Sign-in and reauthentication requests now have a separate 64 KiB limit and return JSON errors for oversized and malformed input. A real 301-second check on each platform at `97683f4` verified the pending write was refused without a revision change, then succeeded after identity confirmation and session rotation. The subsequent sign-in edit changed how rejected JSON is reported. The final seven-test suite includes both credential endpoints.
 
 The release script now selects native executable names and includes the setup guide, linked operator documents, publishing helper and unsigned Hostinger source files. Packaging verified the file hashes, build identifiers and offline provider fixture. After the merge, each host unpacked its own archive, verified the checksum, 721 manifest entries and 26 local documentation links, then exercised the packaged daemon, CLI and runner. The smoke covered a viewer and an administrator using an authenticator, proxy connection with a private issuer, route inspection, disconnection with the origin still responding, credential request limits, missing provider credentials and navigation through every console section in Chromium.
+
+A final cross-platform check found that macOS `shasum` read the CR in a Windows checksum file as part of the archive name. The actual archive digest matched. The release script now writes LF-terminated bytes before signing. The updated checksum writer passed a native Windows fixture. The unsigned Windows checksum was regenerated without changing the archive, and a full Mac repack produced identical bytes. All three checksum files passed `shasum -a 256 -c` on the Mac.
 
 The earlier Docker and cutover results below come from the initial campaign. Temporary lab processes and working directories were removed. The existing Mac console was left running. No live provider account, public ACME order, production VPS deployment, published package or new performance soak was involved.
 
