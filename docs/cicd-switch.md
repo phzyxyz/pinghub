@@ -42,7 +42,7 @@ and status badges remain available.
    request while off. Keep the server as the source of truth for action
    availability and counts.
 5. Keep the pipeline page accessible in both modes. Put its switch beside
-   status feedback. Update navigation immediately after saving and retain
+   status feedback. Keep the link under Runtime in both modes and retain
    the current run view. Reuse the existing controls for cancellation and
    approvals.
 

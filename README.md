@@ -81,7 +81,7 @@ The hosting listener is `http://127.0.0.1:9081`.
 - Quotas are per project. Ceiling refuses new processes, disk, and bandwidth. Hard does that and stops a process that crosses memory or CPU. Zero means unlimited.
 - **Deployments → Deploy application → Service group** manages native services and dedicated Docker Compose projects together. Save a plan, apply it and roll back to a healthy revision. Connect externally managed Compose projects through discovery.
 
-The console opens on System. Its graphite Dark and warm Light themes use local assets. Workloads, Deployments, and Migration are in the main navigation.
+The console opens on System. Its graphite Dark and warm Light themes use local assets. Routes, Workloads and Deployments share the main navigation. Find Migration under Proxy and Pipelines under Runtime.
 
 **About & Diagnostics** shows the running build and runs read-only health checks on demand. A DNS-01 resolver uses an operator-supplied hook to issue and renew wildcard certificates. See the [operator guide](docs/operations.md) for both workflows.
 

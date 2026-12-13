@@ -2,7 +2,7 @@
 
 ## Migration
 
-Use Migration in the console or run the following commands from the administration host. The terminal and dashboard show the same journal.
+Use **Proxy → Migration** in the console or run the following commands from the administration host. The terminal and dashboard show the same journal.
 
 ```sh
 pinghubctl migrate list
@@ -79,7 +79,7 @@ Have `curl` on the daemon’s PATH for HTTP readiness checks. Choose **New deplo
 - **Service group** saves native commands or generates a dedicated Docker Compose project. Review the plan, then apply it. Saving alone leaves the processes stopped. Recover an interrupted change before editing. Rollback restores the previous healthy revision. Docker requires engine approval and a persistent Pinghub ownership marker. A missing marker on an existing Compose file blocks changes. Keep clusters under their own controllers.
 - **Native process** opens Processes. Prepare dependencies and build output separately. Registration adds stopped commands without running installers, workers or cron. Review the resolved command, edit the port or runtime environment if needed, then start explicitly. Registration refuses to replace existing services.
 - **Publish website** opens Sites. A ZIP replaces the whole tree. A file upload creates a release retaining the other files. Both keep the previous tree for rollback. Budget disk for the active, previous and staging directories. The API accepts up to 64 MiB compressed, 200 MiB expanded, 4,000 files and 32 MiB per file.
-- **Create infrastructure** provisions a private database or cache. Choose the pgvector variant under PostgreSQL. With no engine configured, review and export Compose instead. Supply referenced values through a private environment file and run with a unique project name.
+- **Create database or cache** provisions a private database or cache. Choose the pgvector variant under PostgreSQL. With no engine configured, review and export Compose instead. Supply referenced values through a private environment file and run with a unique project name.
 
 ### Publish through existing CI
 

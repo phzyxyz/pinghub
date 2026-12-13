@@ -14,4 +14,3 @@ Baseline fd4d12f. Preserve the existing embedded dashboard, both themes, optiona
 ## Validation sequence
 
 Finish code, docs and fixtures before any build, test, type check or browser run. Then use disposable data and loopback listeners. Build locked packages, run workspace and platform regression suites on macOS, Ubuntu and native Windows where reachable, browser journeys in both themes including resized desktops and keyboard, and relevant deployment, migration, authentication, TLS and recovery fixtures. Record failures, fix together and rerun affected tests. Check compressed bytes and hidden-tab traffic. Keep credentials out of test logs. Clean only generated lab resources and preserve the user's running console. Document unverified cases separately.
-
