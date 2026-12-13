@@ -288,8 +288,20 @@ pub(super) async fn login(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     uri: Uri,
     headers: HeaderMap,
-    Json(body): Json<LoginBody>,
+    credentials: Result<Json<LoginBody>, axum::extract::rejection::JsonRejection>,
 ) -> Response {
+    let body = match credentials {
+        Ok(Json(body)) => body,
+        Err(error) => {
+            let status = error.status();
+            let message = if status == StatusCode::PAYLOAD_TOO_LARGE {
+                "Sign-in details exceed the 64 KiB limit."
+            } else {
+                "Provide sign-in details as JSON with a username and password."
+            };
+            return (status, Json(msg(message))).into_response();
+        }
+    };
     let renew = uri.path() == "/api/reauth";
     let old = current(&state, &headers);
     let security = &state.security;

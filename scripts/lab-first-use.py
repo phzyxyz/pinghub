@@ -86,7 +86,12 @@ class FirstUse(unittest.TestCase):
     def test_credential_requests_have_a_separate_size_limit(self):
         oversized = {"user": "admin", "password": "x" * 65536}
         for route in ("login", "reauth"):
-            self.assertEqual(self.f.request(route, oversized, auth=route == "reauth")[0], 413)
+            status, body, _ = self.f.request(route, oversized, auth=route == "reauth")
+            self.assertEqual(status, 413)
+            self.assertIn("64 KiB", body["message"])
+            status, body, _ = self.f.request(route, {}, auth=route == "reauth")
+            self.assertEqual(status, 422)
+            self.assertIn("JSON", body["message"])
         self.assertTrue(self.f.request("session")[1]["authenticated"])
 
     def test_replay_rotation_and_logout(self):
