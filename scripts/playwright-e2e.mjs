@@ -121,7 +121,7 @@ await check("a pipeline run prints its marker and stores an artifact", async () 
     "  - name: build",
     "    steps:",
     "    - run:",
-    `        command: "printf '${MARK}' > note.txt"`,
+    `        command: "echo ${MARK} > note.txt"`,
     "    - storeArtifacts:",
     "        path: note.txt",
     "",
@@ -146,7 +146,7 @@ await check("a pipeline run prints its marker and stores an artifact", async () 
   if (!done) throw new Error(JSON.stringify(runs.map((run) => [run.id, run.status])));
   const artifact = await page.request.get(`${BASE}/api/runs/${done.id}/artifacts/build/note.txt`);
   const bytes = await artifact.text();
-  if (artifact.status() !== 200 || !bytes.includes(MARK)) throw new Error(`${artifact.status()} ${bytes}`);
+  if (artifact.status() !== 200 || bytes.trim() !== MARK) throw new Error(`${artifact.status()} ${bytes}`);
   await page.getByRole("link", { name: "note.txt" }).waitFor();
 });
 

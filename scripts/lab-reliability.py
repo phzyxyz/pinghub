@@ -9,6 +9,7 @@ import io
 import json
 import os
 import signal
+import shlex
 import shutil
 from pathlib import Path
 import socket
@@ -765,14 +766,28 @@ class ReliabilityTest(unittest.TestCase):
         self.assertTrue((f.path / "A/receipt").is_file())
         self.assertFalse((f.path / "B/receipt").exists())
 
-    @unittest.skipUnless(os.name == "posix", "uses a shell command to synchronize claim and completion")
     def test_ci_queue_claim_and_completion_writes(self):
         f = self.fixture
         self.assertFalse(f.request("cicd")[1]["enabled"])
         self.assertEqual(f.request("cicd", {"enabled": True}, "PUT")[0], 200)
         directory = f.path / "worker"
         directory.mkdir()
-        cmd = 'test -z "$PINGHUB_SECRET_LAB_KEY$PINGHUB_ADMIN_PASSWORD" || exit 2; ' + "echo run >> executions; for i in $(seq 1 80); do test -e release && exit 0; sleep .1; done; exit 1"
+        # Use the lab interpreter so cmd.exe and sh run the same queue fixture.
+        (directory / "claim.py").write_text("""\
+import os, time
+from pathlib import Path
+if os.getenv("PINGHUB_SECRET_LAB_KEY") or os.getenv("PINGHUB_ADMIN_PASSWORD"):
+    raise SystemExit(2)
+with Path("executions").open("a") as journal:
+    journal.write("run\\n")
+for _ in range(80):
+    if Path("release").exists():
+        raise SystemExit(0)
+    time.sleep(.1)
+raise SystemExit(1)
+""")
+        args = [sys.executable, "claim.py"]
+        cmd = subprocess.list2cmdline(args) if os.name == "nt" else shlex.join(args)
         doc = {"source": {"kind": "path", "path": str(directory)}, "triggers": ["manual"],
                "workflows": [{"name": "deploy", "jobs": [{"name": "job", "steps": [{"run": {"command": cmd}}]}]}]}
         self.assertEqual(f.request("pipelines/claim", {"yaml": json.dumps(doc)}, "PUT")[0], 200)
@@ -832,7 +847,7 @@ class ReliabilityTest(unittest.TestCase):
         self.assertNotIn("path", rows[0])
         self.assertNotIn("host", rows[0])
 
-    @unittest.skipUnless(os.environ.get("PINGHUB_FASTAPI_PYTHON") and os.name == "posix",
+    @unittest.skipUnless(os.environ.get("PINGHUB_FASTAPI_PYTHON"),
                          "requires an interpreter with FastAPI and Uvicorn")
     def test_fastapi_workers_report_individual_requests_and_replacement(self):
         fixture = self.fixture
@@ -901,7 +916,7 @@ class ReliabilityTest(unittest.TestCase):
             print(fixture.request(path + "/logs")[1])
             raise
         finally:
-            fixture.request(path + "/action", {"action": "stop"})
+            fixture.stop_service("fastapi", "api")
 
     def test_tomcat_connector_joins_and_rolls_back_without_stopping_origin(self):
         fixture = self.fixture
