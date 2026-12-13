@@ -2,9 +2,36 @@
 
 13 December 2026 · branch `release-first-use-security` · [acceptance plan](first-use-plan.md) · [operator guide](first-use.md)
 
-**Mac and Ubuntu passed the checks below. Native Windows remains unverified.** This work started from `fd4d12f` on the monitoring plugin branch. It includes that branch’s earlier commits. No merge, public deployment or production certificate order took place.
+## Final review and local merge
 
-## What was tested
+The review covered the first-use console, the access changes, the inherited monitoring plugin commits and the native packaging path. `main` advanced from `9af599a` to `b76e453` by fast-forward. The builds below use that exact source revision. The validation write-up is a separate documentation change.
+
+| Release check | macOS arm64 | Ubuntu 26.04.1 x86-64 | Windows 11 Home Single Language x64, build 26300 |
+| --- | --- | --- | --- |
+| Locked release and Rust workspace | 403 passed on rerun | 403 passed | 407 passed with MSVC |
+| TypeScript and production assets | Passed | Passed | Passed |
+| Initial JS and CSS, gzip level 9 | 105.01 KiB | 105.01 KiB | 105.18 KiB |
+| First use and console access | 7 passed | 7 passed | 7 passed |
+| Monitoring plugins, browser and Wasm | 5 passed | 5 passed | 5 passed |
+| Reliability | 28 passed | 28 passed | 27 passed, 1 POSIX-only skip |
+| Chromium dashboard | 51 passed | 51 passed | 51 passed |
+| End-to-end | 11 passed | 11 passed | 11 passed |
+| Additional browser | WebKit smoke passed | 51 Firefox checks passed | Chromium only |
+| Verified native archive and post-merge smoke | Passed | Passed | Passed |
+
+The native Windows machine ran the daemon, CLI, monitor runner, Python workers and browser directly. The only skipped reliability case isolates PATH to simulate a missing curl executable. That check passed on Mac and Ubuntu. The Windows certificate fixture initially lacked OpenSSL on PATH. The rerun used the Git for Windows copy in the lab process only. The pipeline artifact fixture used Unix `printf`. It now uses a command available in both default shells and verifies the marker after trimming line endings and whitespace. All three systems ran the queue recovery fixture and FastAPI with two and four Uvicorn workers. The four-worker run verified replacement of a stopped worker.
+
+The Windows screenshots reviewed at 850 × 430 and 1024 × 600 kept the primary navigation on one row. The service editor put the destination before advanced controls. The reverse proxy form needed vertical scrolling on the shorter laptop viewport. Browser checks exercised both themes and resizing with forms open.
+
+The first Mac workspace run at `b76e453` missed two OCSP timing assertions during concurrent validation. All six OCSP tests passed in three consecutive runs of the same test binary. The complete workspace then passed twice, with four test threads and again at the original concurrency. No assertions or timeouts were relaxed. The failures coincided with high host load. Their exact cause remains unconfirmed. The proxy implementation was unchanged in this merge.
+
+Sign-in and reauthentication requests now have a separate 64 KiB limit and return JSON errors for oversized and malformed input. A real 301-second check on each platform at `97683f4` verified the pending write was refused without a revision change, then succeeded after identity confirmation and session rotation. The subsequent sign-in edit changed how rejected JSON is reported. The final seven-test suite includes both credential endpoints.
+
+The release script now selects native executable names and includes the setup guide, linked operator documents, publishing helper and unsigned Hostinger source files. Packaging verified the file hashes, build identifiers and offline provider fixture. After the merge, each host unpacked its own archive, verified the checksum, 721 manifest entries and 26 local documentation links, then exercised the packaged daemon, CLI and runner. The smoke covered a viewer and an administrator using an authenticator, proxy connection with a private issuer, route inspection, disconnection with the origin still responding, credential request limits, missing provider credentials and navigation through every console section in Chromium.
+
+The earlier Docker and cutover results below come from the initial campaign. Temporary lab processes and working directories were removed. The existing Mac console was left running. No live provider account, public ACME order, production VPS deployment, published package or new performance soak was involved.
+
+## Initial campaign
 
 | Check | macOS arm64 | Ubuntu 26.04.1 x86-64 |
 | --- | --- | --- |
@@ -48,6 +75,6 @@ The initial pass used `3df52cf`. After fixes, `4865f40` passed the locked builds
 
 ## Remaining coverage
 
-The saved Windows SSH target timed out or reported no route from the Mac and was unreachable through Ubuntu. No Windows build or native tests were run for this branch. Prior Windows results and cross-compilation cannot qualify this revision. A Windows run should use a separate checkout, native Rust/MSVC, locked UI and Rust builds, workspace tests and platform-compatible console, access and daemon fixtures. The Linux Docker tests do not establish native Windows behavior.
+The initial campaign could not reach the Windows lab. The final review used the new address and verified the machine identity before running the native tests above. Windows Server and Windows container workloads remain untested.
 
-Rootless Podman, real Hostinger access, public certificate issuance, real Windows Server and a study with new developers are outside the verified results. The setup and help improvements still need independent usability feedback.
+This campaign did not cover rootless Podman, live Hostinger access, public certificate issuance or a study with new developers. The setup and help improvements still need independent usability feedback.
