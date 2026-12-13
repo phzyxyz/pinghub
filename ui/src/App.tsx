@@ -113,7 +113,7 @@ export function App() {
   useEffect(() => {
     api.session().then(signedIn).catch(() => setAuthed(false));
     const expire = () => {
-      setVerify((pending) => { pending?.(false); return null; });
+      setVerify((pending: ((success: boolean) => void) | null) => { pending?.(false); return null; });
       setGuide(false);
       setView(null);
       setError("");

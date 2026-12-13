@@ -59,6 +59,11 @@ class FirstUse(unittest.TestCase):
         cfg = (Path(__file__).resolve().parents[1] / "config.example.yaml").read_text()
         for before, after in [(8080,f.listener),(8443,ports[3]),(9080,f.admin),(3000,app.server_port)]:
             cfg = cfg.replace(f":{before}", f":{after}")
+        if self._testMethodName == "test_viewer_console_and_admin_factor":
+            cfg = (f"admin:\n  address: 127.0.0.1:{f.admin}\nentryPoints:\n"
+                   f"  web:\n    address: 127.0.0.1:{f.listener}\n"
+                   f"  websecure:\n    address: 127.0.0.1:{ports[3]}\n    http:\n      tls: {{}}\n"
+                   "certificatesResolvers:\n  local:\n    acme:\n      ca: internal\n      storage: ./certs\n")
         (root / "config.yaml").write_text(cfg)
         self.log = stack.enter_context((root / "daemon.log").open("wb"))
         self.env = {k:v for k,v in os.environ.items() if not k.startswith("PINGHUB_")}
@@ -115,7 +120,7 @@ class FirstUse(unittest.TestCase):
     def test_viewer_console_and_admin_factor(self):
         # Credentials go through stdin, outside arguments and logs.
         subprocess.run(["node", str(Path(__file__).with_name("playwright-first-use.mjs"))],
-                       input=json.dumps({"url":self.f.base,"viewer":self.viewer,"admin":lab.PASSWORD,
+                       input=json.dumps({"url":self.f.base,"app":self.app,"viewer":self.viewer,"admin":lab.PASSWORD,
                                          "code":otp(self.key,self.step+1)}),
                        text=True,check=True,timeout=55)
 
