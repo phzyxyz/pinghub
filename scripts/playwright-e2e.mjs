@@ -31,7 +31,7 @@ async function check(name, fn) {
     await fn();
     ok(name);
   } catch (error) {
-    const text = error instanceof Error ? error.message.split("\n")[0] : String(error);
+    const text = error instanceof Error ? error.message.split("\n").slice(0,4).join(" ") : String(error);
     fail(name, text);
   }
 }

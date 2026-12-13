@@ -10,7 +10,7 @@ Start with the task you have today. The in-console guide is bundled locally. Pre
 | Existing Compose project | Deployments → Connect existing service | Selected endpoint or approved discovery route. The original owner controls container lifetime. |
 | Database or cache | Deployments → Create database or cache | Private container network and persistent data. Back up before upgrading. |
 | Compiled site | Hosting → Sites | Static files and optional route. |
-| Existing proxy configuration | Migration | Review unsupported behavior and rollback requirements before authorizing cutover. |
+| Existing proxy configuration | Proxy → Migration | Review unsupported behavior and rollback requirements before authorizing cutover. |
 
 When the inventory is populated, choose **New deployment** first. A Compose export starts nothing. Review the YAML, supply required credentials separately, run it through your engine, then connect the endpoint. Keep database ports private.
 
@@ -41,3 +41,25 @@ To generate a key on Unix in a private directory use `(umask 077 && python3 -c '
 The dashboard limits sessions to 30 minutes idle and 12 hours total. Passive polling does not refresh idle time. After five minutes confirm identity before the next protected non-read request, including POST previews. API clients receiving HTTP 428 with `reauth: true` should POST credentials to `/api/reauth`, retain the new cookie and retry once. A missing revision also uses HTTP 428 without that flag. Do not retry writes on uncertain network outcomes. A fresh CLI login accepts the current single-use code from `PINGHUB_ADMIN_CODE`. Remove it from your environment immediately afterwards.
 
 The restricted viewer does not receive configuration, logs or per-service addresses. Independently authenticated webhooks and publisher endpoints retain their own authorization. Local Prometheus access on loopback is separate. Review [session management](https://cheatsheetseries.owasp.org/cheatsheets/Session_Management_Cheat_Sheet.html) when exposing an admin frontend.
+
+## Prefer YAML
+
+The startup banner shows the active configuration file. To try one native app on a fresh host, merge the following keys into the supplied server configuration. Preserve existing entries under each map. The example uses the starter HTTPS listener and private CA.
+
+```yaml
+http:
+  routers:
+    orders:
+      rule: Host(`orders.localhost`)
+      entryPoints: [websecure]
+      service: orders
+      tls:
+        certResolver: local
+  services:
+    orders:
+      loadBalancer:
+        servers:
+          - url: http://127.0.0.1:8000
+```
+
+Use **Proxy → Config → YAML** to validate and review the diff before Apply. Check **Routes** and the issuing CA in **Certificates**. On a native starter configuration with port 443, verify a known endpoint using the downloaded CA file and `curl --cacert ca.pem --resolve orders.localhost:443:127.0.0.1 https://orders.localhost/health`. For the demo use port 8443 instead. To undo, remove the two entries and review the diff, or preview the matching previous revision in History. Edit the file directly only while the daemon is stopped.

@@ -189,6 +189,7 @@ export function DeploymentsPage() {
         else detail(d);
       });
   }
+  const quick = page === "form" && params().get("task") === "proxy";
   const records = data?.deployments || [];
   const related = (data?.related || []).filter((r) => filter === "All" ||
     (filter === "External" ? r.type === "discover" : filter === "Applications" && (r.type === "projects" || r.type === "stacks") || filter === "Websites" && r.type === "sites"));
@@ -204,8 +205,9 @@ export function DeploymentsPage() {
 
   return <div className="releases">
     <header className="top">
-      <div><h1>Deployments</h1><p className="lede">{data?.executionEngine ? "Managed engine · " + (data.executionEngine === "docker" ? "Docker" : "Podman") : "Connect services or export Compose"}</p></div>
-      {page === "home" ? <button className="btn" onClick={() => open("new")}><Icon name="add" /> New deployment</button> :
+      {quick ? <div><h1>Add reverse proxy</h1><p className="lede">Your app keeps running under its current owner. Pinghub manages its route.</p></div> :
+      <div><h1>Deployments</h1><p className="lede">{data?.executionEngine ? "Managed engine · " + (data.executionEngine === "docker" ? "Docker" : "Podman") : "Connect services or export Compose"}</p></div>}
+      {quick ? <a className="btn ghost" href="#/routes"><Icon name="back" /> Routes</a> : page === "home" ? <button className="btn" onClick={() => open("new")}><Icon name="add" /> New deployment</button> :
         <button className="btn ghost" disabled={busy} onClick={() => open("home")}><Icon name="back" /> All deployments</button>}
     </header>
     {error && <p role="alert" className="error">{error}</p>}
@@ -267,7 +269,7 @@ export function DeploymentsPage() {
       {page === "compose" && <ComposeRoute discover={() => open("discover")} />}
       {page === "discover" && <Suspense fallback={<p>Loading discovery…</p>}><DockerDiscovery /></Suspense>}
       {page === "form" && spec && <Plan key={name + ":" + (item?.generation || 0) + ":" + spec.recipe + String(spec.existing)} data={data} initial={spec} name={name} item={item}
-        done={detail} cancel={() => item ? detail(item) : open("home")} />}
+        done={detail} cancel={() => quick ? location.hash = "/routes" : item ? detail(item) : open("home")} />}
       {page === "detail" && item && <Release item={item} data={data} busy={busy} result={result} action={action}
         reload={() => reload((i) => i+1)} edit={() => { fail(""); rename(item.name); setSpec(item.spec); go("form", {name:item.name}); }} />}
     </>}
@@ -284,11 +286,16 @@ function Plan({data, initial, name: initialName, item, done, cancel}: {
   const [cmd, setCmd] = useState(spec.command?.join("\n") || "");
   const [review, preview] = useState<Preview>();
   const direct = params().get("task") === "proxy";
-  const suggested = (spec.hostname || "").toLowerCase().replace(/[^a-z0-9-]+/g,"-").replace(/^[^a-z]+/,"").slice(0,40);
+  const baseName = (spec.hostname || "").toLowerCase().replace(/[^a-z0-9-]+/g,"-").replace(/^[^a-z]+/,"").slice(0,40);
+  let suggested = baseName;
+  if (direct && baseName) {
+    const taken = new Set(data.deployments.map(d => d.name));
+    for (let i = 2; taken.has(suggested); i++) suggested = baseName.slice(0, 39 - String(i).length) + "-" + i;
+  }
   const [manual, setManual] = useState(false);
   const planName = manual || !direct ? name : suggested;
   useEffect(() => {
-    const back = () => { if (!history.state?.review) { preview(undefined); fail(""); } };
+    const back = () => { preview(undefined); fail(""); };
     window.addEventListener("popstate", back);
     return () => window.removeEventListener("popstate", back);
   }, []);
@@ -320,6 +327,7 @@ function Plan({data, initial, name: initialName, item, done, cancel}: {
       const config = { ...spec, environment, secretRefs: refs.split(",").map((r) => r.trim()).filter(Boolean),
         command: cmd ? cmd.split("\n") : [], image: spec.image?.trim(), existing: spec.existing?.trim(), hostname: spec.hostname?.trim().toLowerCase() };
       if (external && !config.existing) throw new Error("Enter the running endpoint.");
+      if (!external && config.engine !== data.executionEngine) { config.certificateResolver = ""; config.acmeEmail = ""; }
       const body = { name: planName, reviewedRevision: review?.revision, spec: config, generation: item?.generation, createOnly: !item };
       if (!review) {
         const target = location.hash;
@@ -335,8 +343,7 @@ function Plan({data, initial, name: initialName, item, done, cancel}: {
     } catch (e) { fail((e as Error).message); } finally { setBusy(false); }
   }
   return <form className="card job-form release-plan" onSubmit={submit}>
-    <h2>{direct ? "Add reverse proxy" : external ? "Connect existing service" : recipe.title}</h2>
-    {direct && !review && <p className="hint">Point a domain at a running app. Pinghub manages the route. Your existing tool still runs the app.</p>}
+    {!direct && <h2>{external ? "Connect existing service" : recipe.title}</h2>}
     <fieldset disabled={busy || !!review} hidden={!!review}>
       {!direct && <div className="form-pair">
         <label><span>Name</span><input required pattern="[a-z][a-z0-9\-]*" maxLength={40} value={name} readOnly={!!item} onChange={(e) => rename(e.target.value)} /></label>
@@ -349,7 +356,7 @@ function Plan({data, initial, name: initialName, item, done, cancel}: {
       {external ? <>
         <label><span>Service URL</span><input required value={spec.existing || ""} placeholder="http://127.0.0.1:8000"
           onChange={(e) => update({existing:e.target.value})} /></label>
-        {!direct && <p className="hint">Your existing deployment tool keeps control of the application.</p>}
+        <p className="hint">Use an address Pinghub can reach. In a container, 127.0.0.1 points to that container.</p>
       </> : <>
         <div className="form-pair">
           <label><span>Engine</span><select disabled={!!item?.current} value={spec.engine} onChange={(e) => update({engine:e.target.value as Engine})}>
@@ -368,10 +375,10 @@ function Plan({data, initial, name: initialName, item, done, cancel}: {
             onChange={(e) => update({hostname:e.target.value, ...(!e.target.value ? {certificateResolver:"", acmeEmail:""} : {})})} /></label>
           <label><span>Readiness path</span><input required value={spec.readiness ?? "/"} onChange={(e) => update({readiness:e.target.value})} /></label>
         </div>
-        <p className="hint">Choose a path that answers with 2xx or 3xx. If your app has no home page, try /health.</p>
-        {spec.hostname && <div className="form-pair">
+        <p className="hint">Use /health if / returns 404. Pinghub checks for a 2xx or 3xx response before routing.</p>
+        {(external || spec.engine === data.executionEngine) && (direct || spec.hostname) && <div className="form-pair">
           <label><span>HTTPS issuer</span>
-            <select value={spec.certificateResolver || ""} onChange={(e) => update({certificateResolver:e.target.value, acmeEmail:""})}>
+            <select disabled={!spec.hostname} value={spec.certificateResolver || ""} onChange={(e) => update({certificateResolver:e.target.value, acmeEmail:""})}>
               <option value="">{item ? "Keep route settings" : data.issuers?.length ? "Default · " + issuerLabel(data.issuers[0].ca) : "Listener default"}</option>
               {data.issuers?.map((r) => <option key={r.name} value={r.name}>{r.name} · {issuerLabel(r.ca)}</option>)}
               {(!data.issuers?.some((r) => r.ca === "letsencrypt") || spec.certificateResolver === "@public") && <option value="@public">Set up Let’s Encrypt · public HTTPS</option>}
@@ -379,8 +386,8 @@ function Plan({data, initial, name: initialName, item, done, cancel}: {
           </label>
           {spec.certificateResolver === "@public" && <label><span>ACME account email</span><input type="email" required value={spec.acmeEmail || ""} onChange={(e) => update({acmeEmail:e.target.value})} />
             <small className="hint">Requires public DNS and inbound port 80. Applying requests issuance under the Let’s Encrypt terms.</small></label>}
+        {direct && <label><span>Name</span><input required pattern="[a-z][a-z0-9\-]*" maxLength={40} value={planName} onChange={(e) => { setManual(true); rename(e.target.value); }} /></label>}
         </div>}
-        {direct && <label><span>Name</span><input required pattern="[a-z][a-z0-9-]*" maxLength={40} value={planName} onChange={(e) => { setManual(true); rename(e.target.value); }} /></label>}
       </>}
       {!external && <details className="job-advanced"><summary>Advanced settings</summary>
         <div className="form-pair">
@@ -421,7 +428,7 @@ function Plan({data, initial, name: initialName, item, done, cancel}: {
     </section>}
     {error && <p role="alert" className="error">{error}</p>}
     <div className="job-actions">
-      <button className="btn" disabled={busy}>{busy ? "Working…" : !review ? "Review deployment" : item ? "Save plan" : external ? "Connect service" :
+      <button className="btn" disabled={busy}>{busy ? "Working…" : !review ? direct ? "Review route" : "Review deployment" : item ? "Save plan" : external ? "Connect service" :
         review.exportOnly ? "Prepare Compose" : app && !spec.image ? "Save draft" : "Deploy"}</button>
       {review && <button className="btn ghost" type="button" disabled={busy} onClick={() => history.back()}>Back to settings</button>}
       <button className="btn ghost" type="button" disabled={busy} onClick={cancel}>Cancel</button>
@@ -437,7 +444,7 @@ function Release({item:d, data, action, busy, result, edit, reload}: { item: Dep
   const stopped = d.runtime === "stopped";
   const locked = busy || ACTIVE.includes(d.phase);
   const managed = d.spec.engine === data.executionEngine;
-  const exported = !active && !external && !managed && !!d.compose;
+  const exported = !active && !external && !managed && !!d.compose && (!!d.template.repository || !!d.spec.image);
   const recover = d.phase === "recoveryRequired";
   const enabled = (external || managed) && (external || !!d.template.repository || !!d.spec.image);
   const command = (id: string, label: string, style = "ghost") =>

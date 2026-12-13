@@ -43,7 +43,7 @@ export default function RoutesPage({view}: {view: ConfigView | null}) {
         const [managedBy, href] = owner(name, config);
         if (query && ![name, route.rule, route.service, managedBy, ...targets].join(" ").toLowerCase().includes(query)) return null;
         const host = config.managedRoutes?.[name]?.host ?? /^Host\([`"']([^`"']+)[`"']\)$/.exec(route.rule)?.[1];
-        const record = host && certs?.find((c) => c.name === host || c.names.includes(host));
+        const record = host && certs?.find((c) => c.name === host || c.names?.includes(host));
         const https = route.entryPoints.length ? route.entryPoints.some((id) => config.entryPoints[id]?.http.tls) : Object.values(config.entryPoints).some((e) => e.http.tls && !e.tcp);
         const status = !https ? "HTTP" : error ? "Certificate unavailable" : !host ? "Check host rules" : !certs ? "Checking…" :
           !record ? "No exact record" : record.status === "failed" || record.error ? "Check issuance" : record.notAfterUnix * 1000 <= Date.now() ? "Expired" :

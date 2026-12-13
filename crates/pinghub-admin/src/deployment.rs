@@ -867,7 +867,8 @@ async fn preview(State(state): State<Arc<Admin>>, Json(draft): Json<Draft>) -> R
     } else {
         &spec.existing
     };
-    let listener = if spec.hostname.is_empty() {
+    let export_only = spec.existing.is_empty() && execution_engine() != Some(spec.engine);
+    let listener = if spec.hostname.is_empty() || export_only {
         None
     } else {
         if let Err(e) = crate::host::update_route(
@@ -891,7 +892,7 @@ async fn preview(State(state): State<Arc<Admin>>, Json(draft): Json<Draft>) -> R
     Json(json!({"revision":crate::revision(&state, snapshot.version),"listener":listener,"external":external,"private":recipe.private,
         "inPlace":!external && (recipe.private || !spec.storage_path.is_empty() || recipe.id=="worker" ||
             (spec.host_port.is_some() && std::env::var_os("PINGHUB_DEPLOYMENT_NETWORK").is_none())),
-        "exportOnly":!external && execution_engine()!=Some(spec.engine)})).into_response()
+        "exportOnly":export_only})).into_response()
 }
 
 async fn save(State(state): State<Arc<Admin>>, Json(draft): Json<Draft>) -> Response {

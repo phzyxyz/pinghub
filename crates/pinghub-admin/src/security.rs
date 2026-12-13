@@ -214,7 +214,19 @@ pub(super) async fn require_session(
         }
         request.extensions_mut().insert(Observer(s.viewer));
     }
+    let operation = request
+        .extensions()
+        .get::<axum::extract::MatchedPath>()
+        .cloned();
     let mut response = next.run(request).await;
+    if write {
+        // Only the static route pattern and outcome, never a URL, header or body.
+        tracing::info!(
+            operation = operation.as_ref().map_or("admin", |path| path.as_str()),
+            status = response.status().as_u16(),
+            "console request"
+        );
+    }
     response
         .headers_mut()
         .insert(header::CACHE_CONTROL, "no-store".parse().unwrap());
@@ -380,7 +392,10 @@ pub(super) async fn logout(State(state): State<Arc<Admin>>, headers: HeaderMap) 
 }
 
 pub(super) async fn session(State(state): State<Arc<Admin>>, headers: HeaderMap) -> Response {
-    Json(view(&state, current(&state, &headers))).into_response()
+    let activity = headers.get("x-pinghub-activity").is_some_and(|v| v == "1");
+    let signed_in =
+        cookie(&headers, "pinghub_session").and_then(|id| lookup(&state, &id, activity));
+    Json(view(&state, signed_in)).into_response()
 }
 
 #[cfg(test)]

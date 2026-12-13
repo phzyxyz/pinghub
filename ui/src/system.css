@@ -68,7 +68,8 @@ body { background: linear-gradient(151deg, var(--panel-2), var(--bg) 45rem); }
 }
 .brand { gap: 11px; font-family: var(--sans); font-weight: 750; letter-spacing: -.045em; }
 .brand-glyph { width: 29px; height: 29px; flex: 0 0 29px; background: var(--copper-2); mask: url('./mark.svg') center / contain no-repeat; }
-.console-nav { gap: 2px; }
+.console-nav { gap: 2px; min-width: 0; flex-wrap: nowrap; overflow-x: auto; scrollbar-width: thin; }
+.console-nav a { flex: 0 0 auto; white-space: nowrap; }
 .console-nav a {
   min-height: 43px;
   padding: 7px 14px;

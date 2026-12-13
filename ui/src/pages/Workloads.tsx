@@ -76,6 +76,11 @@ export function WorkloadsPage() {
       <h1>{current ? current.name : "Workloads"}</h1>
       <p className="lede">{current ? current.group + " · " + LABELS[current.profile] : "Routes, processes, deployments, and tunnels"}{!logs && updated && (error ? " · Last received " : " · Updated ") + updated}</p>
     </div>{current && <IconButton icon="back" label="All workloads" onClick={() => { setLogs(false); setUpdated(""); setCurrent(undefined); setDetail(undefined); }} />}</header>
+    {current && <nav className="first-steps" aria-label="Workload owner">
+      {current.id.startsWith("deployment:") && <a href={"#/deployments?task=detail&name=" + encodeURIComponent(current.id.slice(11))}>Deployment</a>}
+      {current.id.startsWith("process:") && <a href="#/projects">Manage process</a>}
+      {current.routes.length > 0 && <a href="#/routes">Inspect routes</a>}
+    </nav>}
     {error && !logs && <p className="error" role="alert">{error}{updated && " Showing the last received data."}</p>}
     {!logs && !error && <MonitorStrip items={plugins} />}
     {hasLogs && <div className="themes workload-views" role="group" aria-label="Workload view">

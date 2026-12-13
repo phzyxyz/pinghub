@@ -178,7 +178,8 @@ function ProjectCard({
 }
 
 function TemplateCard({ projects, onError }: { projects: ProjectView[]; onError: (message: string) => void }) {
-  const [language, setLanguage] = useState(languages()[0] ?? "");
+  const requested = new URLSearchParams(location.hash.split("?")[1]).get("framework");
+  const [language, setLanguage] = useState(TEMPLATES.find(t => t.id === requested)?.language ?? languages()[0] ?? "");
   const choices = TEMPLATES.filter((item) => item.language === language);
   const [preview, setPreview] = useState<string[]>([]);
   const [include, setInclude] = useState<string[]>([]);
@@ -192,9 +193,9 @@ function TemplateCard({ projects, onError }: { projects: ProjectView[]; onError:
   const template = choices.find((item) => item.id === templateId) ?? choices[0];
 
   useEffect(() => {
-    const first = TEMPLATES.find((item) => item.language === language);
+    const first = choices.find((item) => item.id === requested) ?? choices[0];
     setTemplateId(first?.id ?? "");
-  }, [language]);
+  }, [language, requested]);
 
   const apply = () => {
     if (!template) return;

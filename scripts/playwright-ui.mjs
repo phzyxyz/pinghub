@@ -28,7 +28,7 @@ async function check(name, fn) {
     await fn();
     ok(name);
   } catch (error) {
-    fail(name, error instanceof Error ? error.message.split("\n")[0] : String(error));
+    fail(name, error instanceof Error ? error.message.split("\n").slice(0,4).join(" ") : String(error));
   }
 }
 
@@ -187,9 +187,10 @@ async function deep(browserType, name) {
     await page.keyboard.press("Escape");
     await guide.waitFor({state:"hidden"});
     if (!await page.getByRole("button",{name:"Help",exact:true}).evaluate(el => document.activeElement === el)) throw new Error("Help lost focus");
-    await page.getByRole("button",{name:"Review deployment"}).click();
-    await page.getByText(/Private CA/).first().waitFor();
+    await page.getByRole("button",{name:"Review route"}).click();
+    await page.getByLabel("Deployment preview").getByText(/Private CA/).first().waitFor();
     await page.goBack();
+    await url.waitFor();
     if (await url.inputValue() !== "http://127.0.0.1:3000") throw new Error("Review lost draft");
     await page.goBack();
     await page.getByRole("heading",{name:"System",exact:true}).waitFor();
@@ -240,7 +241,7 @@ async function deep(browserType, name) {
     await page.getByLabel("Route hostname").fill("stepup.localhost");
     const endpoint = "**/api/deployments/preview-plan";
     await page.route(endpoint, route => route.fulfill({ status:428, json:{reauth:true} }), {times:1});
-    await page.getByRole("button",{name:"Review deployment"}).click();
+    await page.getByRole("button",{name:"Review route"}).click();
     const dialog = page.getByRole("dialog",{name:"Confirm identity"});
     await dialog.getByLabel("Password").fill(PASSWORD);
     await dialog.getByRole("button",{name:"Confirm and continue"}).click();
@@ -303,8 +304,11 @@ async function deep(browserType, name) {
     await page.getByRole("heading", { name: "System" }).waitFor();
     const overflow = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
     if (overflow > 24) throw new Error(`horizontal overflow ${overflow}px`);
+    await page.getByRole("button", { name: "Runtime", exact: true }).click();
     await page.getByRole("link", { name: "Pipelines", exact: true }).click();
     await page.getByRole("heading", { name: "Pipelines", exact: true, level: 1 }).waitFor();
+    await page.getByRole("link", {name:"Deployments", exact:true}).click();
+    await page.getByRole("heading", { name: "Deployments", exact: true, level: 1 }).waitFor();
     await page.setViewportSize({ width: 320, height: 740 });
     await page.waitForFunction(() => {
       const nav = document.querySelector(".console-nav");
@@ -423,7 +427,7 @@ async function deep(browserType, name) {
       await page.goto(BASE + "/#/routers");
       const router = page.locator(".split .item").first();
       await router.click();
-      const field = page.locator(".split .form-grid input:not([type=checkbox])").first();
+      const field = page.getByLabel("Rule", {exact:true});
       await field.fill("resize-draft");
       for (const [width, height] of sizes) {
         await resize(width, height);

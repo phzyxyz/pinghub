@@ -1,10 +1,10 @@
-import { useEffect, useRef, useState } from "react";
+import { useLayoutEffect, useRef, useState } from "react";
 import "./guide.css";
 
 const topics: Record<string, [string,string,string,string[]]> = {
-  overview: ["System", "Watch host CPU, memory, traffic and degraded upstreams. Requests counts completed requests. Transfer shows bytes per second.", "Already running FastAPI on port 8000? Choose Add reverse proxy, enter the app URL and domain, then review the certificate and health path.", ["routes","deployments","workloads","diagnostics"]],
+  overview: ["System", "Watch host CPU, memory, traffic and degraded upstreams. Requests counts completed requests. Transfer shows bytes per second.", "Already running FastAPI on port 8000? Choose Add reverse proxy, enter the app URL and domain, then review the certificate and health path.", ["routes","deployments","workloads","diagnostics","migration"]],
   routes: ["Routes", "Find which rule handles a domain, the service it uses and who controls it. Add reverse proxy connects a running app without taking over its process.", "For api.example.com → http://127.0.0.1:8000 use /health if the app returns 404 at /. Check the certificate after connecting. Disconnect from the owning deployment.", ["deployments?task=proxy","routers","services","certificates","config"]],
-  deployments: ["Deployments", "Connect an existing endpoint, deploy an image, run prepared code or create a private database. A Compose export leaves the engine under your control.", "For Docker or Podman choose a pinned image and its internal port. For PostgreSQL choose Create database or cache. Keep its volume backed up. Private data services need no public HTTP route.", ["deployments?task=proxy","deployments?task=app","deployments?task=infra","projects","sites"]],
+  deployments: ["Deployments", "Connect an existing endpoint, deploy an image, run prepared code or create a private database. A Compose export leaves the engine under your control.", "For Docker or Podman choose a pinned image and its internal port. For PostgreSQL choose Create database or cache. Keep its volume backed up. Private data services need no public HTTP route.", ["deployments?task=proxy","deployments?task=app","deployments?task=infra","projects?task=template&framework=fastapi","sites"]],
   workloads: ["Workloads", "Inspect resource use and traffic for running services. A worker gets request counts only when Pinghub knows which worker handled them.", "Select an app, open Logs, narrow the time range, then follow new entries. History depends on the configured log source and retention.", ["logs","insights","projects"]],
   migration: ["Migration", "Preview an existing proxy configuration. Resolve unsupported behavior and conflicts before starting any cutover.", "Review the source service, listeners and certificates first. Keep the original configuration. If recovery is required, check actual traffic before retrying.", ["routes","entrypoints","certificates"]],
   projects: ["Processes", "Run prepared code directly on this machine. Create a project and add a service, or use Framework template to preview commands. You supply the environment and dependencies.", "For FastAPI prepare a virtual environment and set the working directory. Start Uvicorn with your module and port. Verify /health before connecting a route.", ["deployments?task=proxy","workloads","logs"]],
@@ -26,18 +26,22 @@ const topics: Record<string, [string,string,string,string[]]> = {
   certificates: ["Certificates", "A private CA requires client trust. Staging is for tests. For a public certificate verify issuance and test the domain from outside.", "Point DNS at your server and make port 80 reachable for HTTP-01. Wildcards need DNS-01. Uploaded certificates need a matching key and manual replacement.", ["routes","entrypoints","diagnostics"]],
   config: ["Config", "Use YAML for the complete proxy configuration. Validate and review the diff before applying. Redacted values keep their stored secrets.", "If the revision changes, reload and reconcile your edits. Review history before restoring. Changes to the admin listener require a restart.", ["routes","entrypoints","diagnostics"]],
 };
-const shortcuts: Record<string,string> = { "deployments?task=proxy":"Add reverse proxy", "deployments?task=app":"Start an app", "deployments?task=infra":"Database or cache" };
+const shortcuts: Record<string,string> = { "projects?task=template&framework=fastapi":"FastAPI commands", "deployments?task=proxy":"Add reverse proxy", "deployments?task=app":"Start an app", "deployments?task=infra":"Database or cache" };
 
 export default function Guide({route, viewer, onClose}: {route:string; viewer:boolean; onClose:()=>void}) {
   const dialog = useRef<HTMLDialogElement>(null);
   const [query, search] = useState("");
-  useEffect(() => {
+  useLayoutEffect(() => {
+    const previous = document.activeElement;
     const el = dialog.current!;
     el.showModal();
-    return () => el.close();
+    return () => { el.close(); if (previous instanceof HTMLElement) previous.focus(); };
   }, []);
-  const results = query.trim() ? Object.keys(topics).filter((key) => topics[key].join(" ").toLowerCase().includes(query.trim().toLowerCase())) : [route];
-  return <dialog className="ph-dialog guide" ref={dialog} aria-labelledby="guide-title" onCancel={onClose}>
+  const aliases: Record<string,string> = { routes: "nginx proxy_pass caddyfile ssl", migration: "nginx caddyfile traefik apache tomcat", certificates: "ssl acme renew", services: "dialTimeout responseTimeout loadBalancer", deployments: "postgres mysql qdrant valkey fastapi docker podman", diagnostics: "2fa mfa login viewer totp" };
+  const results = query.trim() ? Object.keys(topics).filter((key) => (topics[key].join(" ") + " " + (aliases[key] || "")).toLowerCase().includes(query.trim().toLowerCase())) : [route];
+  return <dialog className="ph-dialog guide" ref={dialog} aria-labelledby="guide-title" onCancel={onClose} onKeyDown={(event) => {
+    if (event.key === "Escape") { event.preventDefault(); onClose(); }
+  }}>
     <header><h2 id="guide-title">Console guide</h2><button className="btn ghost" onClick={onClose}>Close</button></header>
     {viewer ? <p>{topics.overview[1]} Your monitoring account can only see aggregate System health.</p> : <>
       <input type="search" aria-label="Search help" autoFocus placeholder="Find a task, menu or setting" value={query} onChange={(e) => search(e.target.value)} />

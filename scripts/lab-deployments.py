@@ -170,7 +170,11 @@ class DeploymentTest(unittest.TestCase):
 
     @unittest.skipUnless(os.environ.get("PINGHUB_LAB_PYTHON_IMAGE"), "set a digest for a Python 3 image")
     def test_generic_http_service(self):
-        self.deploy("image", "image", None, start=True, app_image=os.environ["PINGHUB_LAB_PYTHON_IMAGE"])
+        digest = os.environ["PINGHUB_LAB_PYTHON_IMAGE"]
+        # Docker shortens the official Hub repository in RepoDigests.
+        if digest.startswith("python@sha256:"):
+            digest = "docker.io/library/" + digest
+        self.deploy("image", "image", None, start=True, app_image=digest)
 
     @unittest.skipUnless(ENGINE == "docker", "fixture publishes digests to a temporary Docker registry")
     def test_application_readiness_and_rollback(self):

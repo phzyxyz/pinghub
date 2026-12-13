@@ -90,6 +90,7 @@ class FirstUse(unittest.TestCase):
         req = urllib.request.Request(f.base + "/api/logout", data=b"", headers={"Cookie":f.cookie, "Origin":"https://other.invalid"})
         with self.assertRaises(urllib.error.HTTPError) as exc:
             f.client.open(req, timeout=3)
+        exc.exception.close()
         self.assertEqual(exc.exception.code, 403)
         self.assertEqual(f.request("logout", {})[0], 200)
         self.assertFalse(f.request("session")[1]["authenticated"])
@@ -109,6 +110,14 @@ class FirstUse(unittest.TestCase):
         for path in ("config","history","workloads","logs","certificates","projects","deployments","about"):
             self.assertEqual(f.request(path)[0],403, path)
         self.assertEqual(f.request("config/apply", {"yaml":""}, revision="old")[0],403)
+
+    @unittest.skipUnless(os.environ.get("PINGHUB_FIRST_USE_BROWSER"), "Set PINGHUB_FIRST_USE_BROWSER to run the browser check")
+    def test_viewer_console_and_admin_factor(self):
+        # Credentials go through stdin, outside arguments and logs.
+        subprocess.run(["node", str(Path(__file__).with_name("playwright-first-use.mjs"))],
+                       input=json.dumps({"url":self.f.base,"viewer":self.viewer,"admin":lab.PASSWORD,
+                                         "code":otp(self.key,self.step+1)}),
+                       text=True,check=True,timeout=55)
 
     def test_invalid_factor_stops_startup(self):
         self.f.stop()

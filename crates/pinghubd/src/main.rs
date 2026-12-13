@@ -237,14 +237,16 @@ fn boot() -> anyhow::Result<()> {
     let admin_address = snapshot.load().config.admin.address.clone();
     println!("Pinghub");
     println!("  console   http://{admin_address}");
+    println!("  config    {}", args.config_file.canonicalize().unwrap_or_else(|_| args.config_file.clone()).display());
     println!("  user      {user}");
     if generated {
         println!("  password  {password}");
         println!("  set PINGHUB_ADMIN_PASSWORD to choose the next one");
     } else {
-        println!("  password  from PINGHUB_ADMIN_PASSWORD");
+        println!("  password  from {}", if env::var_os("PINGHUB_ADMIN_PASSWORD_FILE").is_some() { "PINGHUB_ADMIN_PASSWORD_FILE" } else { "PINGHUB_ADMIN_PASSWORD" });
     }
     println!("  projects  {}", root.join("projects.yaml").display());
+    println!("  routes    http://{admin_address}/#/routes");
     println!("  workers   {workers}");
     println!("  hosting   http://{host_address}");
     if args.demo {
