@@ -1,5 +1,12 @@
 # Release notes
 
+## 0.1.2 (unreleased)
+
+- The dashboard now requires an administrator session for `/metrics` by default. Forwarding a loopback console through a proxy could previously expose monitoring data. Operators with private local Prometheus collectors should review the [scraper migration](docs/first-use.md#prometheus-access) before upgrading.
+- Keep TCP and HTTP/3 listener ownership visible to Apply during startup to avoid intermittent port conflicts.
+- Show where to find the server setup code and distinguish it from six-digit email and authenticator codes before submitting the form.
+- Clarified YAML-only operation, shared client addresses at gateways and private dashboard recovery. Cloudflare remains optional.
+
 ## 0.1.1
 
 - The dashboard now includes PNG and multi-size ICO favicons, an Apple touch icon and a web app manifest. All icons are embedded and work without an internet connection.
