@@ -44,10 +44,17 @@ uses the same committed Dockerfile and entrypoint included in the archive.
 
 ```sh
 revision=$(git rev-parse HEAD)
-git archive "$revision" | docker build -f deploy/Dockerfile \
+git archive "$revision" | docker build --no-cache -f deploy/Dockerfile \
   --build-arg PINGHUB_BUILD_ID="$revision" -t "pinghub:$revision" -
 python3 scripts/package-image.py "pinghub:$revision" /path/to/release
 ```
+
+Build without cached package layers so Debian can apply available security
+updates. The runtime uses Debian 13 slim and requests curl from
+[Debian Backports](https://backports.debian.org/Instructions/). The source helper
+reads the matching signed indexes. Record the actual package versions for
+each platform. Inspect the saved image with a current vulnerability database
+before sharing it. A clean lockfile audit covers only one part of the image.
 
 The packager inspects one local image by immutable ID, verifies the revision
 of all three executables and reads the installed package metadata. A separate

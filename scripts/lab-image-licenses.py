@@ -33,6 +33,19 @@ def archive(items):
 
 
 class SourceRelease(unittest.TestCase):
+    def test_runtime_source_repositories(self):
+        recipe = (Path(__file__).resolve().parents[1] / "deploy/Dockerfile").read_text()
+        base, script = tool["source_helper"](recipe)
+        self.assertIn("FROM " + base, recipe)
+        self.assertIn("curl/trixie-backports", recipe)
+        self.assertIn("deb-src http://deb.debian.org/debian trixie-backports main", script)
+        self.assertLess(script.index("trixie-backports"), script.index("apt-get"))
+        _, old = tool["source_helper"]("FROM debian:bookworm-slim@sha256:" + "a" * 64)
+        self.assertNotIn("backports", old)
+        for tag in ("trixie-slim", "testing-slim@sha256:" + "b" * 64):
+            with self.assertRaises(ValueError):
+                tool["source_helper"]("FROM debian:" + tag)
+
     def test_binary_rebuild_and_epoch(self):
         rows = inventory("libsample\tamd64\t1:1.2-3+b2\tsample\t1:1.2-3\tinstalled\n"
                          "sample-doc\tall\t1:1.2-3\tsample\t1:1.2-3\tinstalled\n")

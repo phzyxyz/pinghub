@@ -22,8 +22,13 @@ COPY licenses ./licenses
 COPY scripts/release_notices.py ./scripts/
 RUN --mount=type=bind,from=ui,source=/ui,target=/src/ui python3 scripts/release_notices.py /notices
 
-FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
-RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl tini && rm -rf /var/lib/apt/lists/*
+# The source packager mirrors the runtime suite and the curl backport.
+FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
+RUN echo 'deb http://deb.debian.org/debian trixie-backports main' > /etc/apt/sources.list.d/pinghub-backports.list \
+ && apt-get -o APT::Update::Error-Mode=any -o Acquire::Retries=3 update \
+ && apt-get -y --no-install-recommends upgrade \
+ && apt-get install -y --no-install-recommends ca-certificates curl/trixie-backports tini \
+ && rm -rf /var/lib/apt/lists/*
 COPY --from=build /src/target/release/pinghubd /src/target/release/pinghubctl /src/target/release/pinghub-plugin /usr/local/bin/
 ARG PINGHUB_BUILD_ID=local
 LABEL org.opencontainers.image.licenses="Apache-2.0" org.opencontainers.image.revision="$PINGHUB_BUILD_ID"

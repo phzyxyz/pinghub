@@ -35,6 +35,19 @@ dpkg-query -W -f='${Package}\t${Architecture}\t${Version}\t${source:Package}\t${
 """
 
 
+def source_helper(dockerfile):
+    """Mirror the runtime repositories and require a reviewed, digest-pinned base."""
+    base = re.search(r"^FROM (debian:(bookworm|trixie)-slim@sha256:[a-f0-9]{64})$", dockerfile, re.M)
+    if not base:
+        raise ValueError("Review the Debian source helper for this base image")
+    fetch = FETCH
+    if base[2] == "trixie":
+        backports = ("echo 'deb-src http://deb.debian.org/debian trixie-backports main' "
+                     "> /etc/apt/sources.list.d/pinghub-backports.list")
+        fetch = fetch.replace("set -eu", "set -eu\n" + backports, 1)
+    return base[1], fetch
+
+
 def sha(path):
     with path.open("rb") as fp:
         return hashlib.file_digest(fp, "sha256").hexdigest()
@@ -140,14 +153,12 @@ def build(image, output):
             (root / path).parent.mkdir(exist_ok=True)
             (root / path).write_bytes(subprocess.check_output(["git", "show", f"{rev}:{path}"], cwd=ROOT))
         (root / "README.md").write_bytes((root / "docs/docker-release.md").read_bytes())
-        base = re.search(r"^FROM (debian:bookworm-slim@sha256:[a-f0-9]{64})", (root / "deploy/Dockerfile").read_text(), re.M)
-        if not base:
-            raise ValueError("Review the Debian source helper for this base image")
+        base, fetch = source_helper((root / "deploy/Dockerfile").read_text())
         source_tar = work / "sources.tar"
         print(f"Fetching {len(required)} source packages for {len(packages)} binaries", flush=True)
         with source_tar.open("xb") as output_tar:
-            subprocess.run(["docker", "run", "--rm", "-i", base[1], "sh", "-s", "--",
-                            *(f"{n}={v}" for n, v in sorted(required))], input=FETCH.encode(),
+            subprocess.run(["docker", "run", "--rm", "-i", base, "sh", "-s", "--",
+                            *(f"{n}={v}" for n, v in sorted(required))], input=fetch.encode(),
                            stdout=output_tar, check=True)
         sources = collect_sources(source_tar, required, root / "sources")
         source_tar.unlink()
