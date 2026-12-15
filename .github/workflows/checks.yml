@@ -34,6 +34,7 @@ jobs:
       CARGO_BUILD_JOBS: '2'
       PINGHUB_BUILD_ID: ${{ github.sha }}
       PYTHONUTF8: '1'
+      VITE_PINGHUB_PUBLIC_SOURCE: ${{ github.event_name == 'workflow_dispatch' && '1' || '0' }}
       PROFILE: ${{ github.event_name == 'workflow_dispatch' && 'release' || 'dev' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -101,6 +102,17 @@ jobs:
 
       - name: Build daemon, CLI and plugin tool
         run: cargo build --locked --profile "$PROFILE" -p pinghubd -p pinghub-plugin
+
+      - name: Compile the workspace tests
+        # Limit concurrent linking on small Linux runners. Keep the test
+        # invocation separate so failures identify which phase stopped.
+        run: |
+          if [ "$RUNNER_OS" = Linux ]; then
+            df -h .
+            free -h
+            export CARGO_BUILD_JOBS=1
+          fi
+          cargo test --locked --workspace --profile "$PROFILE" --no-run
 
       - name: Test the Rust workspace
         run: cargo test --locked --workspace --profile "$PROFILE" --no-fail-fast -- --test-threads=2

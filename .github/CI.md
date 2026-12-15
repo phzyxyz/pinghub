@@ -37,6 +37,9 @@ Tag pushes and schedules do not start jobs.
    It checks the embedded revision, extracts and verifies the archive, runs
    the three tools and tests the offline Hostinger example. Packages and
    checksums stay in runner temporary storage and are discarded.
+   Manual builds include the public repository link for launch checks.
+   Local builds omit it unless the operator sets `VITE_PINGHUB_PUBLIC_SOURCE=1`
+   before building the console. There is no network request on page load.
 
 Check the job log for platform-specific skips. The optional FastAPI worker lab
 needs its own Python environment. Real container engines, live providers,

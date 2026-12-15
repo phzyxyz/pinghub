@@ -708,8 +708,16 @@ class ReliabilityTest(unittest.TestCase):
             (folder / "index.html").write_text(revision)
             spec = {"runtime": "native", "description": revision, "workloads": [{
                 "name": "app", "script": sys.executable, "cwd": str(folder),
-                "args": ["-c", "import os,runpy; assert 'PINGHUB_SECRET_LAB_KEY' not in os.environ; runpy.run_module('http.server',run_name='__main__')",
-                         str(port), "--bind", "127.0.0.1"],
+                # Bind directly on loopback. HTTPServer.server_bind performs
+                # a reverse DNS lookup before it can accept the first request.
+                "args": ["-c", (
+                    "import http.server, os, socketserver, sys\n"
+                    "assert 'PINGHUB_SECRET_LAB_KEY' not in os.environ\n"
+                    "socketserver.TCPServer.allow_reuse_address = True\n"
+                    "address = ('127.0.0.1', int(sys.argv[1]))\n"
+                    "with socketserver.TCPServer(address, http.server.SimpleHTTPRequestHandler) as server:\n"
+                    "    server.serve_forever()"
+                ), str(port)],
                 "port": port, "host": "stack.localhost"
             }]}
             status, detail, _ = f.request("stacks/rehearsal", spec, "PUT")
