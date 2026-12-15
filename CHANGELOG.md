@@ -1,32 +1,32 @@
 # Release notes
 
-## 0.1.0-rc.3
+## 0.1.0
 
-This candidate is for controlled testing on a single host. It remains under evaluation. Back up state and review the upgrade steps before trying it with existing workloads.
+Pinghub’s first release targets single-host installations. Start on a local machine and review the management access and backup instructions before connecting existing workloads.
 
-### What to try
+### Getting started
 
 - Connect an existing app, preview routing and inspect workload traffic and logs. Public HTTPS requires a reachable domain and a configured public issuer. The demo uses a private CA.
 - Set up the dashboard owner and a recovery method. Test passkeys, administrator MFA enforcement, session revocation, access restrictions and the activity log before enabling a restrictive policy.
 - Preview Docker or Podman routes and migrations. Review unsupported rules before any live cutover. Container management, discovery, plugin collection and the built-in pipeline runner require explicit setup.
-- [Verify the release signature](docs/releases.md) before extracting a native archive or Docker bundle. Filenames include the version and short commit. The signed digest covers the package and its full embedded revision.
+- [Verify the release signature](docs/releases.md) before extracting a native archive. Filenames include the version and short commit. The signed digest covers the package and its full embedded revision.
 
-### Dependency decisions for RC3
+### Dependency review for 0.1.0
 
 - The lockfile includes the [url origin parsing fix](https://rustsec.org/advisories/RUSTSEC-2026-0592.html). The Linux workflow checks the Rust and dashboard lockfiles.
-- Keep the four maintenance warnings visible during this candidate. Allow the exact versions below for isolated evaluation only. Reopen the decision on a version change, new advisory or promotion beyond RC3. No standing advisory exceptions were added.
+- Four locked Rust dependencies carry maintenance warnings. The table records why the first native build retains them. Recheck at the next release, on a version change or on a new advisory. Keep all audit checks enabled.
 - The runtime image uses Debian 13 slim with available upgrades and the curl backport. Keep prebuilt Docker distribution on hold until the exact per-platform images and matching source bundles have been checked. Compare findings against [Debian](https://security-tracker.debian.org/tracker/) and the [upstream curl version list](https://curl.se/docs/vulnerabilities.html). Record exceptions by digest. A missing vendor fix does not by itself make a finding safe.
 
-| Dependency | RC3 decision and follow-up |
+| Dependency | Decision and follow-up |
 | --- | --- |
 | [chrono 0.4.45](https://rustsec.org/advisories/RUSTSEC-2026-0543.html) | Keep scheduling behavior intact. Test time zones, retries and restarts before changing the scheduler. Pingora also depends on it. |
 | [derivative 2.2.0](https://rustsec.org/advisories/RUSTSEC-2024-0388.html) | Track the build-time macro through Pingora. Recheck on the next upstream update. |
-| [rustls-pemfile 2.2.0](https://rustsec.org/advisories/RUSTSEC-2025-0134.html) | Retain the tested certificate parser for this trial. Test replacement against chain, key and rotation fixtures and review the Pingora dependency. |
-| [unsafe-libyaml 0.2.11](https://rustsec.org/advisories/RUSTSEC-2024-0449.html) | Restrict testing to trusted configuration files. Prioritize parser replacement tests across routes, saved history, imports and pipeline definitions. |
+| [rustls-pemfile 2.2.0](https://rustsec.org/advisories/RUSTSEC-2025-0134.html) | Retain the tested certificate parser for this release. Test replacement against chain, key and rotation fixtures and review the Pingora dependency. |
+| [unsafe-libyaml 0.2.11](https://rustsec.org/advisories/RUSTSEC-2024-0449.html) | Only import configuration and pipeline files from trusted operators. Prioritize parser replacement tests across routes, saved history, imports and pipeline definitions. |
 
 ### Limits
 
-The dashboard is privileged. Keep it private. Preview checks do not guarantee uninterrupted cutovers. The Hostinger example uses recorded data in offline tests. Live provider behavior, public certificate renewals and Windows Server need separate validation. The archive signatures do not provide OS code signing.
+The dashboard is privileged. Keep it private. Preview checks do not guarantee uninterrupted cutovers. The Hostinger example uses recorded data in offline tests. Live provider behavior, public certificate renewals and long-running Windows service deployments need separate validation. The archive signatures do not provide OS code signing.
 
 ### Configuration and operational changes
 

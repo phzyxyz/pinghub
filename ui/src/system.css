@@ -67,6 +67,8 @@ body { background: linear-gradient(151deg, var(--panel-2), var(--bg) 45rem); }
   column-gap: clamp(14px, 3.2vw, 52px);
 }
 .brand { gap: 11px; font-family: var(--sans); font-weight: 750; letter-spacing: -.045em; }
+.brand strong { line-height: 1.08; white-space: nowrap; }
+.brand small { display: block; margin-top: 3px; font-size: .67rem; font-weight: 550; letter-spacing: .025em; color: var(--muted); }
 .brand-glyph { width: 29px; height: 29px; flex: 0 0 29px; background: var(--copper-2); mask: url('./mark.svg') center / contain no-repeat; }
 .console-nav { gap: 2px; min-width: 0; flex-wrap: nowrap; overflow-x: auto; scrollbar-width: thin; }
 .console-nav a { flex: 0 0 auto; white-space: nowrap; }
@@ -288,6 +290,11 @@ main .code, main .log, main .mono, main pre { overflow-wrap: anywhere; }
   .console-bar { min-height: 58px; }
   .main { padding-block-start: 20px; }
   .system-hero { margin-bottom: 16px; }
+}
+@media (max-width: 360px) {
+  .console-bar .brand { gap: 5px; font-size: 1rem; }
+  .console-bar .brand-glyph { width: 21px; height: 21px; flex-basis: 21px; }
+  .shell .console-bar { column-gap: 6px; }
 }
 @media (max-width: 540px) {
   .console-bar { padding: 7px 12px; }

@@ -8,7 +8,12 @@ Keep your current pipeline, or use the built-in runner when you need it.
 
 [Documentation](https://pinghub.phzyx.xyz/docs/) · [Tutorials](https://pinghub.phzyx.xyz/tutorials/) · [Migration guides](https://pinghub.phzyx.xyz/migrate/) · [Release notes](CHANGELOG.md)
 
-## Try it on your computer
+## Install Pinghub
+
+[Choose your platform](https://pinghub.phzyx.xyz/start/install/) or [download a native archive](https://github.com/phzyxyz/pinghub/releases/latest).
+Use the [signature verification guide](docs/releases.md) before unpacking an archive.
+
+### Start locally
 
 With a [verified native build](docs/releases.md) on your PATH, run `pinghubd --demo` in a new, empty directory.
 The native demo uses ports 3000, 8080, 8443, 9080 and 9081 and saves its state under that working directory.

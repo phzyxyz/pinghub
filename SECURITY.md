@@ -8,8 +8,6 @@ On [Pinghub’s GitHub security page](https://github.com/phzyxyz/pinghub/securit
 If the option is missing, ask a maintainer for a private reporting channel. A public request should say only “Please provide a private security contact.”
 Wait for a private channel before sending any information about the issue.
 
-If you received a private preview, you can also contact the person who supplied it through the same private channel.
-
 ## What to include privately
 
 - The affected component, version or commit from `pinghubd --version`, operating system and installation method.
@@ -21,7 +19,7 @@ If you accidentally shared a credential, revoke or rotate it and notify the affe
 
 ## Versions and scope
 
-During the first release cycle, please identify the exact source revision or preview package. There is no stable maintenance branch yet.
+Please identify the exact source revision or release package. During the 0.x series, fixes target the latest release.
 Reports about the daemon, console, CLI, packaged images and bundled plugin tools are welcome.
 If a third-party plugin is involved, include its name and version. Report problems specific to that plugin privately to its publisher too.
 
