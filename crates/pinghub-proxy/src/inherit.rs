@@ -75,13 +75,25 @@ impl ListenerShare {
         }))
     }
 
-    pub(crate) fn take_udp(&self, addr: SocketAddr) -> Option<std::net::UdpSocket> {
-        self.udp_pending.lock().unwrap().remove(&addr)
+    // Keep the same lock order as stage(). A concurrent Apply must see
+    // either the reservation or the live endpoint, even during startup.
+    pub(crate) fn activate_udp<T>(
+        &self,
+        addr: SocketAddr,
+        bind: impl FnOnce(Option<std::net::UdpSocket>) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let mut live = self.udp_live.lock().unwrap();
+        if live.contains(&addr) {
+            return Err(format!("UDP {addr} is still active"));
+        }
+        let socket = self.udp_pending.lock().unwrap().remove(&addr);
+        let endpoint = bind(socket)?;
+        live.insert(addr);
+        Ok(endpoint)
     }
 
-    pub(crate) fn set_udp_live(&self, addr: SocketAddr, live: bool) {
-        let mut addresses = self.udp_live.lock().unwrap();
-        if live { addresses.insert(addr); } else { addresses.remove(&addr); }
+    pub(crate) fn release_udp(&self, addr: SocketAddr) {
+        self.udp_live.lock().unwrap().remove(&addr);
     }
 
     pub fn set_ready_file(&self, path: std::path::PathBuf) {
@@ -92,11 +104,6 @@ impl ListenerShare {
         self.pending.lock().unwrap_or_else(|poison| poison.into_inner()).insert(addr, listener);
     }
 
-    fn take_pending(&self, addr: SocketAddr) -> Option<std::net::TcpListener> {
-        let mut pending = self.pending.lock().unwrap_or_else(|poison| poison.into_inner());
-        pending.remove(&addr)
-    }
-
     fn mark_ready(&self) {
         let path = self.ready_file.lock().unwrap_or_else(|poison| poison.into_inner()).clone();
         if let Some(path) = path {
@@ -104,21 +111,9 @@ impl ListenerShare {
         }
     }
 
-    fn track(&self, addr: SocketAddr, listener: Arc<TcpListener>, release: Arc<AtomicBool>) {
-        let mut live = self.live.lock().unwrap_or_else(|poison| poison.into_inner());
-        live.push(LiveSocket { addr, listener, release });
-        let pending = self.pending.lock().unwrap_or_else(|p| p.into_inner());
-        if pending.is_empty() { self.mark_ready(); }
-    }
-
     pub(crate) fn untrack(&self, release: &Arc<AtomicBool>) {
         self.live.lock().unwrap_or_else(|poison| poison.into_inner())
             .retain(|item| !Arc::ptr_eq(&item.release, release));
-    }
-
-    pub(crate) fn existing(&self, addr: SocketAddr) -> Option<Arc<TcpListener>> {
-        self.live.lock().unwrap().iter().find(|item| item.addr == addr && !released(&item.release))
-            .map(|item| item.listener.clone())
     }
 
     pub fn release(&self) {
@@ -317,20 +312,64 @@ pub(crate) fn bind_tcp(addr: SocketAddr) -> io::Result<std::net::TcpListener> {
 }
 
 pub(crate) async fn bind_or_inherit(share: &ListenerShare, listen: SocketAddr) -> io::Result<(Arc<TcpListener>, Arc<AtomicBool>)> {
-    let listener = if let Some(listener) = share.take_pending(listen) {
+    // No await between taking a staged socket and publishing it.
+    let mut live = share.live.lock().unwrap();
+    let mut pending = share.pending.lock().unwrap();
+    let listener = if let Some(listener) = pending.remove(&listen) {
         Arc::new(TcpListener::from_std(listener)?)
-    } else if let Some(listener) = share.existing(listen) {
-        listener
+    } else if let Some(item) = live.iter().find(|item| item.addr == listen && !released(&item.release)) {
+        item.listener.clone()
     } else {
         Arc::new(TcpListener::from_std(bind_tcp(listen)?)?)
     };
     let release = Arc::new(AtomicBool::new(false));
-    share.track(listen, listener.clone(), release.clone());
+    live.push(LiveSocket { addr: listen, listener: listener.clone(), release: release.clone() });
+    if pending.is_empty() { share.mark_ready(); }
     Ok((listener, release))
 }
 
 pub(crate) fn released(flag: &AtomicBool) -> bool {
     flag.load(Ordering::Acquire)
+}
+
+#[cfg(test)]
+mod activation_tests {
+    use super::*;
+
+    #[test]
+    fn stage_cannot_observe_a_gap_while_udp_is_starting() {
+        let share = ListenerShare::new();
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let addr = socket.local_addr().unwrap();
+        share.udp_pending.lock().unwrap().insert(addr, socket);
+        let endpoint = share.activate_udp(addr, |reserved| {
+            assert!(matches!(share.udp_live.try_lock(), Err(std::sync::TryLockError::WouldBlock)));
+            Ok(reserved.unwrap())
+        }).unwrap();
+        assert_eq!(endpoint.local_addr().unwrap(), addr);
+        assert!(share.udp_live.lock().unwrap().contains(&addr));
+        assert!(share.activate_udp(addr, |_| Ok(())).is_err());
+        drop(endpoint);
+        share.release_udp(addr);
+        assert!(share.activate_udp::<()>(addr, |_| Err("failed".into())).is_err());
+        assert!(!share.udp_live.lock().unwrap().contains(&addr));
+    }
+
+    #[tokio::test]
+    async fn tcp_activation_preserves_the_reserved_listener_and_shared_owners() {
+        let share = ListenerShare::new();
+        let socket = bind_tcp("127.0.0.1:0".parse().unwrap()).unwrap();
+        let addr = socket.local_addr().unwrap();
+        share.insert_pending(addr, socket);
+        let (first, a) = bind_or_inherit(&share, addr).await.unwrap();
+        let (second, b) = bind_or_inherit(&share, addr).await.unwrap();
+        assert!(Arc::ptr_eq(&first, &second));
+        assert!(share.pending.lock().unwrap().is_empty());
+        share.untrack(&a);
+        assert_eq!(share.live.lock().unwrap().len(), 1);
+        share.untrack(&b);
+        assert!(share.live.lock().unwrap().is_empty());
+    }
 }
 
 #[cfg(all(test, windows))]

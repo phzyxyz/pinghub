@@ -81,10 +81,11 @@ pub fn sync(
         let shutdown = shutdown.clone();
         let admission = connections.listener(listen);
         let task = tokio::spawn(async move {
-            let Ok(endpoint) = bind_quic(listen, resolver, QUIC_STREAMS, share.take_udp(listen)) else { return };
-            share.set_udp_live(listen, true);
+            let Ok(endpoint) =
+                share.activate_udp(listen, |socket| bind_quic(listen, resolver, QUIC_STREAMS, socket))
+            else { return };
             serve_endpoint(endpoint, listen, proxy, watch_stop, shutdown, QUIC_CONNECTIONS, QUIC_REQUESTS, Some(admission)).await;
-            share.set_udp_live(listen, false);
+            share.release_udp(listen);
         });
         running.insert(key, QuicListener { stop, task });
     }
