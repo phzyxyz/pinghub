@@ -1,6 +1,7 @@
 """First-use checks on disposable, loopback-only listeners. No public issuance."""
 import base64
 import contextlib
+import errno
 import hashlib
 import hmac
 import http.server
@@ -9,6 +10,7 @@ import json
 import os
 from pathlib import Path
 import secrets
+import socket
 import subprocess
 import tempfile
 import threading
@@ -20,6 +22,21 @@ import urllib.request
 module = importlib.util.spec_from_file_location("lab", Path(__file__).with_name("lab-reliability.py"))
 lab = importlib.util.module_from_spec(module)
 module.loader.exec_module(lab)
+
+
+def reserve_tls_port(sockets):
+    # HTTPS and HTTP/3 need the same port number on TCP and UDP.
+    for _ in range(16):
+        tcp = sockets.enter_context(lab.reserve())
+        udp = sockets.enter_context(socket.socket(socket.AF_INET, socket.SOCK_DGRAM))
+        try:
+            udp.bind(tcp.getsockname())
+        except OSError as exc:
+            if exc.errno != errno.EADDRINUSE:
+                raise
+            continue
+        return tcp.getsockname()[1]
+    raise RuntimeError("No free TCP and UDP listener pair for the first-use test")
 
 
 class App(http.server.BaseHTTPRequestHandler):
@@ -48,8 +65,9 @@ class FirstUse(unittest.TestCase):
         stack.callback(app.server_close)
         threading.Thread(target=app.serve_forever, daemon=True).start()
         stack.callback(app.shutdown)
-        with contextlib.ExitStack() as sockets:
-            ports = [sockets.enter_context(lab.reserve()).getsockname()[1] for _ in range(4)]
+        sockets = stack.enter_context(contextlib.ExitStack())
+        ports = [sockets.enter_context(lab.reserve()).getsockname()[1] for _ in range(3)]
+        ports.append(reserve_tls_port(sockets))
         f = self.f = lab.Fixture(root, *ports[:3], app.server_port)
         self.app = f"http://127.0.0.1:{app.server_port}"
         self.viewer = secrets.token_hex(20)
@@ -71,6 +89,7 @@ class FirstUse(unittest.TestCase):
                         PINGHUB_VIEWER_PASSWORD_FILE=str(root / "viewer"), PINGHUB_ADMIN_SECURE_COOKIE="1",
                         PINGHUB_HOST_ADDRESS=f"127.0.0.1:{f.host}")
         self.cmd = [str(Path(lab.BIN).resolve()), "--config", str(root / "config.yaml")]
+        sockets.close()
         f.daemon = subprocess.Popen(self.cmd, cwd=root, env=self.env, stdout=self.log, stderr=self.log)
         stack.callback(f.stop)
         lab.wait_until(lambda: f.request("session")[0] == 200)
@@ -153,7 +172,8 @@ class FirstUse(unittest.TestCase):
         self.assertEqual(f.request("config")[1]["revision"],rev)
         item = {"compress":{}}
         path = "middlewares/firstuse"
-        self.assertEqual(f.request(path,item,"PUT",revision=rev,create=True)[0],200)
+        status, result, _ = f.request(path,item,"PUT",revision=rev,create=True)
+        self.assertEqual(status, 200, result.get("message") if isinstance(result, dict) else None)
         self.assertEqual(f.request(path,item,"PUT",revision=rev)[0],412)
         new = f.request("config")[1]["revision"]
         self.assertEqual(f.request(path,item,"PUT",revision=new,create=True)[0],409)
