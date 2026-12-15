@@ -23,6 +23,8 @@ Tag pushes and schedules do not start jobs.
 2. Cargo fetches the locked dependency graph. The notice collector checks
    dependency archives and corresponding source. Offline Docker fixtures test
    the source inventory rules. Ubuntu also enforces [the license policy](../deny.toml).
+   It checks the Rust and dashboard lockfiles with cargo-audit and npm audit.
+   Review maintenance warnings separately from vulnerability matches.
 3. The native daemon, CLI and plugin tool build with the checked-out commit ID.
    The workspace and disposable-server tests cover routing, recovery, first use,
    account security and plugins, including a WebAssembly fixture.
@@ -56,12 +58,14 @@ Use an isolated checkout for the live tests. See the
   read-only, review approval by bots disabled and third-party actions restricted.
   Require full commit pins. On a visibility change, review fork approvals and
   runner access before accepting external contributions.
-- Review action upgrades against the upstream release commit. For cargo-deny,
+- Review action upgrades against the upstream release commit. For cargo-deny and cargo-audit,
   verify the Linux archive digest and directory name together. Update the Rust
   toolchain only after testing the workspace and the license collector.
 - Checkout discards its credentials. Jobs need only `contents: read`. Caches
   contain npm downloads and Cargo registry archives. Never cache tokens, build
   outputs, signing materials or the daemon's data directory.
+- Before public contributions open, enable private vulnerability reporting and
+  verify the contact path from [the security policy](../SECURITY.md).
 - The workflow becomes available after it reaches the default branch. Verify
   the first hosted run before choosing any required status checks. A passing
   run grants no permission to sign, upload, deploy or publish.

@@ -76,6 +76,16 @@ jobs:
           python scripts/lab-licenses.py
           python scripts/lab-image-licenses.py
 
+      - name: Check locked dependencies for security advisories
+        if: runner.os == 'Linux'
+        run: |
+          tool=cargo-audit-x86_64-unknown-linux-musl-v0.22.2
+          curl -fsSL --retry 3 "https://github.com/rustsec/rustsec/releases/download/cargo-audit/v0.22.2/$tool.tgz" -o "$RUNNER_TEMP/audit.tgz"
+          echo "7fb9497f8594b389e5fce5ef9b92db08432996895b2e0c5a0167a69ed445c428  $RUNNER_TEMP/audit.tgz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/audit.tgz" -C "$RUNNER_TEMP" "$tool/cargo-audit"
+          "$RUNNER_TEMP/$tool/cargo-audit" audit
+          npm --prefix ui audit --package-lock-only
+
       - name: Enforce the workspace license policy
         if: runner.os == 'Linux'
         run: |
