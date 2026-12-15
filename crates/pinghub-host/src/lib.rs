@@ -760,6 +760,10 @@ pub fn content_type_of(path: &Path) -> &'static str {
         "text/javascript; charset=utf-8"
     } else if ext.eq_ignore_ascii_case("json") {
         "application/json"
+    } else if ext.eq_ignore_ascii_case("webmanifest") {
+        "application/manifest+json"
+    } else if ext.eq_ignore_ascii_case("ico") {
+        "image/x-icon"
     } else if ext.eq_ignore_ascii_case("svg") {
         "image/svg+xml"
     } else if ext.eq_ignore_ascii_case("png") {
@@ -945,6 +949,8 @@ mod tests {
         assert_eq!(content_type_of(Path::new("App.HTML")), "text/html; charset=utf-8");
         assert_eq!(content_type_of(Path::new("pic.JPEG")), "image/jpeg");
         assert_eq!(content_type_of(Path::new("app.WASM")), "application/wasm");
+        assert_eq!(content_type_of(Path::new("favicon.ICO")), "image/x-icon");
+        assert_eq!(content_type_of(Path::new("site.webmanifest")), "application/manifest+json");
         assert_eq!(content_type_of(Path::new("file.bin")), "application/octet-stream");
     }
 

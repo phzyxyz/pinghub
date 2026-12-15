@@ -854,7 +854,7 @@ fn console_asset(uri: axum::http::Uri) -> Response {
     let path = if path.is_empty() { "index.html" } else { path };
     if let Some(file) = Assets::get(path) {
         return (
-            [(header::CONTENT_TYPE, content_type(path))],
+            [(header::CONTENT_TYPE, pinghub_host::content_type_of(path.as_ref()))],
             file.data.into_owned(),
         )
             .into_response();
@@ -1136,24 +1136,6 @@ fn errors_response(errors: Vec<ValidationError>) -> Response {
 
 fn msg(message: impl Into<String>) -> Message {
     Message { message: message.into() }
-}
-
-fn content_type(path: &str) -> &'static str {
-    if path.ends_with(".js") {
-        "text/javascript; charset=utf-8"
-    } else if path.ends_with(".css") {
-        "text/css; charset=utf-8"
-    } else if path.ends_with(".svg") {
-        "image/svg+xml"
-    } else if path.ends_with(".woff2") {
-        "font/woff2"
-    } else if path.ends_with(".png") {
-        "image/png"
-    } else if path.ends_with(".json") {
-        "application/json"
-    } else {
-        "text/html; charset=utf-8"
-    }
 }
 
 #[derive(Deserialize)]

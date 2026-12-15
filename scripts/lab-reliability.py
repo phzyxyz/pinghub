@@ -324,6 +324,16 @@ class ReliabilityTest(unittest.TestCase):
         asset = next((dist/"assets").glob("index-*.js"))
         with f.client.open(f"http://127.0.0.1:{f.host}/s/vite/assets/{asset.name}",timeout=8) as response:
             self.assertEqual(response.read(),asset.read_bytes())
+        # A missing icon can silently return the SPA's HTML with status 200.
+        icons = {"favicon.ico": "image/x-icon", "favicon.png": "image/png",
+                 "apple-touch-icon.png": "image/png", "site.webmanifest": "application/manifest+json",
+                 "icon-192.png": "image/png", "icon-512.png": "image/png"}
+        for origin in (f.base, f"http://127.0.0.1:{f.host}/s/vite"):
+            for name, mime in icons.items():
+                with self.subTest(origin=origin, icon=name):
+                    with urllib.request.urlopen(f"{origin}/{name}", timeout=8) as response:
+                        self.assertEqual(response.headers.get_content_type(), mime)
+                        self.assertEqual(response.read(), (dist / name).read_bytes())
 
     def test_external_route_ownership(self):
         f = self.fixture
