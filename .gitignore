@@ -10,3 +10,13 @@
 /plugins/*/plugin.wasm
 __pycache__/
 .DS_Store
+
+# Local credentials, server state and repository backups
+.env
+.env.*
+!.env.example
+secrets/
+*.p12
+*.pfx
+*.phkey
+*.bundle

@@ -1,0 +1,26 @@
+name: Improvement request
+description: Explain a deployment or daily task Pinghub could handle better.
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Keep customer data and credentials private. Please use the [security policy](https://github.com/phzyxyz/pinghub/security/policy) for suspected vulnerabilities.
+  - type: textarea
+    id: task
+    attributes:
+      label: What are you trying to do?
+      description: Describe the deployment and which step is difficult today.
+    validations:
+      required: true
+  - type: textarea
+    id: outcome
+    attributes:
+      label: What would a good result look like?
+      description: Include any constraints on resource use, downtime or compatibility.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Current workaround
+      description: What have you tried and where does it fall short?

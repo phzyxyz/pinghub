@@ -1,0 +1,34 @@
+name: Bug report
+description: Report a reproducible problem in Pinghub or its documentation.
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Reports here are public. For a suspected vulnerability, use the [security policy](https://github.com/phzyxyz/pinghub/security/policy).
+        Remove credentials, private hostnames and customer data. Never paste a full configuration or startup log.
+  - type: input
+    id: build
+    attributes:
+      label: Version or commit
+      description: Use pinghubd --version or give the documentation URL.
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Environment
+      description: Include the OS, CPU architecture, installation method and browser if relevant.
+  - type: textarea
+    id: steps
+    attributes:
+      label: How can we reproduce this?
+      description: Give the shortest sequence that shows the issue using sample data.
+    validations:
+      required: true
+  - type: textarea
+    id: outcome
+    attributes:
+      label: Expected and actual behavior
+      description: What did you expect and what happened instead?
+    validations:
+      required: true

@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Report a security concern privately
+    url: https://github.com/phzyxyz/pinghub/security/policy
+    about: Read the reporting instructions before sharing details.
+  - name: Setup and troubleshooting guides
+    url: https://pinghub.phzyx.xyz/tutorials/
+    about: Find examples for proxying, deploying and diagnosing services.

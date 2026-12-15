@@ -38,7 +38,8 @@ for name in binaries:
     files[name] = exe.read_bytes()
 # Only ship reviewed files. A publisher's working directory may also contain keys.
 for name in (
-    "README.md", "CHANGELOG.md", "config.server.yaml", "scripts/publish.py",
+    "README.md", "CHANGELOG.md", "CONTRIBUTING.md", "SECURITY.md", "docs/runtime.md",
+    "config.server.yaml", "scripts/publish.py",
     "docs/first-use.md", "docs/docker-release.md", "docs/operations.md", "docs/cicd-switch.md", "docs/docker-discovery.md",
     "docs/deployment-plan.md", "docs/deployment-validation.md", "docs/stabilization.md",
     "docs/stabilization-validation.md", "docs/stabilization-performance.json", "docs/plugins.md",
