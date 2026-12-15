@@ -1,0 +1,118 @@
+name: Pinghub checks
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  native:
+    name: ${{ matrix.os }} / ${{ github.event_name == 'workflow_dispatch' && 'release rehearsal' || 'checks' }}
+    # Routine runs use Linux. A manual run tests unsigned packages on all three hosts.
+    strategy:
+      fail-fast: false
+      matrix:
+        os: ${{ fromJSON(github.event_name == 'workflow_dispatch' && '["ubuntu-24.04","macos-15","windows-2025"]' || '["ubuntu-24.04"]') }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    env:
+      RUSTUP_TOOLCHAIN: '1.97.1'
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_BUILD_JOBS: '2'
+      PINGHUB_BUILD_ID: ${{ github.sha }}
+      PYTHONUTF8: '1'
+      PROFILE: ${{ github.event_name == 'workflow_dispatch' && 'release' || 'dev' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '26.15.0'
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.14'
+
+      - name: Build the embedded dashboard
+        working-directory: ui
+        run: |
+          npm ci --no-audit --no-fund
+          node node_modules/typescript/bin/tsc --noEmit
+          npm run build
+          python ../scripts/check-console-size.py
+
+      - name: Prepare Rust and WebAssembly
+        run: |
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --target wasm32-unknown-unknown --no-self-update
+          rustc --version
+          cmake --version
+
+      - name: Cache locked crate downloads
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cargo/registry/cache
+          key: crates-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}
+
+      - name: Verify notices and source inventories
+        run: |
+          cargo fetch --locked
+          python scripts/lab-licenses.py
+          python scripts/lab-image-licenses.py
+
+      - name: Enforce the workspace license policy
+        if: runner.os == 'Linux'
+        run: |
+          tool=cargo-deny-0.20.2-x86_64-unknown-linux-musl
+          curl -fsSL --retry 3 "https://github.com/EmbarkStudios/cargo-deny/releases/download/0.20.2/$tool.tar.gz" -o "$RUNNER_TEMP/deny.tar.gz"
+          echo "9f12ed4c49936e09b48bf862b595cde2fe64fcbd9d74dfacac6131ca824c8d5f  $RUNNER_TEMP/deny.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/deny.tar.gz" -C "$RUNNER_TEMP" "$tool/cargo-deny"
+          "$RUNNER_TEMP/$tool/cargo-deny" --workspace --locked check licenses
+
+      - name: Build daemon, CLI and plugin tool
+        run: cargo build --locked --profile "$PROFILE" -p pinghubd -p pinghub-plugin
+
+      - name: Test the Rust workspace
+        run: cargo test --locked --workspace --profile "$PROFILE" --no-fail-fast -- --test-threads=2
+
+      - name: Install the locked Chromium headless shell
+        if: runner.os == 'Linux'
+        run: node ui/node_modules/playwright/cli.js install --with-deps --only-shell chromium
+
+      - name: Exercise disposable servers and WebAssembly plugins
+        env:
+          PINGHUB_BIN: ${{ github.workspace }}/target/${{ env.PROFILE == 'dev' && 'debug' || 'release' }}/pinghubd${{ runner.os == 'Windows' && '.exe' || '' }}
+          PINGHUB_TEST_WASM: '1'
+          PINGHUB_TEST_PLUGIN_UI: ${{ runner.os == 'Linux' && '1' || '' }}
+          PINGHUB_FIRST_USE_BROWSER: ${{ runner.os == 'Linux' && '1' || '' }}
+        run: |
+          python scripts/lab-reliability.py
+          python scripts/lab-first-use.py
+          python scripts/lab-security.py
+          python scripts/lab-plugins.py
+
+      - name: Check the live dashboard and proxy in Chromium
+        if: runner.os == 'Linux'
+        env:
+          PINGHUB_BIN: ${{ github.workspace }}/target/${{ env.PROFILE == 'dev' && 'debug' || 'release' }}/pinghubd
+        run: python scripts/lab-browser.py chromium e2e
+
+      - name: Rehearse an unsigned native package on this runner
+        if: github.event_name == 'workflow_dispatch'
+        run: python scripts/package-release.py "$RUNNER_TEMP/pinghub-package"
