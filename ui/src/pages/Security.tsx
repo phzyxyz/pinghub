@@ -190,7 +190,11 @@ export function Setup({ initial, onIn }: { initial: Session; onIn: OnIn }) {
         onIn(await api.session());
         return;
       }
-      const setup = { user: fields.get("user"), token: fields.get("token") };
+      const token = String(fields.get("token") ?? "").trim();
+      if (!/^[0-9a-f]{64}$/.test(token)) {
+        throw new Error("Paste the 64-character setup code from Pinghub’s startup output. Six-digit codes are for sign-in or authenticator verification.");
+      }
+      const setup = { user: fields.get("user"), token };
       if (factor && !qr) {
         setQR(await submit<QR>({ ...setup, enroll: true }, "/api/setup"));
         return;
@@ -222,10 +226,17 @@ export function Setup({ initial, onIn }: { initial: Session; onIn: OnIn }) {
             <div hidden={!!qr}>
               {fresh ? (
                 <>
-                  <p className="sub">Use the private setup code from the server’s startup output.</p>
+                  <p className="sub">Create a Pinghub account with a new password. Your server login stays separate.</p>
+                  <details className="setup-help">
+                    <summary>Where do I find the setup code?</summary>
+                    <p>Copy the 64 characters after <code>setup code</code> in the latest Pinghub startup output. An email or authenticator code won’t work here.</p>
+                    <p>For a systemd service named pinghub, run this on the server in a private terminal:</p>
+                    <code>sudo journalctl -b -u pinghub -o cat | grep 'setup code' | tail -1</code>
+                    <p>For Docker, open the container logs. Restarting Pinghub replaces an unused code. If someone else manages this server, ask them to complete setup.</p>
+                  </details>
                   <label>
                     Setup code
-                    <input name="token" type="password" autoComplete="off" required />
+                    <input name="token" type="password" placeholder="64-character server setup code" autoComplete="off" required />
                   </label>
                   <label>
                     Username

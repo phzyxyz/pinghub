@@ -256,3 +256,18 @@
     min-width: 0;
   }
 }
+
+.setup-help {
+  margin-block: 8px 16px;
+  color: var(--muted);
+  font-size: 0.9rem;
+  line-height: 1.5;
+}
+.setup-help summary {
+  color: var(--ink);
+  cursor: pointer;
+}
+.setup-help code {
+  overflow-wrap: anywhere;
+  user-select: text;
+}
