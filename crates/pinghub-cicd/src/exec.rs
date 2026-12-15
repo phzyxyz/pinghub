@@ -524,15 +524,63 @@ fn shell_flag() -> &'static str {
     }
 }
 
+#[cfg(unix)]
+fn job_group(pid: u32) -> Option<libc::pid_t> {
+    libc::pid_t::try_from(pid).ok().filter(|&id| id > 1)
+}
+
 pub(crate) fn kill_tree(pid: u32) {
     #[cfg(unix)]
     {
-        let _ = std::process::Command::new("kill").args(["-KILL", &format!("-{pid}")]).status();
-        let _ = std::process::Command::new("kill").args(["-KILL", &pid.to_string()]).status();
+        let Some(id) = job_group(pid) else { return };
+        // run_process creates a fresh group led by this child. Never pass a
+        // negative PID through a command-line option parser. Only signal a
+        // group while the registered child is still its leader.
+        // SAFETY: both calls take numeric IDs and do not access Rust memory.
+        unsafe {
+            if libc::getpgid(id) == id && libc::getpgrp() != id {
+                libc::killpg(id, libc::SIGKILL);
+            }
+        }
     }
     #[cfg(windows)]
     {
         let _ = std::process::Command::new("taskkill").args(["/F", "/T", "/PID", &pid.to_string()]).status();
+    }
+}
+
+#[cfg(all(test, unix))]
+mod process_tests {
+    use super::{job_group, kill_tree};
+    use std::os::unix::process::CommandExt;
+    use tokio::process::Command;
+    use tokio::time::{timeout, Duration};
+
+    #[test]
+    fn group_ids_keep_all_digits_and_exclude_reserved_values() {
+        for invalid in [0, 1, i32::MAX as u32 + 1, u32::MAX] {
+            assert_eq!(job_group(invalid), None);
+        }
+        for pid in [2, 101, 12_345, i32::MAX as u32] {
+            assert_eq!(job_group(pid), Some(pid as libc::pid_t));
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelling_one_job_leaves_another_group_running() {
+        let spawn = || {
+            let mut cmd = Command::new("sleep");
+            cmd.arg("15").kill_on_drop(true);
+            cmd.as_std_mut().process_group(0);
+            cmd.spawn().unwrap()
+        };
+        let mut job = spawn();
+        let mut other = spawn();
+        kill_tree(job.id().unwrap());
+        let outcome = timeout(Duration::from_secs(3), job.wait()).await.unwrap().unwrap();
+        assert!(!outcome.success());
+        assert!(other.try_wait().unwrap().is_none());
+        other.kill().await.unwrap();
     }
 }
 

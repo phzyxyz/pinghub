@@ -28,7 +28,7 @@ cargo test --workspace --locked
 
 On Windows you can use `py -3` in place of `python3`. For a local run, start
 `target/debug/pinghubd` (or `pinghubd.exe`) by absolute path with `--demo` from an empty temporary folder.
-Use the [demo walkthrough](README.md#try-it-on-your-computer). Keep this instance separate from any real configuration and data directory.
+Use the [demo walkthrough](README.md#start-locally). Keep this instance separate from any real configuration and data directory.
 Do not share its startup code, account data, private keys or logs.
 
 ## Match the checks to the change
