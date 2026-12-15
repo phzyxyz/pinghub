@@ -1,5 +1,12 @@
 # Release notes
 
+## 0.1.1
+
+- The dashboard now includes PNG and multi-size ICO favicons, an Apple touch icon and a web app manifest. All icons are embedded and work without an internet connection.
+- The dashboard and static hosting now serve icon and manifest files with the correct media types. Browsers requesting `/favicon.ico` receive the icon instead of the dashboard HTML.
+
+The configuration format is unchanged. Keep the existing data directory and start the new binary with the same configuration. Confirm the running version after restarting and refresh any open dashboard tabs. See [upgrade and recovery](docs/operations.md#stabilization-and-recovery).
+
 ## 0.1.0
 
 Pinghub’s first release targets single-host installations. Start on a local machine and review the management access and backup instructions before connecting existing workloads.
