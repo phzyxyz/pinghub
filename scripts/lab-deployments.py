@@ -401,33 +401,21 @@ class DeploymentTest(unittest.TestCase):
         self.deploy("valkey", "8.1-alpine", operation, start=True)
 
     def test_qdrant(self):
-        def operation(_engine, cid, job):
-            networks = json.loads(subprocess.check_output(
-                [ENGINE, "inspect", "--format", "{{json .NetworkSettings.Networks}}", cid], text=True, timeout=12))
-            address = next(iter(networks.values()))["IPAddress"]
-            keys = dict(line.split("=", 1) for line in (job / "credentials.env").read_text().splitlines())
-            key = keys["QDRANT_API_KEY"].strip("'")
-            client = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-
+        def operation(_engine, cid, _job):
             def qdrant(method, suffix, payload):
-                if ENGINE == "podman":
-                    # A rootless network has no host-routable bridge. Probe
-                    # from inside the private service without publishing a port.
-                    script = r"""exec 3<>/dev/tcp/127.0.0.1/6333 || exit 1
+                # Desktop Docker and rootless engines may have no host route
+                # to the bridge. Verify real operations inside the container.
+                script = r"""exec 3<>/dev/tcp/127.0.0.1/6333 || exit 1
 printf '%s %s HTTP/1.1\r\nHost: localhost\r\napi-key: %s\r\nContent-Type: application/json\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s' "$1" "$2" "$QDRANT__SERVICE__API_KEY" "${#3}" "$3" >&3
 cat <&3"""
-                    raw = subprocess.check_output([ENGINE, "exec", cid, "bash", "-c", script, "probe",
-                                                   method, suffix, json.dumps(payload)], timeout=12)
-                    class Reply:
-                        def makefile(self, _mode):
-                            return io.BytesIO(raw)
-                    with http.client.HTTPResponse(Reply()) as response:
-                        response.begin()
-                        self.assertEqual(response.status, 200)
-                        return json.load(response)
-                req = urllib.request.Request(f"http://{address}:6333{suffix}", method=method,
-                    headers={"api-key": key, "Content-Type": "application/json"}, data=json.dumps(payload).encode())
-                with client.open(req, timeout=8) as response:
+                raw = subprocess.check_output([ENGINE, "exec", cid, "bash", "-c", script, "probe",
+                                               method, suffix, json.dumps(payload)], timeout=12)
+                class Reply:
+                    def makefile(self, _mode):
+                        return io.BytesIO(raw)
+                with http.client.HTTPResponse(Reply()) as response:
+                    response.begin()
+                    self.assertEqual(response.status, 200)
                     return json.load(response)
 
             qdrant("PUT", "/collections/lab", {"vectors": {"size": 2, "distance": "Cosine"}})
