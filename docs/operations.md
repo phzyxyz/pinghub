@@ -394,8 +394,9 @@ script checks registry archives against the lockfile and includes the
 [third-party notices and corresponding source](../THIRD_PARTY.md). It
 also bundles a manifest, the operator guides, the CI publishing helper and
 the unsigned Hostinger reference files. It checks the extracted binaries
-and runs the offline monitor fixture. Use `--signing-key` with a
-release-controlled signing key for distribution. The script never publishes.
+and runs the offline monitor fixture. The packager writes an unsigned receipt.
+Transfer the reviewed build to the signing machine and follow the
+[signature and verification procedure](releases.md). The scripts never publish.
 
 For a standalone notice directory, run
 `python3 scripts/release_notices.py OUTPUT` with an empty destination.

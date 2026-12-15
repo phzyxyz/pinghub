@@ -76,6 +76,10 @@ jobs:
           python scripts/lab-licenses.py
           python scripts/lab-image-licenses.py
 
+      - name: Verify release signature handling with disposable keys
+        if: runner.os == 'Linux'
+        run: python scripts/lab-signatures.py
+
       - name: Check locked dependencies for security advisories
         if: runner.os == 'Linux'
         run: |

@@ -1,15 +1,14 @@
 # Pinghub Docker release
 
 Each release tar contains one Linux image and its corresponding Debian
-sources. Keep the outer tar intact when sharing it. To run an existing
+sources. Keep the outer tar, checksum and signature together when sharing it. To run an existing
 release you only need Docker and the image inside it.
 
 ## Verify and load
 
-1. Verify the outer tar against its trusted release checksum. On Linux,
-   run `sha256sum -c <archive>.sha256` in the download folder. On macOS,
-   use `shasum -a 256 -c <archive>.sha256`. A checksum alone cannot
-   authenticate the publisher.
+1. [Verify the signed receipt and outer tar](releases.md) before extracting.
+   Get the public key and verifier from trusted source. The included copies
+   are for reference after verification.
 2. Extract the outer archive with `tar -xf <archive>`, enter the extracted
    directory and verify `SHA256SUMS` with the same checksum tool.
 3. Run `docker image load --input image.tar`. The image was saved by ID.
@@ -63,7 +62,8 @@ APT source indexes. Missing versions or mismatched source checksums stop
 packaging. Rebuild from an updated, reviewed base if a required version has
 left the mirrors. Never substitute a newer source version for an older binary.
 
-Distribute the complete tar and checksum together. For registry delivery,
+Sign the verified outer receipt on the signing host. Distribute the complete
+tar, checksum and detached signature together. For registry delivery,
 make the matching bundle available from your release service at no extra
 charge, link it alongside the exact platform digest and keep it available
 for as long as the image is distributed. Repeat for each architecture.

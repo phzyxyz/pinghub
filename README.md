@@ -10,7 +10,7 @@ Keep your current pipeline, or use the built-in runner when you need it.
 
 ## Try it on your computer
 
-Have a verified native build on your PATH? Run `pinghubd --demo` in a new, empty directory.
+With a [verified native build](docs/releases.md) on your PATH, run `pinghubd --demo` in a new, empty directory.
 The native demo uses ports 3000, 8080, 8443, 9080 and 9081 and saves its state under that working directory.
 For a source checkout with Docker Compose, run this from the repository root.
 

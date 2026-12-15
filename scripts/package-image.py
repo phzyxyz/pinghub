@@ -8,6 +8,9 @@ import shutil
 import subprocess
 import tarfile
 import tempfile
+import tomllib
+
+from release_signature import stem as release_stem, write_receipt
 
 ROOT = Path(__file__).resolve().parent.parent
 # No mounts or Docker socket. Only the disposable Debian helper uses the network.
@@ -128,19 +131,20 @@ def build(image, output):
     rev = labels.get("org.opencontainers.image.revision", "")
     if not re.fullmatch("[a-f0-9]{40}", rev) or info["Os"] != "linux":
         raise ValueError("Build the Linux release with a full PINGHUB_BUILD_ID")
+    version = tomllib.loads(capture("git", "show", f"{rev}:Cargo.toml"))["workspace"]["package"]["version"]
     arch = info["Architecture"]
     platform = "linux/" + arch
     run = ["docker", "run", "--rm", "--network=none", "--read-only", "--platform", platform]
     for binary in ("pinghubd", "pinghubctl", "pinghub-plugin"):
-        if rev not in capture(*run, "--entrypoint", binary, image_id, "--version"):
+        if capture(*run, "--entrypoint", binary, image_id, "--version").strip() != f"{binary} {version} ({rev})":
             raise ValueError(f"Image revision mismatch in {binary}")
     packages = inventory(capture(*run, "--entrypoint", "sh", image_id, "-ec", INVENTORY))
     required = {(r["source"], r["sourceVersion"]) for r in packages}
-    stem = f"pinghub-{rev[:12]}-linux-{arch}-docker"
+    stem = release_stem(version, rev, f"linux-{arch}-docker")
     output.mkdir(parents=True, exist_ok=True)
     dest = output / (stem + ".tar")
     receipt = dest.with_suffix(".tar.sha256")
-    if dest.exists() or receipt.exists():
+    if any(p.exists() or p.is_symlink() for p in (dest, receipt, Path(str(receipt) + ".sig"))):
         raise FileExistsError(dest)
     with tempfile.TemporaryDirectory(dir=output) as tmp:
         work = Path(tmp)
@@ -149,7 +153,8 @@ def build(image, output):
         for path in ("LICENSE", "NOTICE", "THIRD_PARTY.md", "TRADEMARKS.md", "deploy/Dockerfile",
                      "deploy/entrypoint.sh", "deploy/config.yaml", "deploy/config.demo.yaml",
                      "licenses/MPL-2.0.txt", "licenses/alloc-stdlib-0.2.4.txt", "licenses/valuable-0.1.1.txt",
-                     "scripts/release_notices.py", "scripts/package-image.py", "docs/docker-release.md"):
+                     "scripts/release_notices.py", "scripts/package-image.py", "docs/docker-release.md",
+                     "scripts/release_signature.py", "docs/releases.md", "release/pinghub-release.pub"):
             (root / path).parent.mkdir(exist_ok=True)
             (root / path).write_bytes(subprocess.check_output(["git", "show", f"{rev}:{path}"], cwd=ROOT))
         (root / "README.md").write_bytes((root / "docs/docker-release.md").read_bytes())
@@ -171,7 +176,7 @@ def build(image, output):
             if (data["architecture"] != arch or data["rootfs"]["diff_ids"] != info["RootFS"]["Layers"]
                     or data["config"]["Labels"] != labels):
                 raise ValueError("Saved image does not match the inventory")
-        report = dict(revision=rev, platform=platform, imageId=image_id,
+        report = dict(version=version, revision=rev, platform=platform, imageId=image_id,
                       configDigest="sha256:" + hashlib.sha256(config).hexdigest(),
                       imageSha256=sha(saved), packages=packages, sources=sources)
         (root / "inventory.json").write_text(json.dumps(report, indent=2, sort_keys=True) + "\n")
@@ -181,11 +186,9 @@ def build(image, output):
         pending = work / dest.name
         with tarfile.open(pending, "w") as tar:
             tar.add(root, arcname=stem)
-        digest = sha(pending)
         pending.rename(dest)
-        receipt.write_bytes(f"{digest}  {dest.name}\n".encode())
         print(f"Verified {len(list((root / 'sources').iterdir()))} source files for {platform}")
-        print(receipt.read_text().strip())
+        print(write_receipt(dest))
 
 
 if __name__ == "__main__":

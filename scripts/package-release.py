@@ -11,13 +11,15 @@ import re
 import subprocess
 import tarfile
 import tempfile
+import tomllib
+
+from release_signature import stem as release_stem, write_receipt
 
 from release_notices import collect
 
 root = Path(__file__).resolve().parent.parent
 parser = argparse.ArgumentParser()
 parser.add_argument("out", type=Path)
-parser.add_argument("--signing-key", type=Path)
 args = parser.parse_args()
 revision = os.environ["PINGHUB_BUILD_ID"]
 if not re.fullmatch("[a-f0-9]{40}", revision):
@@ -25,20 +27,26 @@ if not re.fullmatch("[a-f0-9]{40}", revision):
 target = Path(os.environ.get("CARGO_TARGET_DIR", root / "target")) / "release"
 args.out.mkdir(exist_ok=True, parents=True)
 machine = platform.system().lower() + "-" + platform.machine().lower()
-stem = "pinghub-" + revision[:12] + "-" + machine
+version = tomllib.loads((root / "Cargo.toml").read_text())["workspace"]["package"]["version"]
+stem = release_stem(version, revision, machine)
 out = args.out / (stem + ".tar.gz")
+for suffix_path in (".sha256", ".sha256.sig"):
+    sibling = Path(str(out) + suffix_path)
+    if sibling.exists() or sibling.is_symlink():
+        raise FileExistsError(sibling)
 files = {}
 suffix = ".exe" if os.name == "nt" else ""
 binaries = [name + suffix for name in ("pinghubd", "pinghubctl", "pinghub-plugin")]
 for name in binaries:
     exe = target / name
     info = subprocess.check_output([str(exe), "--version"], text=True)
-    if revision not in info:
+    if info.strip() != f"{exe.stem} {version} ({revision})":
         raise SystemExit("Build identifier mismatch in " + name)
     files[name] = exe.read_bytes()
 # Only ship reviewed files. A publisher's working directory may also contain keys.
 for name in (
     "README.md", "CHANGELOG.md", "CONTRIBUTING.md", "SECURITY.md", "docs/runtime.md",
+    "docs/releases.md", "release/pinghub-release.pub", "scripts/release_signature.py",
     "config.server.yaml", "scripts/publish.py",
     "docs/first-use.md", "docs/docker-release.md", "docs/operations.md", "docs/cicd-switch.md", "docs/docker-discovery.md",
     "docs/deployment-plan.md", "docs/deployment-validation.md", "docs/stabilization.md",
@@ -51,7 +59,7 @@ files.update(collect())
 
 def sha(data):
     return hashlib.sha256(data).hexdigest()
-metadata = {"revision": revision, "platform": machine, "rustc": subprocess.check_output(["rustc", "-V"], text=True).strip(),
+metadata = {"version": version, "revision": revision, "platform": machine, "rustc": subprocess.check_output(["rustc", "-V"], text=True).strip(),
             "inputs": {name: sha((root / name).read_bytes()) for name in ["Cargo.lock", "ui/package-lock.json"]},
             "files": {name: sha(data) for name, data in files.items()}}
 files["manifest.json"] = json.dumps(metadata, sort_keys=True, indent=2).encode()
@@ -61,12 +69,6 @@ with out.open("xb") as dest, gzip.GzipFile(fileobj=dest, mode="wb", mtime=0) as 
         info.size = len(data)
         info.mode = 0o755 if name in binaries else 0o644
         archive.addfile(info, io.BytesIO(data))
-receipt = Path(str(out) + ".sha256")
-# Write identical LF-terminated bytes on every host before optional signing.
-# Some Unix checksum readers treat a Windows CR as part of the filename.
-receipt.write_bytes((sha(out.read_bytes()) + "  " + out.name + "\n").encode("utf-8"))
-if args.signing_key:
-    subprocess.run(["openssl", "dgst", "-sha256", "-sign", str(args.signing_key), "-out", str(receipt) + ".sig", str(receipt)], check=True)
 with tempfile.TemporaryDirectory() as tmp, tarfile.open(out) as archive:
     archive.extractall(tmp, filter="data")
     for name, expected in metadata["files"].items():
@@ -77,4 +79,4 @@ with tempfile.TemporaryDirectory() as tmp, tarfile.open(out) as archive:
     # Exercise the documented offline example using only the extracted files.
     subprocess.run([str(Path(tmp) / stem / ("pinghub-plugin" + suffix)), "test", "plugins/hostinger"],
                    cwd=Path(tmp) / stem, check=True)
-print(receipt.read_text().strip())
+print(write_receipt(out))

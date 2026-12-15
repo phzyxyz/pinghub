@@ -25,6 +25,8 @@ Tag pushes and schedules do not start jobs.
    the source inventory rules. Ubuntu also enforces [the license policy](../deny.toml).
    It checks the Rust and dashboard lockfiles with cargo-audit and npm audit.
    Review maintenance warnings separately from vulnerability matches.
+   Linux also checks signed native and Docker fixtures using a disposable
+   OpenSSL key. The release signer and its private key stay off runners.
 3. The native daemon, CLI and plugin tool build with the checked-out commit ID.
    The workspace and disposable-server tests cover routing, recovery, first use,
    account security and plugins, including a WebAssembly fixture.
