@@ -2,6 +2,7 @@
 import base64
 import contextlib
 import importlib.util
+import http.client
 import json
 import os
 from pathlib import Path
@@ -56,6 +57,37 @@ class Console(unittest.TestCase):
 
     def owner(self):
         return self.call("setup",dict(user="alice",password=self.password,token=self.token))
+
+    def test_metrics_on_private_and_forwarded_consoles(self):
+        def scrape(expected, **headers):
+            with contextlib.closing(http.client.HTTPConnection("127.0.0.1", self.f.admin, timeout=5)) as client:
+                client.request("GET", "/metrics", headers=headers)
+                response = client.getresponse()
+                self.assertEqual(response.status, expected)
+                response.read()
+
+        scrape(401)
+        self.owner()
+        scrape(200, Cookie=self.f.cookie)
+        self.f.stop()
+        self.env["PINGHUB_ADMIN_ORIGIN"] = "https://console.example.org"
+        self.start()
+        self.assertTrue(self.call("session")["secureCookie"])
+        for forwarded in ({}, {"CF-Connecting-IP": "192.0.2.1"}, {"X-Forwarded-For": "127.0.0.1"}):
+            scrape(401, Host="console.example.org", **forwarded)
+        self.f.stop()
+        self.env["PINGHUB_LOCAL_METRICS"] = "1"
+        invalid = subprocess.run([lab.BIN, "--config", str(self.config)], cwd=self.dir,
+                                 env=self.env, timeout=15, capture_output=True)
+        self.assertNotEqual(invalid.returncode, 0)
+        self.assertIn(b"PINGHUB_LOCAL_METRICS", invalid.stderr)
+        del self.env["PINGHUB_ADMIN_ORIGIN"]
+        self.start()
+        scrape(200)
+        self.f.stop()
+        self.env["PINGHUB_CONSOLE_RECOVERY"] = "loopback"
+        self.start()
+        scrape(401)
 
     def test_private_setup_and_restart(self):
         self.assertTrue(self.call("session")["setup"])

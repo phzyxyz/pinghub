@@ -24,6 +24,22 @@ When the inventory is populated, choose **New deployment** first. A Compose expo
 
 ## Management access
 
+### Use YAML without a browser
+
+Run `pinghubd --config /path/to/config.yaml` and restart after editing the file. Routes start independently of owner enrollment. The daemon always binds the management listener. Keep it on loopback even when you never open the UI. The CLI uses that same listener for migrations and plugins. Changing the port does not turn off the listener.
+
+### Remote administration
+
+SSH forwarding works without any third-party account. For an HTTPS gateway, keep the origin private, preserve Host and set `PINGHUB_ADMIN_ORIGIN` to the exact HTTPS origin before starting the daemon. The setting enables Secure cookies and binds passkeys to that origin. The gateway must terminate TLS. Keep the first setup code private and enroll an authenticator before inviting other administrators.
+
+Apply client IP restrictions and rate limits at the gateway. Pinghub identifies dashboard peers by the socket address. A shared gateway can cause several users to share a lockout. Application `trustedProxies` settings do not change admin trust. Do not add the gateway IP to an allowlist expecting it to identify an individual user.
+
+Cloudflare Access is optional. If used, scope it to the management hostname, allow only intended identities and verify the Access token at the connector. Keep a separate SSH recovery path. Stop forwarding before using loopback recovery.
+
+### Prometheus access
+
+Starting with 0.1.2, GET `/metrics` requires an authenticated administrator by default, including on loopback. For a local collector on a dedicated loopback console with no forwarding, set `PINGHUB_LOCAL_METRICS=1` and restart. This grants every local process read access to metrics. Remove the setting before adding any tunnel or proxy. The daemon rejects this opt-in with an external origin, Secure cookie mode or a non-loopback bind. Recovery mode suspends anonymous scraping. Block the metrics path at the gateway as well.
+
 ### First launch
 
 Keep the admin listener on loopback. For remote administration use a private tunnel such as `ssh -N -L 19080:127.0.0.1:9080 user@host` and open `http://127.0.0.1:19080`. An administrator can run code with the daemon's privileges. Use a dedicated OS account. Never give an untrusted project or runner read access to the daemon's files. Environment filtering is not process isolation.
@@ -60,7 +76,7 @@ To generate a key on Unix in a private directory use `(umask 077 && python3 -c '
 
 The dashboard limits sessions to 30 minutes idle and 12 hours total. Passive polling does not refresh idle time. After five minutes confirm identity before the next protected non-read request, including POST previews. API clients receiving HTTP 428 with `reauth: true` should POST credentials to `/api/reauth`, retain the new cookie and retry once. A missing revision also uses HTTP 428 without that flag. Do not retry writes on uncertain network outcomes. A fresh CLI login accepts the current single-use code from `PINGHUB_ADMIN_CODE`. Remove it from your environment immediately afterwards.
 
-The restricted viewer receives no proxy configuration, workload logs or per-service addresses. Its security page shows only its own sessions and login events. Independently authenticated webhooks and publisher endpoints retain their own authorization. Local Prometheus access on loopback is separate. Review [session management](https://cheatsheetseries.owasp.org/cheatsheets/Session_Management_Cheat_Sheet.html) when exposing an admin frontend.
+The restricted viewer receives no proxy configuration, workload logs or per-service addresses. Its security page shows only its own sessions and login events. Independently authenticated webhooks and publisher endpoints retain their own authorization. See [Prometheus access](#prometheus-access) for local collectors. Review [session management](https://cheatsheetseries.owasp.org/cheatsheets/Session_Management_Cheat_Sheet.html) when exposing an admin frontend.
 
 ## Dashboard protection
 

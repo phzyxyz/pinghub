@@ -65,6 +65,7 @@ pub(super) struct Settings {
     viewer_factor: Option<String>,
     viewer: Option<String>,
     secure: bool,
+    local_metrics: bool,
     bootstrap: Option<String>,
     dir: PathBuf,
     store: ArcSwap<Store>,
@@ -213,7 +214,7 @@ pub(super) async fn require_session(
 ) -> Response {
     let path = request.uri().path();
     // Dedicated automation endpoints have their own authentication.
-    if cicd::is_public(path) || (path == "/metrics" && is_loopback(&state)) {
+    if cicd::is_public(path) {
         return next.run(request).await;
     }
     let peer = request
@@ -229,6 +230,15 @@ pub(super) async fn require_session(
             Json(msg("Dashboard access is restricted to approved networks.")),
         )
             .into_response();
+    }
+    // A reverse proxy on this machine also connects from loopback. Never
+    // infer permission to scrape from the configured bind address alone.
+    if path == "/metrics"
+        && state.security.local_metrics
+        && peer.is_some_and(|ip| ip.is_loopback())
+        && !state.security.recovery
+    {
+        return next.run(request).await;
     }
     if !path.starts_with("/api") && path != "/metrics" {
         return next.run(request).await;

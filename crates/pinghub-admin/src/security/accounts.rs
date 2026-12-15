@@ -275,6 +275,14 @@ impl Admin {
             _ => return Err("PINGHUB_ADMIN_SECURE_COOKIE must be 0 or 1".into()),
         } || origin.as_ref().is_some_and(|o| o.scheme() == "https");
 
+        let local_metrics = match std::env::var("PINGHUB_LOCAL_METRICS").as_deref() {
+            Err(std::env::VarError::NotPresent) | Ok("0") => false,
+            Ok("1") if is_loopback(self) && !secure && origin.is_none() => true,
+            Ok("1") => return Err(
+                "PINGHUB_LOCAL_METRICS requires a private loopback console without an external origin or secure cookie mode".into(),
+            ),
+            _ => return Err("PINGHUB_LOCAL_METRICS must be 0 or 1".into()),
+        };
         let dir: PathBuf = self.history.root().join(".console");
         if dir.is_symlink() {
             return Err("Use a private directory for console accounts".into());
@@ -379,6 +387,7 @@ impl Admin {
             viewer_factor,
             viewer,
             secure,
+            local_metrics,
             origin,
             dir,
             bootstrap: db.owner.is_empty().then(fresh_token),

@@ -31,6 +31,10 @@ Stop the demo with Ctrl+C. For Compose, run `docker compose -f deploy/compose.de
 
 Prefer to explore first? [Change the priority of two routes](https://pinghub.phzyx.xyz/tutorials/website-and-api/#priority) and see which one handles a request in your browser.
 
+### Run from YAML
+
+Start with `pinghubd --config /path/to/config.yaml`. You can serve configured routes without opening the dashboard or creating a Cloudflare account. The daemon still starts the management API and UI together. Keep `admin.address` on `127.0.0.1:9080` and protect the startup output. See [private administration](docs/first-use.md#management-access).
+
 ## Start with the job you have
 
 | Goal | Where to start |
