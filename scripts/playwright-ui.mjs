@@ -584,13 +584,21 @@ async function deep(browserType, name) {
     await page.getByRole("button", {name:"New deployment"}).click();
     await page.getByRole("button", {name:/^Create database or cache/}).click();
     await page.locator(".recipe").filter({ has: page.getByText("PostgreSQL", { exact: true }) }).click();
+    const variant = page.getByLabel("PostgreSQL variant", { exact: true });
+    const version = page.getByLabel("Version", { exact: true });
+    if (await version.inputValue() !== "19.0") throw new Error("Unexpected PostgreSQL default");
+    await variant.selectOption("pgvector");
+    await version.selectOption("1.0.0-pg18");
+    await variant.selectOption("postgres");
+    await version.selectOption("18.7");
     await page.getByLabel("Name", { exact: true }).fill("pw-postgres");
     await page.getByRole("button", { name: "Review deployment" }).click();
     await page.getByRole("button", { name: "Prepare Compose" }).click();
     await page.getByRole("button", { name: "Review Compose" }).click();
     const text = await page.locator("pre").innerText();
     await page.screenshot({path:join(shots, name + "-bundle.png")});
-    if (!text.includes("var/lib/postgresql/data") || text.includes("ports:")) throw new Error("Expected persistent private PostgreSQL.");
+    if (!text.includes("data:/var/lib/postgresql") || text.includes("/postgresql/data") ||
+        !text.includes("postgres@sha256:") || text.includes("ports:")) throw new Error("Expected persistent private PostgreSQL.");
   });
 
   await check(name + " resizes the release flows and previews an endpoint without applying", async () => {

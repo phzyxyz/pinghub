@@ -360,7 +360,9 @@ class DeploymentTest(unittest.TestCase):
             )
             value = until(lambda: try_sql(engine, args, "SELECT id FROM durability"), 35)
             self.assertEqual(value, "42")
-        self.deploy("postgres", "17", operation)
+        for version in ("17", "18.7", "19.0"):
+            with self.subTest(version=version):
+                self.deploy("postgres", version, operation)
 
     def test_pgvector(self):
         def operation(engine, _cid, _job):
@@ -368,7 +370,13 @@ class DeploymentTest(unittest.TestCase):
                 "CREATE EXTENSION vector; CREATE TABLE items(v vector(2));"
                 "INSERT INTO items VALUES ('[2,1]'), ('[1,1]'); SELECT v FROM items ORDER BY v <-> '[1,0]' LIMIT 1")
             self.assertEqual(value, "[1,1]")
-        self.deploy("pgvector", "pg17", operation)
+            engine("up", "-d", "--force-recreate", "--no-build")
+            args = ("exec", "-T", "app", "psql", "-Atq", "-U", "pinghub", "-d", "app", "-c")
+            query = "SELECT v FROM items ORDER BY v <-> '[1,0]' LIMIT 1"
+            self.assertEqual(until(lambda: try_sql(engine, args, query), 35), "[1,1]")
+        for version in ("pg17", "1.0.0-pg18", "1.0.0-pg19"):
+            with self.subTest(version=version):
+                self.deploy("pgvector", version, operation)
 
     def test_mysql(self):
         def operation(engine, _cid, _job):
@@ -376,7 +384,9 @@ class DeploymentTest(unittest.TestCase):
                 'export MYSQL_PWD="$MYSQL_PASSWORD"; exec mysql --protocol=TCP -h127.0.0.1 -u pinghub -NB app -e "$1"', "mysql",
                 "CREATE TABLE lab (n int); INSERT INTO lab VALUES (42); SELECT n FROM lab;")
             self.assertEqual(value, "42")
-        self.deploy("mysql", "8.4", operation)
+        for version in ("8.4", "9.7.4.1", "26.10.0.1"):
+            with self.subTest(version=version):
+                self.deploy("mysql", version, operation)
 
     def test_valkey(self):
         def operation(engine, _cid, job):
@@ -398,7 +408,9 @@ class DeploymentTest(unittest.TestCase):
 
             self.assertTrue(until(persisted, 25))
 
-        self.deploy("valkey", "8.1-alpine", operation, start=True)
+        for version in ("8.1-alpine", "9.2.2-alpine"):
+            with self.subTest(version=version):
+                self.deploy("valkey", version, operation, start=True)
 
     def test_qdrant(self):
         def operation(_engine, cid, _job):
@@ -422,7 +434,9 @@ cat <&3"""
             qdrant("PUT", "/collections/lab/points?wait=true", {"points": [{"id": 1, "vector": [1, 0]}]})
             result = qdrant("POST", "/collections/lab/points/query", {"query": [1, 0], "limit": 1})
             self.assertEqual(result["result"]["points"][0]["id"], 1)
-        self.deploy("qdrant", "v1.16.3", operation)
+        for version in ("v1.16.3", "v1.20.4"):
+            with self.subTest(version=version):
+                self.deploy("qdrant", version, operation)
 
 
 def try_sql(engine, args, statement):
