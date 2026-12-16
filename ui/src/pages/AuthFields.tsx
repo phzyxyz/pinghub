@@ -84,6 +84,15 @@ export function CodeInput({ autoFocus = false, label = "Six-digit code" }: {
         }
         sync(field);
       }}
+      onKeyDown={e => {
+        if (e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
+        if (e.key === "Home" || e.key === "End") {
+          e.preventDefault();
+          const position = e.key === "Home" ? 0 : digits.length;
+          e.currentTarget.setSelectionRange(position, position);
+          sync(e.currentTarget);
+        }
+      }}
       onSelect={e => sync(e.currentTarget)} onFocus={e => sync(e.currentTarget)}
       onClick={e => {
         if (!e.detail) return;

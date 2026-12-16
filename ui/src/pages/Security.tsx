@@ -223,7 +223,7 @@ export function Setup({ initial, onIn }: { initial: Session; onIn: OnIn }) {
                   <code>sudo journalctl -b -u pinghub -o cat | grep 'setup code' | tail -1</code>
                   <p>For Docker, open the container logs. Restarting Pinghub replaces an unused code. If someone else manages this server, ask them to complete setup.</p>
                 </details>
-                <SecretField label="Setup code" name="token" placeholder="64-character server setup code" autoComplete="off" />
+                <SecretField label="Setup code" name="token" placeholder="64 characters" autoComplete="off" />
                 <label className="auth-field">
                   Username
                   <input name="user" autoComplete="username" autoCapitalize="none" spellCheck={false} defaultValue="admin" maxLength={48} required />

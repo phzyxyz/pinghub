@@ -225,7 +225,7 @@
   .auth-actions .auth-primary { padding-inline: 12px; }
 }
 @media (max-height: 680px) {
-  .auth-page { padding-block: 12px; }
+  .auth-page { padding-block: 10px; }
   .auth-card, .auth-card.wide { padding-block: 20px; }
   .auth-brand { margin-bottom: 16px; }
   .auth-card h1 { margin-bottom: 18px; }

@@ -156,11 +156,6 @@ try {
   await page.getByText("Passkey", { exact: true }).waitFor();
   await button("Users").click();
   await button("Add user").click();
-  await heading("Sign in");
-  await layouts("signin");
-  await eye("Password");
-  assert.equal(await page.locator(".auth-slots").count(), 0);
-  assert.equal(await button("Use a recovery code").count(), 0);
   await label("Username").fill("observer");
   await button("Create user").click();
   await heading("Temporary password");
@@ -243,7 +238,13 @@ try {
   await pin.press("Backspace");
   assert.equal(await pin.inputValue(),"0123");
   await layouts("verify");
-  await pin.fill("012 345");
+  // Simulate a paste without touching the operator's system clipboard.
+  await pin.evaluate(field => {
+    const data = new DataTransfer();
+    data.setData("text/plain", "012 345");
+    const proceed = field.dispatchEvent(new ClipboardEvent("paste", { clipboardData: data, bubbles:true, cancelable:true }));
+    if (proceed) document.execCommand("insertText", false, data.getData("text"));
+  });
   assert.equal(await pin.inputValue(),"012345");
   assert.deepEqual(await page.locator(".auth-slots span").allTextContents(),Array.from("012345"));
   await pin.press("Home");

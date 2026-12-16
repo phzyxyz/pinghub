@@ -205,6 +205,20 @@ class Console(unittest.TestCase):
         self.call("login", proof, 410)
         self.assertFalse(self.call("session")["authenticated"])
 
+    def test_password_success_does_not_reset_factor_failure_limit(self):
+        self.owner()
+        codes = self.enroll()
+        self.call("logout", {})
+        auth = dict(user="alice", password=self.password, step="password")
+        for _ in range(5):
+            challenge = self.call("login", auth, 202)["challenge"]
+            self.call("login", dict(user="alice", step="verify", code="invalid",
+                                    challenge=challenge), 401)
+        self.call("login", auth, 429)
+        self.call("login", dict(user="alice", step="verify", code=codes[0],
+                                challenge=challenge), 429)
+        self.assertFalse(self.call("session")["authenticated"])
+
     def test_exhausted_recovery_codes_and_password_change(self):
         self.owner()
         codes = self.enroll()

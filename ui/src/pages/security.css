@@ -126,6 +126,7 @@
 }
 .auth-scan details { margin-top: 16px; }
 .auth-scan summary, .setup-help summary {
+  padding: 0;
   cursor: pointer;
   color: var(--copper-2);
   font-size: 14px;
@@ -288,4 +289,17 @@
   .auth-owner .check { margin-top: 14px; }
   .auth-card.owner .auth-primary { margin-top: 18px; }
   .auth-card.wide h1 { margin-bottom: 20px; }
+}
+
+/* Programmatic step announcements should not look like editable fields. */
+.auth-card h1[tabindex="-1"]:focus, .access-secrets h2[tabindex="-1"]:focus { outline: none; }
+.auth-owner .check input { accent-color: var(--copper); }
+@media (min-width: 810px) and (max-height: 465px) {
+  .auth-page { padding-block: 8px; }
+  .auth-card.wide { padding-block: 16px; }
+  .auth-card.wide h1 { margin-bottom: 16px; }
+  .auth-card.wide .auth-brand { margin-bottom: 10px; }
+  .auth-card.wide .access-qr { grid-template-columns: 228px minmax(0, 406px); }
+  .auth-card.wide .access-qr p:not(.error) { margin-bottom: 16px; }
+  .auth-card.wide .auth-actions { margin-top: 24px; }
 }
