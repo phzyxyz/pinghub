@@ -9,6 +9,14 @@ import "./deployments.css";
 const ServiceGroup = lazy(() => import("./ServiceGroup"));
 const DockerDiscovery = lazy(() => import("./DockerDiscovery"));
 type Engine = "docker" | "podman";
+function versionLabel(recipe: string, tag: string) {
+  if (recipe === "pgvector") {
+    const match = /^(?:(.+)-)?pg(\d+)$/.exec(tag);
+    if (match) return `PostgreSQL ${match[2]} + pgvector${match[1] ? " " + match[1] : ""}`;
+  }
+  if (recipe === "mysql") return `${tag} (${tag.startsWith("26.") ? "Innovation" : "LTS"})`;
+  return tag;
+}
 type Recipe = { id: string; title: string; private: boolean; versions: string[]; repository: string; port: number; memory: number; summary: string };
 type Listener = { entry: string[]; tls: boolean; policy: boolean; issuer?: string; resolver?: string; dns?: boolean;
   current?: { issuer: string; status: string; expires: number } };
@@ -351,7 +359,7 @@ function Plan({data, initial, name: initialName, item, done, cancel}: {
           <select value={spec.recipe} onChange={(e) => pick(e.target.value)}>{data.catalog.filter((r) => ["postgres","pgvector"].includes(r.id))
             .map((r) => <option value={r.id} key={r.id}>{r.title}</option>)}</select></label>}
         {recipe.private && <label><span>Version</span><select disabled={!!item?.current} value={spec.version} onChange={(e)=>update({version:e.target.value})}>
-          {recipe.versions.map((v) => <option key={v}>{v}</option>)}</select></label>}
+          {recipe.versions.map((v) => <option key={v} value={v}>{versionLabel(recipe.id, v)}</option>)}</select></label>}
       </div>}
       {external ? <>
         <label><span>Service URL</span><input required value={spec.existing || ""} placeholder="http://127.0.0.1:8000"

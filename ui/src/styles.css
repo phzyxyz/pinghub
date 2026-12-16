@@ -62,13 +62,6 @@ a { color: var(--copper-2); text-underline-offset: 3px; }
   place-items: center;
   padding: 32px;
 }
-.login-card {
-  width: min(440px, 100%);
-  background: var(--panel);
-  border: 1px solid var(--line);
-  border-radius: 10px;
-  padding: 36px 34px 30px;
-}
 .mark { display: flex; align-items: center; gap: 10px; font-size: 13px; color: var(--copper); }
 .gem {
   width: 12px;
@@ -77,7 +70,6 @@ a { color: var(--copper-2); text-underline-offset: 3px; }
   background: linear-gradient(135deg, var(--sky-1), var(--sky-3));
   display: inline-block;
 }
-.login-card h1 { font-weight: 560; font-size: 34px; letter-spacing: -0.03em; margin: 16px 0 6px; }
 .sub { color: var(--muted); margin: 0 0 22px; }
 label { display: block; margin: 14px 0; }
 label span { display: block; color: var(--muted); font-size: 13px; margin-bottom: 6px; }
@@ -809,10 +801,6 @@ summary:focus-visible { outline: 2px solid var(--copper-2); outline-offset: 3px;
   box-shadow: 0 26px 72px rgb(0 0 0 / .22); overflow-wrap: anywhere;
 }
 .ph-dialog::backdrop { background: rgb(5 11 20 / .54); }
-.verify .login { padding: 0; min-height: 0; display: block; }
-.verify .login-card { padding: .5rem; border: none; max-width: 100%; }
-.verify { width: min(25rem, 94vw); }
-.verify > button { margin: .5rem; }
 details.tune { margin: .55rem 0; border: 1px solid var(--line); background: var(--panel-2); padding: 0 .9rem; }
 details.tune summary { cursor: pointer; font-size: .93rem; font-weight: 600; color: var(--ink); padding: .78rem 0; overflow-wrap: anywhere; }
 details.tune[open] { padding-bottom: .7rem; }

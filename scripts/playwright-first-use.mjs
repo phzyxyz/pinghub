@@ -15,10 +15,15 @@ try {
   });
   await page.goto(input.url + "/#/config");
   const login = async (name, password, code = "") => {
-    await page.getByLabel("User",{exact:true}).fill(name);
+    await page.getByLabel("Username",{exact:true}).fill(name);
     await page.getByLabel("Password",{exact:true}).fill(password);
-    await page.getByLabel(/Authenticator code/).fill(code);
-    await page.getByRole("button",{name:"Enter"}).click();
+    assert.equal(await page.locator("[autocomplete=one-time-code]").count(), 0);
+    await page.getByRole("button",{name:"Sign in",exact:true}).click();
+    if (code) {
+      await page.getByLabel("Authenticator code").fill(code);
+      assert.equal(await page.getByRole("button",{name:"Use a recovery code"}).count(),0);
+      await page.getByRole("button",{name:"Verify",exact:true}).click();
+    }
   };
   await login("viewer", input.viewer);
   await page.getByText("Monitor only").waitFor();

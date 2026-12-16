@@ -253,9 +253,17 @@ export interface AccessEvent {
 
 export type Session = {
   user: string; authenticated: boolean; viewer: boolean; mfa: boolean;
-  cicdEnabled: boolean; codeAvailable: boolean; secureCookie: boolean;
+  cicdEnabled: boolean; secureCookie: boolean;
   alerts?: number; setup: boolean; changePassword: boolean; passkeys: boolean; hasPasskey: boolean;
 };
+
+export type LoginChallenge = { authenticated: false; challenge: string; recovery: boolean };
+type LoginProof = { step: "password"; password: string }
+  | { step: "verify"; challenge: string; code: string };
+
+export class ApiError extends Error {
+  constructor(message: string, readonly status: number) { super(message); }
+}
 
 let interacted = false;
 if (typeof window !== "undefined") {
@@ -290,7 +298,7 @@ export async function send<T>(path: string, init?: RequestInit, retried = false)
         item.path ? `${item.path}: ${item.message}` : item.message,
       ).join("\n") ||
       response.statusText;
-    throw new Error(message);
+    throw new ApiError(message, response.status);
   }
   return data as T;
 }
@@ -299,8 +307,14 @@ const matchRevision = (revision: string) => ({ "If-Match": JSON.stringify(revisi
 
 export const api = {
   session: () => send<Session>("/api/session"),
-  login: (user: string, password: string, code = "", renew = false) =>
-    send<Session>(renew ? "/api/reauth" : "/api/login", { method: "POST", body: JSON.stringify({ user, password, code }) }),
+  login: (user: string, proof: LoginProof, renew: boolean) =>
+    send<Session | LoginChallenge>(renew ? "/api/reauth" : "/api/login", {
+      method: "POST", body: JSON.stringify({ user, ...proof }),
+    }),
+  cancelLogin: (user: string, challenge: string, renew: boolean) =>
+    send(renew ? "/api/reauth" : "/api/login", {
+      method: "POST", body: JSON.stringify({ user, step: "cancel", challenge }),
+    }),
   logout: () => send("/api/logout", { method: "POST" }),
   overview: (signal?: AbortSignal) => send<Overview>("/api/overview", { signal }),
   config: () => send<ConfigView>("/api/config"),

@@ -2696,7 +2696,7 @@ checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
 
 [[package]]
 name = "pinghub-acme"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "instant-acme",
@@ -2706,14 +2706,17 @@ dependencies = [
  "rustls-webpki",
  "serde",
  "serde_json",
+ "sha1 0.10.7",
+ "time",
  "tokio",
  "tracing",
  "x509-parser 0.16.0",
+ "yasna",
 ]
 
 [[package]]
 name = "pinghub-admin"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "arc-swap",
  "argon2",
@@ -2755,7 +2758,7 @@ dependencies = [
 
 [[package]]
 name = "pinghub-cicd"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "chrono",
  "libc",
@@ -2770,7 +2773,7 @@ dependencies = [
 
 [[package]]
 name = "pinghub-config"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "arc-swap",
  "base64 0.22.1",
@@ -2789,7 +2792,7 @@ dependencies = [
 
 [[package]]
 name = "pinghub-host"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "axum",
  "bytes",
@@ -2810,7 +2813,7 @@ dependencies = [
 
 [[package]]
 name = "pinghub-match"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "ipnet",
  "regex",
@@ -2819,7 +2822,7 @@ dependencies = [
 
 [[package]]
 name = "pinghub-middleware"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "base64 0.22.1",
  "ipnet",
@@ -2831,7 +2834,7 @@ dependencies = [
 
 [[package]]
 name = "pinghub-observe"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "arc-swap",
  "rcgen",
@@ -2846,7 +2849,7 @@ dependencies = [
 
 [[package]]
 name = "pinghub-plugin"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -2861,7 +2864,7 @@ dependencies = [
 
 [[package]]
 name = "pinghub-proxy"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -2895,7 +2898,7 @@ dependencies = [
 
 [[package]]
 name = "pinghub-supervisor"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "chrono",
  "serde",
@@ -2906,8 +2909,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "pinghub-trust"
+version = "0.1.2"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "libc",
+ "rcgen",
+ "sha2 0.10.9",
+ "x509-parser 0.16.0",
+]
+
+[[package]]
 name = "pinghubd"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -2925,6 +2940,7 @@ dependencies = [
  "pinghub-observe",
  "pinghub-proxy",
  "pinghub-supervisor",
+ "pinghub-trust",
  "pingora",
  "pingora-rustls",
  "rustls-pemfile",

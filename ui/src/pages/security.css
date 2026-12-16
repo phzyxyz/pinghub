@@ -2,41 +2,21 @@
   max-width: 1160px;
   margin-inline: auto;
 }
-.access-setup {
-  min-width: 0;
-  grid-template-columns: minmax(0, 1fr);
-  padding: clamp(12px, 3vw, 36px);
-}
-.access-setup .login-card {
-  width: min(100%, 520px);
-  padding: clamp(16px, 3vw, 32px);
-}
-.access-setup .login-card:has(.access-qr, .access-secrets) {
-  width: min(100%, 780px);
-}
-.access-setup .login-card h1 {
-  font-size: clamp(24px, 3vw, 32px);
-}
-.access-setup .mark,
 .account h2 {
   color: var(--ink);
 }
-.access-setup small,
 .account small {
   color: var(--muted);
   display: block;
 }
-.access-setup label,
 .account label {
   font-weight: 540;
 }
-.access-setup input,
 .account input,
 .account select {
   margin-top: 5px;
   font-weight: 450;
 }
-.access-setup label:has([name="password"]),
 .access-form label:has([name="password"]) {
   margin-bottom: 4px;
 }
@@ -126,47 +106,90 @@
 .access-form small {
   margin-block: 10px;
 }
+/* The same enrollment form also lives inside Account security. */
+.auth-card.wide form, .access-form { container-type: inline-size; }
+.auth-card.wide h1 { margin-bottom: 32px; }
 .access-qr {
   display: grid;
   align-items: center;
-  grid-template-columns: 180px minmax(0, 1fr);
-  gap: 22px;
-  margin-block: 12px;
+  grid-template-columns: 252px minmax(0, 406px);
+  gap: 56px;
+  justify-content: center;
 }
-.access-qr svg {
-  width: 180px;
-  height: 180px;
+.auth-scan { text-align: center; }
+.auth-scan svg {
+  display: block;
+  width: 100%;
+  height: auto;
+  border-radius: 12px;
+  margin-inline: auto;
 }
-.access-qr details {
-  margin: 12px 0;
-}
-.access-qr summary {
+.auth-scan details { margin-top: 16px; }
+.auth-scan summary, .setup-help summary {
+  padding: 0;
   cursor: pointer;
   color: var(--copper-2);
+  font-size: 14px;
+  font-weight: 520;
 }
-.access-qr code,
-.access-list code {
+.auth-scan code {
+  display: block;
+  margin-top: 10px;
   font-family: var(--mono);
   overflow-wrap: anywhere;
+  user-select: all;
 }
+.access-qr h2 { font-size: 19px; margin: 0 0 8px; font-weight: 625; }
+.access-qr p:not(.error) { font-size: 15px; margin: 0 0 26px; max-width: 37ch; }
+.auth-caption { font-size: 14px; color: var(--muted); font-weight: 510; }
+.access-qr .auth-slots { margin: 10px 0 0; }
+.access-qr .auth-slots span { height: 56px; }
+.access-qr .auth-actions { margin-top: 32px; }
+.auth-owner > p { margin: -12px 0 26px; color: var(--muted); }
+.auth-owner .check { display: flex; align-items: center; gap: 10px; margin-top: 22px; color: var(--ink); }
+.auth-owner .check input { width: 17px; height: 17px; margin: 0; }
+.auth-passwords { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr)); column-gap: 16px; }
+.auth-owner small { display: block; color: var(--muted); font-size: 13px; margin-top: 8px; }
+.access-copy { max-width: 806px; margin-inline: auto; }
 .access-list {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(min(100%, 310px), 1fr));
-  gap: 6px;
-  margin: 20px 0;
+  gap: 0 24px;
+  margin: 26px 0;
+  padding: 10px 20px;
+  border: 1px solid var(--line);
+  background: var(--panel-2);
+  border-radius: 10px;
 }
 .access-list code {
-  font-size: 0.88rem;
-  background: var(--panel-2);
-  border: 1px solid var(--line);
-  padding: 10px;
+  font: 14px/1.4 var(--mono);
+  padding: 11px 0;
+  overflow-wrap: anywhere;
   user-select: all;
+  box-shadow: 0 1px var(--line);
 }
-.access-list code:only-child {
-  max-width: 420px;
+.access-list code:last-child, .access-list code:only-child { box-shadow: none; }
+.access-secrets { container-type: inline-size; }
+.access-secrets [role=status]:not(:empty) { display: block; margin-top: 12px; color: var(--muted); }
+@container (min-width: 686px) {
+  .access-list code:nth-last-child(2) { box-shadow: none; }
 }
-.access-secrets {
-  padding-block: 12px;
+@container (max-width: 686px) {
+  .access-qr { grid-template-columns: 210px minmax(0, 1fr); gap: 32px; }
+}
+@container (max-width: 565px) {
+  .access-qr { grid-template-columns: minmax(0, 406px); gap: 24px; }
+  .auth-scan svg { max-width: 214px; }
+  .access-qr p:not(.error) { margin-bottom: 16px; }
+  .access-qr .auth-actions { margin-top: 24px; }
+  .auth-card.wide h1 { margin-bottom: 22px; }
+  .access-list { padding: 5px 10px; }
+  .access-list code { font-size: 12px; }
+  .access-secrets .auth-actions button { padding-inline: 10px; }
+}
+@container (max-width: 342px) {
+  .access-secrets .auth-actions { flex-direction: column-reverse; }
+  .access-secrets .auth-actions button { width: 100%; }
 }
 @media (max-width: 850px) {
   .access-event {
@@ -175,12 +198,8 @@
   }
 }
 @media (max-width: 570px) {
-  .access-qr,
   .access-event {
     grid-template-columns: minmax(0, 1fr);
-  }
-  .access-qr svg {
-    justify-self: center;
   }
   .access-body > nav {
     display: grid;
@@ -255,4 +274,32 @@
     white-space: normal;
     min-width: 0;
   }
+}
+
+.setup-help { color: var(--muted); font-size: 14px; }
+.setup-help:not([open]) { float: right; }
+.setup-help[open] { margin-bottom: 16px; }
+.setup-help code { overflow-wrap: anywhere; user-select: text; }
+@media (max-width: 490px) {
+  .setup-help:not([open]) { float: none; }
+  .auth-owner > p { margin-bottom: 16px; }
+}
+@media (max-height: 680px) {
+  .auth-owner > p { margin: -4px 0 14px; }
+  .auth-owner .check { margin-top: 14px; }
+  .auth-card.owner .auth-primary { margin-top: 18px; }
+  .auth-card.wide h1 { margin-bottom: 20px; }
+}
+
+/* Programmatic step announcements should not look like editable fields. */
+.auth-card h1[tabindex="-1"]:focus, .access-secrets h2[tabindex="-1"]:focus { outline: none; }
+.auth-owner .check input { accent-color: var(--copper); }
+@media (min-width: 810px) and (max-height: 465px) {
+  .auth-page { padding-block: 8px; }
+  .auth-card.wide { padding-block: 16px; }
+  .auth-card.wide h1 { margin-bottom: 16px; }
+  .auth-card.wide .auth-brand { margin-bottom: 10px; }
+  .auth-card.wide .access-qr { grid-template-columns: 228px minmax(0, 406px); }
+  .auth-card.wide .access-qr p:not(.error) { margin-bottom: 16px; }
+  .auth-card.wide .auth-actions { margin-top: 24px; }
 }

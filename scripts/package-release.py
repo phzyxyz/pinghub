@@ -13,6 +13,7 @@ import tarfile
 import tempfile
 import tomllib
 
+import linux_abi
 from release_signature import stem as release_stem, write_receipt
 
 from release_notices import collect
@@ -37,6 +38,14 @@ for suffix_path in (".sha256", ".sha256.sig"):
 files = {}
 suffix = ".exe" if os.name == "nt" else ""
 binaries = [name + suffix for name in ("pinghubd", "pinghubctl", "pinghub-plugin")]
+requirements = {}
+if platform.system() == "Linux":
+    for name in binaries:
+        try:
+            requirements[name] = linux_abi.check_binary(target / name, platform.machine().lower())
+        except (OSError, ValueError, subprocess.CalledProcessError) as exc:
+            raise SystemExit(f"Linux ABI check failed for {name}: {exc}") from exc
+        print(f"{name} requires glibc {requirements[name]}")
 for name in binaries:
     exe = target / name
     info = subprocess.check_output([str(exe), "--version"], text=True)
@@ -46,7 +55,7 @@ for name in binaries:
 # Only ship reviewed files. A publisher's working directory may also contain keys.
 for name in (
     "README.md", "CHANGELOG.md", "CONTRIBUTING.md", "SECURITY.md", "docs/runtime.md",
-    "docs/releases.md", "release/pinghub-release.pub", "scripts/release_signature.py",
+    "docs/releases.md", "docs/local-https.md", "release/pinghub-release.pub", "scripts/release_signature.py",
     "config.server.yaml", "scripts/publish.py",
     "docs/first-use.md", "docs/docker-release.md", "docs/operations.md", "docs/cicd-switch.md", "docs/docker-discovery.md",
     "docs/deployment-plan.md", "docs/deployment-validation.md", "docs/stabilization.md",
@@ -62,6 +71,8 @@ def sha(data):
 metadata = {"version": version, "revision": revision, "platform": machine, "rustc": subprocess.check_output(["rustc", "-V"], text=True).strip(),
             "inputs": {name: sha((root / name).read_bytes()) for name in ["Cargo.lock", "ui/package-lock.json"]},
             "files": {name: sha(data) for name, data in files.items()}}
+if requirements:
+    metadata["linux"] = {"glibcBaseline": linux_abi.dotted(linux_abi.BASELINE), "requiredGlibc": requirements}
 files["manifest.json"] = json.dumps(metadata, sort_keys=True, indent=2).encode()
 with out.open("xb") as dest, gzip.GzipFile(fileobj=dest, mode="wb", mtime=0) as gz, tarfile.open(fileobj=gz, mode="w") as archive:
     for name, data in sorted(files.items()):

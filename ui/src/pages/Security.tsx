@@ -1,9 +1,11 @@
-import { useEffect, useRef, useState, type FormEvent } from "react";
-import { api, send, type Session } from "../api";
+import { useEffect, useState } from "react";
+import { api, send } from "../api";
 import { register, supportsPasskeys } from "../passkeys";
-import "./security.css";
+import {
+  Authenticator, Codes, PasswordFields, readPassword, submit,
+  type OnIn, type QR, type Result,
+} from "./Enrollment";
 
-type QR = { id: string; size: number; path: string; secret: string };
 type Policy = {
   requireMfa: boolean;
   restrict: boolean;
@@ -57,233 +59,8 @@ type Access = {
   }[];
   history: { user: string; at: number; method: string; ip: string; result: string }[];
 };
-type Result = { codes?: string[]; temporary?: string };
 type Action = { action: string; [key: string]: unknown };
-type OnIn = (s: Session) => void;
 const time = (s: number) => new Date(s * 1000).toLocaleString();
-const submit = <T,>(body: unknown, path = "/api/security") =>
-  send<T>(path, { method: "POST", body: JSON.stringify(body) });
-
-function Codes({ value, done }: { value: Result; done: () => void }) {
-  const heading = useRef<HTMLHeadingElement>(null);
-  const [copied, copy] = useState("");
-  useEffect(() => {
-    heading.current?.focus();
-  }, []);
-  const list = value.codes ?? [value.temporary!];
-  return (
-    <section className="access-secrets">
-      <h2 tabIndex={-1} ref={heading}>
-        {value.codes ? "Save your recovery codes" : "Temporary password"}
-      </h2>
-      <p>
-        {value.codes
-          ? "Store these offline. Each code works once with your password. You won’t see these codes again."
-          : "Share this once using a private channel. The recipient must choose a new password on first sign-in."}
-      </p>
-      <div className="access-list">
-        {list.map((c, i) => (
-          <code key={i}>{c}</code>
-        ))}
-      </div>
-      <div className="access-actions">
-        <button
-          className="btn ghost"
-          onClick={async () => {
-            try {
-              await navigator.clipboard.writeText(list.join("\n"));
-              copy("Copied");
-            } catch {
-              copy("Select the text to copy it manually.");
-            }
-          }}
-        >
-          Copy
-        </button>
-        <button className="btn" onClick={done}>
-          {value.codes ? "I saved the codes" : "Done"}
-        </button>
-        <span role="status">{copied}</span>
-      </div>
-    </section>
-  );
-}
-
-function Authenticator({ qr }: { qr: QR }) {
-  return (
-    <div className="access-qr">
-      <svg
-        role="img"
-        aria-label="Authenticator QR code"
-        shapeRendering="crispEdges"
-        viewBox={"0 0 " + qr.size + " " + qr.size}
-      >
-        <rect width={qr.size} height={qr.size} fill="white" />
-        <path d={qr.path} fill="black" />
-      </svg>
-      <div>
-        <p>Scan with your authenticator app, then enter its code.</p>
-        <details>
-          <summary>Enter a setup key instead</summary>
-          <code>{qr.secret}</code>
-        </details>
-        <label>
-          Six-digit code
-          <input
-            name="otp"
-            autoComplete="one-time-code"
-            inputMode="numeric"
-            required
-            pattern="[0-9]{6}"
-            maxLength={6}
-          />
-        </label>
-      </div>
-    </div>
-  );
-}
-
-function PasswordFields() {
-  return (
-    <>
-      <label>
-        New password
-        <input
-          type="password"
-          autoComplete="new-password"
-          name="password"
-          minLength={15}
-          required
-          aria-describedby="password-length"
-        />
-      </label>
-      <small id="password-length">Use at least 15 characters. A password manager can generate one.</small>
-      <label>
-        Confirm password
-        <input type="password" name="confirm" autoComplete="new-password" required />
-      </label>
-    </>
-  );
-}
-function readPassword(fields: FormData) {
-  const password = String(fields.get("password"));
-  if (password !== fields.get("confirm")) throw new Error("The passwords don’t match.");
-  return password;
-}
-
-export function Setup({ initial, onIn }: { initial: Session; onIn: OnIn }) {
-  const [qr, setQR] = useState<QR>();
-  const [complete, setComplete] = useState<{ session: Session; codes: string[] }>();
-  const [error, setError] = useState("");
-  const [busy, setBusy] = useState(false);
-  const fresh = initial.setup;
-  const [factor, wantFactor] = useState(false);
-  async function save(e: FormEvent<HTMLFormElement>) {
-    e.preventDefault();
-    const fields = new FormData(e.currentTarget);
-    setError("");
-    setBusy(true);
-    try {
-      const password = readPassword(fields);
-      if (!fresh) {
-        await submit({ action: "password", password });
-        onIn(await api.session());
-        return;
-      }
-      const setup = { user: fields.get("user"), token: fields.get("token") };
-      if (factor && !qr) {
-        setQR(await submit<QR>({ ...setup, enroll: true }, "/api/setup"));
-        return;
-      }
-      const { codes, ...session } = await submit<Session & Result>(
-        { ...setup, password, id: qr?.id, code: fields.get("otp") ?? "" },
-        "/api/setup",
-      );
-      if (codes) setComplete({ session, codes });
-      else onIn(session);
-    } catch (e) {
-      setError((e as Error).message);
-    } finally {
-      setBusy(false);
-    }
-  }
-  return (
-    <main className="login access-setup">
-      <div className="login-card">
-        <div className="mark">
-          <span className="brand-glyph" aria-hidden="true" />
-          Pinghub
-        </div>
-        {complete ? (
-          <Codes value={{ codes: complete.codes }} done={() => onIn(complete.session)} />
-        ) : (
-          <form onSubmit={save}>
-            <h1>{!fresh ? "Choose your password" : qr ? "Add an authenticator" : "Create administrator"}</h1>
-            <div hidden={!!qr}>
-              {fresh ? (
-                <>
-                  <p className="sub">Use the private setup code from the server’s startup output.</p>
-                  <label>
-                    Setup code
-                    <input name="token" type="password" autoComplete="off" required />
-                  </label>
-                  <label>
-                    Username
-                    <input name="user" autoComplete="username" defaultValue="admin" maxLength={48} required />
-                  </label>
-                </>
-              ) : (
-                <p>
-                  Replace the temporary password for <strong>{initial.user}</strong> to continue.
-                </p>
-              )}
-              <PasswordFields />
-              {fresh && (
-                <label className="check">
-                  <input type="checkbox" checked={factor} onChange={(e) => wantFactor(e.target.checked)} />
-                  Set up an authenticator now
-                </label>
-              )}
-            </div>
-            {qr && <Authenticator qr={qr} />}
-            {error && (
-              <p className="error" role="alert">
-                {error}
-              </p>
-            )}
-            <div className="access-actions">
-              <button className="btn" disabled={busy}>
-                {!fresh ? "Save password" : factor && !qr ? "Continue" : "Create account"}
-              </button>
-              {qr && (
-                <button
-                  type="button"
-                  className="btn ghost"
-                  disabled={busy}
-                  onClick={() => {
-                    setQR(undefined);
-                    setError("");
-                  }}
-                >
-                  Back
-                </button>
-              )}
-              {!fresh && (
-                <button
-                  type="button"
-                  className="btn ghost"
-                  onClick={() => api.logout().then(() => location.reload())}
-                >
-                  Sign out
-                </button>
-              )}
-            </div>
-          </form>
-        )}
-      </div>
-    </main>
-  );
-}
 
 const tabs = ["Sign-in methods", "Sessions", "Login history", "Users", "Alerts", "Activity", "Protection"];
 const shortDevice = (ua: string) =>
@@ -395,7 +172,7 @@ export default function Security({ onIdentity }: { onIdentity: OnIn }) {
           Activity records could not be read or saved. Check storage and permissions on the host.
         </p>
       )}
-      {error && (
+      {error && !qr && (
         <p role="alert" className="error">
           {error}
         </p>
@@ -406,7 +183,7 @@ export default function Security({ onIdentity }: { onIdentity: OnIn }) {
         </p>
       )}
       {secret ? (
-        <article className="card">
+        <article className="card access-copy">
           <Codes value={secret} done={() => reveal(undefined)} />
         </article>
       ) : (
@@ -476,14 +253,7 @@ export default function Security({ onIdentity }: { onIdentity: OnIn }) {
                       );
                     }}
                   >
-                    <Authenticator qr={qr} />
-                    <div className="access-actions">
-                      <button className="btn">Verify code</button>
-                      <button type="button" className="btn ghost" onClick={clear}>
-                        Cancel
-                      </button>
-                    </div>
-                    <small>Verifying ends other sessions and replaces your previous codes.</small>
+                    <Authenticator qr={qr} busy={busy} back={clear} error={error} />
                   </form>
                 )}
                 <div className="access-row">

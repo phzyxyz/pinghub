@@ -7,10 +7,10 @@ These checks run against disposable fixtures and never contact a deployed Pinghu
 | Event | Hosts | Result |
 | --- | --- | --- |
 | Pull request targeting `main` or push to `main` | Ubuntu 24.04 x64 | Development build, workspace tests, license checks, live server and console tests |
-| Actions → Pinghub checks → Run workflow | Ubuntu 24.04 x64, macOS 15 arm64 and Windows 2025 x64 | Optimized builds, tests and an unsigned package rehearsal for each operating system |
+| Actions → Pinghub checks → Run workflow | Ubuntu 24.04 x64, macOS 15 arm64 and Windows Server 2022 and 2025 x64 | Optimized builds, tests and an unsigned package rehearsal for each operating system |
 
 Manual checks use the selected ref. Review it before starting a run. Each host has
-a 60-minute limit. A newer run of the same event on the same ref or pull request
+a 60-minute limit except the 90-minute Linux release rehearsal. A newer run of the same event on the same ref or pull request
 cancels the older one. An error on one platform leaves the others running.
 Tag pushes and schedules do not start jobs.
 
@@ -34,7 +34,11 @@ Tag pushes and schedules do not start jobs.
    dashboard and end-to-end proxy behavior. The lab harness reserves port
    3000 for its demonstration upstream. Other listeners use temporary ports.
 5. Manual runs also execute [the native packager](../scripts/package-release.py).
-   It checks the embedded revision, extracts and verifies the archive, runs
+   Linux builds its native archive in the [glibc 2.34 builder](../scripts/package-linux.sh).
+   Windows checks the server edition and year before the build. All manual
+   runs [select the extracted archive](../scripts/lab-archive.py) for live
+   tests, including local HTTPS. A checkout build cannot substitute for it.
+   The packager checks the embedded revision, verifies the archive, runs
    the three tools and tests the offline Hostinger example. Packages and
    checksums stay in runner temporary storage and are discarded.
    Manual builds include the public repository link for launch checks.

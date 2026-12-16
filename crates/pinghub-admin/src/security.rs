@@ -65,6 +65,7 @@ pub(super) struct Settings {
     viewer_factor: Option<String>,
     viewer: Option<String>,
     secure: bool,
+    local_metrics: bool,
     bootstrap: Option<String>,
     dir: PathBuf,
     store: ArcSwap<Store>,
@@ -213,7 +214,7 @@ pub(super) async fn require_session(
 ) -> Response {
     let path = request.uri().path();
     // Dedicated automation endpoints have their own authentication.
-    if cicd::is_public(path) || (path == "/metrics" && is_loopback(&state)) {
+    if cicd::is_public(path) {
         return next.run(request).await;
     }
     let peer = request
@@ -229,6 +230,15 @@ pub(super) async fn require_session(
             Json(msg("Dashboard access is restricted to approved networks.")),
         )
             .into_response();
+    }
+    // A reverse proxy on this machine also connects from loopback. Never
+    // infer permission to scrape from the configured bind address alone.
+    if path == "/metrics"
+        && state.security.local_metrics
+        && peer.is_some_and(|ip| ip.is_loopback())
+        && !state.security.recovery
+    {
+        return next.run(request).await;
     }
     if !path.starts_with("/api") && path != "/metrics" {
         return next.run(request).await;
@@ -394,6 +404,41 @@ struct Credentials {
     code: String,
 }
 
+// Existing CLI clients send the complete proof in one request. Only an
+// explicit browser password step can return a pending challenge.
+#[derive(Deserialize)]
+#[serde(tag = "step", rename_all = "lowercase", deny_unknown_fields)]
+enum LoginStep {
+    Password {
+        user: String,
+        password: String,
+    },
+    Verify {
+        user: String,
+        challenge: String,
+        code: String,
+    },
+    Cancel {
+        user: String,
+        challenge: String,
+    },
+}
+
+fn code_method(code: &str) -> &'static str {
+    if code.len() > 6 {
+        "Recovery code"
+    } else {
+        "Authenticator"
+    }
+}
+
+fn challenge_expired() -> Failure {
+    (
+        StatusCode::GONE,
+        Json(msg("Verification ended. Enter your password again.")),
+    )
+}
+
 fn view(state: &Admin, session: Option<&Session>) -> Value {
     let db = state.security.store.load();
     let user = session.map(|s| s.user.as_str()).unwrap_or_default();
@@ -407,7 +452,6 @@ fn view(state: &Admin, session: Option<&Session>) -> Value {
         "authenticated":session.is_some(),"user":user,"viewer":viewer,"setup":db.owner.is_empty(),
         "cicdEnabled":session.is_some() && !viewer && state.cicd.is_enabled(),
         "secureCookie":state.security.secure,"mfa":session.is_some() && mfa(user),
-        "codeAvailable":db.accounts.keys().any(|k|mfa(k)),
         "passkeys":db.accounts.values().any(|a|!a.keys.is_empty()),
         "hasPasskey":db.accounts.get(user).is_some_and(|a|!a.keys.is_empty()),
         "alerts":db.unread(user),
@@ -562,38 +606,118 @@ impl Request<'_> {
         Ok(res)
     }
 
-    fn login(&self, mut db: Store, credentials: Credentials, renew: bool) -> Outcome {
-        let Credentials {
-            user,
-            password,
-            code,
-        } = credentials;
+    fn login(&self, mut db: Store, body: Value, renew: bool, pending: &mut Pending) -> Outcome {
+        let malformed = |_| {
+            (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                Json(msg("Provide valid sign-in JSON.")),
+            )
+        };
+        let session = if renew {
+            current(self.state, self.headers).ok_or_else(expired)?.id
+        } else {
+            String::new()
+        };
+        let (user, password, code) = if body.get("step").is_some() {
+            let step: LoginStep = serde_json::from_value(body).map_err(malformed)?;
+            match step {
+                LoginStep::Password { user, password } => (user, password, None),
+                LoginStep::Verify {
+                    user,
+                    challenge,
+                    code,
+                } => return self.finish_login(db, pending, user, &session, challenge, Some(code)),
+                LoginStep::Cancel { user, challenge } => {
+                    return self.finish_login(db, pending, user, &session, challenge, None)
+                }
+            }
+        } else {
+            let Credentials {
+                user,
+                password,
+                code,
+            } = serde_json::from_value(body).map_err(malformed)?;
+            (user, password, Some(code))
+        };
         if renew && current(self.state, self.headers).is_none_or(|s| s.user != user) {
             return self.failed(db, &user, "Confirmation");
         }
-        let enforced = db.policy.require_mfa;
-        let mut method = "Password";
-        let verified = db.accounts.get_mut(&user).is_some_and(|account| {
-            if !account.verify_password(self.state, &password) {
-                return false;
+        let Some(account) = db
+            .accounts
+            .get_mut(&user)
+            .filter(|a| !db.owner.is_empty() && a.verify_password(self.state, &password))
+        else {
+            return self.failed(db, &user, "Password");
+        };
+        let Some(secret) = host_factor(self.state, &user)
+            .map(String::from)
+            .or_else(|| account.totp.clone())
+        else {
+            if db.policy.require_mfa && !account.viewer {
+                return self.failed(db, &user, "Password");
             }
-            let factor = host_factor(self.state, &user)
-                .map(String::from)
-                .or_else(|| account.totp.clone());
-            if let Some(secret) = factor {
-                method = if code.len() > 6 {
-                    "Recovery code"
-                } else {
-                    "Authenticator"
-                };
-                return account.verify_code(&secret, &code).is_some();
-            }
-            !enforced || account.viewer
-        });
-        if !verified || db.owner.is_empty() {
-            return self.failed(db, &user, method);
+            return self.issue(db, &user, "Password", renew, None);
+        };
+        if let Some(code) = code {
+            let Some(method) = account.verify_code(&secret, &code) else {
+                return self.failed(db, &user, code_method(&code));
+            };
+            return self.issue(db, &user, method, renew, None);
         }
-        self.issue(db, &user, method, renew, None)
+        let id = pending.put(
+            &user,
+            &session,
+            keys::Ceremony::Password {
+                peer: self.ip,
+                attempts: 3,
+            },
+        );
+        Ok((
+            StatusCode::ACCEPTED,
+            Json(json!({
+                "authenticated": false, "challenge": id, "recovery": !account.recovery.is_empty()
+            })),
+        )
+            .into_response())
+    }
+
+    fn finish_login(
+        &self,
+        mut db: Store,
+        pending: &mut Pending,
+        user: String,
+        session: &str,
+        challenge: String,
+        code: Option<String>,
+    ) -> Outcome {
+        let left = pending
+            .password_attempt(&challenge, &user, session, self.ip)
+            .ok_or_else(challenge_expired)?;
+        let Some(code) = code else {
+            pending.discard(&challenge);
+            return ok(json!({"authenticated":false}));
+        };
+        let account = db.accounts.get_mut(&user).ok_or_else(challenge_expired)?;
+        let secret = host_factor(self.state, &user)
+            .map(String::from)
+            .or_else(|| account.totp.clone())
+            .ok_or_else(challenge_expired)?;
+        let method = account.verify_code(&secret, &code);
+        if method.is_some() || left == 0 {
+            pending.discard(&challenge);
+        }
+        match method {
+            Some(method) => self.issue(db, &user, method, !session.is_empty(), None),
+            None => self
+                .failed(db, &user, code_method(&code))
+                .map_err(|failure| {
+                    if left == 0 && failure.0 == StatusCode::UNAUTHORIZED {
+                        challenge_expired()
+                    } else {
+                        failure
+                    }
+                }),
+        }
     }
 }
 
@@ -643,16 +767,7 @@ async fn dispatch(
         }
         let db = (**state.security.store.load()).clone();
         match path {
-            "/api/login" | "/api/reauth" => req.login(
-                db,
-                serde_json::from_value(body).map_err(|_| {
-                    (
-                        StatusCode::UNPROCESSABLE_ENTITY,
-                        Json(msg("Provide JSON with a username and password.")),
-                    )
-                })?,
-                path == "/api/reauth",
-            ),
+            "/api/login" | "/api/reauth" => req.login(db, body, path == "/api/reauth", &mut work),
             "/api/setup" => req.setup(db, body, &mut work),
             "/api/passkey" => req.passkey(db, body, &mut work),
             "/api/security" => req.change(db, body, &mut work),

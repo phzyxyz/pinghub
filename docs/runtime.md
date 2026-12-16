@@ -34,7 +34,7 @@ TLS uses rustls, including on Windows. The build embeds the dashboard in the dae
 
 Start at **System → Add reverse proxy** for an existing app, **Deployments** for containers, or **Processes** for a prepared directory. Press **?** on a console page for help. See the [first connection and access guide](first-use.md) for TLS, authenticator setup and the restricted viewer account.
 
-Open **Runtime → Account security** for sign-in methods, sign-in alerts, sessions, users and administrative activity. The owner can [review dashboard protection](first-use.md#dashboard-protection) before requiring MFA or restricting management IPs. For unattended setup supply `PINGHUB_ADMIN_USER` and `PINGHUB_ADMIN_PASSWORD_FILE` at first boot. See the [account guide](first-use.md#management-access). By default five failed sign-ins from one address lock that address for five minutes. `/metrics` is open only when the admin listener is a loopback address.
+Open **Runtime → Account security** for sign-in methods, sign-in alerts, sessions, users and administrative activity. The owner can [review dashboard protection](first-use.md#dashboard-protection) before requiring MFA or restricting management IPs. For unattended setup supply `PINGHUB_ADMIN_USER` and `PINGHUB_ADMIN_PASSWORD_FILE` at first boot. See the [account guide](first-use.md#management-access). By default five failed sign-ins from one address lock that address for five minutes. See [Prometheus access](first-use.md#prometheus-access) before upgrading a local scraper to 0.1.2.
 
 Basic-auth users are stored as `name:password`. The API returns `name:***`. Applying that redacted value keeps the stored password.
 

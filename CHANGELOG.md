@@ -1,5 +1,19 @@
 # Release notes
 
+## 0.1.2 (unreleased)
+
+- Build native Linux packages against glibc 2.34 and check all three binaries before packaging. See [Linux compatibility](docs/releases.md#linux-compatibility).
+- Offer [local HTTPS trust](docs/local-https.md) with consent during a fresh interactive demo. Inspect or remove client trust with `pinghubctl trust` and `pinghubctl untrust`. Renew legacy local site certificates for strict TLS clients while retaining the original CA.
+- Serve signed certificate status for local HTTPS so Windows curl can verify Pinghub sites with revocation checks enabled.
+
+- Ask for a second factor only after verifying the dashboard password. Sign-in and protected changes share six-digit entry, password visibility controls and a separate recovery option. Setup and account settings use a larger QR code. CLI authentication stays compatible.
+
+- Refresh the private database catalog with PostgreSQL 18.7 and 19.0, pgvector 1.0.0 for both, MySQL 9.7 LTS and 26.10 Innovation, Valkey 9.2.2 and Qdrant 1.20.4. Existing deployments retain their versions and storage paths.
+- The dashboard now requires an administrator session for `/metrics` by default. Forwarding a loopback console through a proxy could previously expose monitoring data. Operators with private local Prometheus collectors should review the [scraper migration](docs/first-use.md#prometheus-access) before upgrading.
+- Keep TCP and HTTP/3 listener ownership visible to Apply during startup to avoid intermittent port conflicts.
+- Show where to find the server setup code and distinguish it from six-digit email and authenticator codes before submitting the form.
+- Clarified YAML-only operation, shared client addresses at gateways and private dashboard recovery. Cloudflare remains optional.
+
 ## 0.1.1
 
 - The dashboard now includes PNG and multi-size ICO favicons, an Apple touch icon and a web app manifest. All icons are embedded and work without an internet connection.

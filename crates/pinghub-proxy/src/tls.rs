@@ -55,9 +55,16 @@ impl CertResolver {
             if record.cert_pem.is_empty() || record.key_pem.is_empty() {
                 continue;
             }
-            let Some(key) = certified(&record.cert_pem, &record.key_pem) else {
+            let Some(mut key) = certified(&record.cert_pem, &record.key_pem) else {
                 continue;
             };
+            if record.issuer == "internal" && key.cert.len() == 1 && key.keys_match().is_ok() {
+                match store.local_staple(&record.name, key.cert[0].as_ref()) {
+                    Ok(response) => key.ocsp = response,
+                    Err(error) => tracing::warn!(name = %record.name, %error, "local OCSP unavailable"),
+                }
+            }
+            let key = Arc::new(key);
             map.insert(record.name.to_ascii_lowercase(), key.clone());
             for name in &record.names {
                 map.insert(name.to_ascii_lowercase(), key.clone());
@@ -129,7 +136,7 @@ fn wildcard_key<'a>(name: &str, buf: &'a mut [u8]) -> Option<&'a str> {
     std::str::from_utf8(&buf[..needed]).ok()
 }
 
-fn certified(cert_pem: &str, key_pem: &str) -> Option<Arc<CertifiedKey>> {
+fn certified(cert_pem: &str, key_pem: &str) -> Option<CertifiedKey> {
     install_default_crypto_provider();
     let chain = certs(&mut Cursor::new(cert_pem.as_bytes()))
         .collect::<Result<Vec<_>, _>>()
@@ -140,7 +147,7 @@ fn certified(cert_pem: &str, key_pem: &str) -> Option<Arc<CertifiedKey>> {
     let key = private_key(&mut Cursor::new(key_pem.as_bytes())).ok()??;
     let provider = CryptoProvider::get_default()?;
     let signing = provider.key_provider.load_private_key(key).ok()?;
-    Some(Arc::new(CertifiedKey::new(chain, signing)))
+    Some(CertifiedKey::new(chain, signing))
 }
 
 #[cfg(test)]

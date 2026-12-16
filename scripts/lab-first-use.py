@@ -1,7 +1,6 @@
 """First-use checks on disposable, loopback-only listeners. No public issuance."""
 import base64
 import contextlib
-import errno
 import hashlib
 import hmac
 import http.server
@@ -10,7 +9,6 @@ import json
 import os
 from pathlib import Path
 import secrets
-import socket
 import subprocess
 import tempfile
 import threading
@@ -19,24 +17,11 @@ import unittest
 import urllib.error
 import urllib.request
 
+from lab_ports import reserve_tls_port
+
 module = importlib.util.spec_from_file_location("lab", Path(__file__).with_name("lab-reliability.py"))
 lab = importlib.util.module_from_spec(module)
 module.loader.exec_module(lab)
-
-
-def reserve_tls_port(sockets):
-    # HTTPS and HTTP/3 need the same port number on TCP and UDP.
-    for _ in range(16):
-        tcp = sockets.enter_context(lab.reserve())
-        udp = sockets.enter_context(socket.socket(socket.AF_INET, socket.SOCK_DGRAM))
-        try:
-            udp.bind(tcp.getsockname())
-        except OSError as exc:
-            if exc.errno != errno.EADDRINUSE:
-                raise
-            continue
-        return tcp.getsockname()[1]
-    raise RuntimeError("No free TCP and UDP listener pair for the first-use test")
 
 
 class App(http.server.BaseHTTPRequestHandler):

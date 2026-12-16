@@ -104,7 +104,9 @@ Set `endpoint` to the target shown in the console. For `/api/releases/sites/docs
 | Qdrant | Dedicated vector and metadata filtering service | 1 vCPU, 1 GiB RAM |
 | Valkey | Redis-compatible cache and job queues with append-only persistence | 1 vCPU, 256 MiB RAM |
 
-Private services retain data in named volumes and publish no host ports. Open a healthy deployment to see its Compose network and service address. Connect your application container to that network and use the displayed service address. The Valkey export pins an image digest. Other catalog exports use version tags until the engine resolves the image. Generated credentials are stored in `data/deployments/<name>/credentials.env` on the daemon host. Keep them out of frontend code and logs. Take a backup and test a restore before upgrading a database to a different major version.
+Private services retain data in named volumes and publish no host ports. Open a healthy deployment to see its Compose network and service address. Connect your application container to that network and use the displayed service address. New catalog versions and both Valkey exports use pinned image digests. Older tag-based entries resolve to a digest on managed deployment. Generated credentials are stored in `data/deployments/<name>/credentials.env` on the daemon host. Keep them out of frontend code and logs. Take a backup and test a restore before upgrading a database to a different major version.
+
+For new databases, the catalog includes PostgreSQL 19.0 and 18.7, pgvector 1.0.0 on either major, MySQL Community 9.7.4.1 LTS (default) or 26.10.0.1 Innovation, Qdrant 1.20.4 and Valkey 9.2.2. The list ships with Pinghub. Opening the dashboard makes no registry requests and never upgrades an existing database. Use a separate deployment for version changes. PostgreSQL and pgvector images for 18 and later mount the named volume at `/var/lib/postgresql` because the [image stores data in a versioned subdirectory](https://github.com/docker-library/docs/blob/master/postgres/content.md). Existing 16 and 17 deployments still mount `/var/lib/postgresql/data`.
 
 ### Deploy an application
 
@@ -116,7 +118,7 @@ Stop detaches traffic. Start and restart reuse the selected revision. Remove ret
 
 ### Enable a host engine
 
-Set `PINGHUB_DEPLOYMENT_ENGINE` to `docker` or `podman` and install its Compose provider and init helper. In a containerized installation, explicitly provide the engine client and access to the host's engine. Give that access only to a trusted Pinghub instance because the engine can manage the host's containers. For an app network with no published application ports, join Pinghub to an approved external network and set `PINGHUB_DEPLOYMENT_NETWORK` to its name. Private services keep their own network. List the exact generated network name in `PINGHUB_DEPLOYMENT_NETWORKS` to offer it to managed apps and workers. Use the service-specific network alias shown on the deployment for connections.
+Pinghub does not install a container engine. Install Docker or Podman, its Compose provider and the init helper on the host, then set `PINGHUB_DEPLOYMENT_ENGINE` to `docker` or `podman`. In a containerized installation, explicitly provide the engine client and access to the host's engine. Give that access only to a trusted Pinghub instance because the engine can manage the host's containers. For an app network with no published application ports, join Pinghub to an approved external network and set `PINGHUB_DEPLOYMENT_NETWORK` to its name. Private services keep their own network. List the exact generated network name in `PINGHUB_DEPLOYMENT_NETWORKS` to offer it to managed apps and workers. Use the service-specific network alias shown on the deployment for connections.
 
 Check that Podman can find its signature policy and helper binaries. For a minimal Ubuntu installation with rootless Podman, include `catatonit`, `passt` for Pasta networking, `aardvark-dns` for service-name resolution, `rootlessport` for loopback port publishing, and `nftables` when Netavark uses the nftables firewall backend. [Podman networking](https://docs.podman.io/en/stable/markdown/podman-network.1.html)
 
@@ -377,7 +379,8 @@ Workloads supports `?offset=0&profile=http` with total and pages of up to 200 ro
 ## Building a release
 
 Build production console assets with `npm ci` and `npm run build` from `ui`.
-Set `PINGHUB_BUILD_ID` to the full clean Git commit. Build the daemon, CLI
+Build from a clean checkout and set `PINGHUB_BUILD_ID` to the full Git commit.
+For macOS and Windows, build the daemon, CLI
 and [optional monitor companion](plugins.md) with
 `cargo build --locked --release -p pinghubd -p pinghub-plugin`.
 
@@ -387,7 +390,24 @@ in `deny.toml` allows MPL 2.0 for the five reviewed versions. Review source
 availability before changing those entries. Run `python3 scripts/lab-licenses.py`
 after installing the dashboard dependencies to check notice coverage.
 
-Run `python3 scripts/package-release.py OUTPUT` in that build environment.
+On Linux, use the pinned glibc 2.34 builder. From the repository root,
+with Docker running and the console built from this commit, run
+
+```sh
+export PINGHUB_BUILD_ID="$(git rev-parse HEAD)"
+cargo fetch --locked
+bash scripts/package-linux.sh /path/to/new-output
+```
+
+The default target is Linux x86-64. Set `DOCKER_DEFAULT_PLATFORM=linux/arm64`
+for an ARM64 rehearsal. The script uses the locked Rust downloads and
+prebuilt console. The build and packaging run offline as an unprivileged
+user after the builder installs its prerequisites. Do not replace the host
+libc. Test the extracted archive on its target architecture before signing.
+See [Linux compatibility](releases.md#linux-compatibility).
+
+On macOS and Windows run `python3 scripts/package-release.py OUTPUT`.
+The Linux builder runs that same packager internally.
 Use Python 3.12 or newer for packaging. Keep the Cargo registry cache and
 the Rust toolchain's standard library copyright file available. The release
 script checks registry archives against the lockfile and includes the

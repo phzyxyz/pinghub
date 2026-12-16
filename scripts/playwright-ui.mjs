@@ -64,7 +64,7 @@ async function login(page, password = PASSWORD) {
   await page.getByRole("heading", { name: "Sign in" }).waitFor();
   await page.locator("input[autocomplete=username]").fill("admin");
   await page.locator("input[type=password]").fill(password);
-  await page.getByRole("button", { name: "Enter" }).click();
+  await page.getByRole("button", { name: "Sign in" }).click();
 }
 
 function themeSwitch(page) {
@@ -244,7 +244,7 @@ async function deep(browserType, name) {
     await page.route(endpoint, route => route.fulfill({ status:428, json:{reauth:true} }), {times:1});
     await page.getByRole("button",{name:"Review route"}).click();
     const dialog = page.getByRole("dialog",{name:"Confirm identity"});
-    await dialog.getByLabel("Password").fill(PASSWORD);
+    await dialog.getByLabel("Password", { exact: true }).fill(PASSWORD);
     await dialog.getByRole("button",{name:"Confirm and continue"}).click();
     await page.getByRole("heading",{name:"Review stepup-localhost"}).waitFor();
     await page.getByRole("button",{name:"Back to settings"}).click();
@@ -584,13 +584,21 @@ async function deep(browserType, name) {
     await page.getByRole("button", {name:"New deployment"}).click();
     await page.getByRole("button", {name:/^Create database or cache/}).click();
     await page.locator(".recipe").filter({ has: page.getByText("PostgreSQL", { exact: true }) }).click();
+    const variant = page.getByRole("combobox", { name: "PostgreSQL variant", exact: true });
+    const version = page.getByRole("combobox", { name: "Version", exact: true });
+    if (await version.inputValue() !== "19.0") throw new Error("Unexpected PostgreSQL default");
+    await variant.selectOption("pgvector");
+    await version.selectOption("1.0.0-pg18");
+    await variant.selectOption("postgres");
+    await version.selectOption("18.7");
     await page.getByLabel("Name", { exact: true }).fill("pw-postgres");
     await page.getByRole("button", { name: "Review deployment" }).click();
     await page.getByRole("button", { name: "Prepare Compose" }).click();
     await page.getByRole("button", { name: "Review Compose" }).click();
     const text = await page.locator("pre").innerText();
     await page.screenshot({path:join(shots, name + "-bundle.png")});
-    if (!text.includes("var/lib/postgresql/data") || text.includes("ports:")) throw new Error("Expected persistent private PostgreSQL.");
+    if (!text.includes("data:/var/lib/postgresql") || text.includes("/postgresql/data") ||
+        !text.includes("postgres@sha256:") || text.includes("ports:")) throw new Error("Expected persistent private PostgreSQL.");
   });
 
   await check(name + " resizes the release flows and previews an endpoint without applying", async () => {
@@ -786,6 +794,16 @@ async function deep(browserType, name) {
     await page.getByRole("heading", { name: "Certificates" }).waitFor();
     const body = await page.locator("main").innerText();
     if (!/local|valid|certificate/i.test(body)) throw new Error(body.slice(0, 160));
+    await page.getByText("Local HTTPS", { exact: true }).click();
+    await page.getByRole("button", { name: "Show fingerprint" }).click();
+    const panel = page.locator("details").filter({ hasText: "Local HTTPS" });
+    await panel.getByText(/SHA-256 [0-9a-f]{64}/).waitFor({ timeout: 5000 });
+    const link = panel.getByRole("link", { name: "Download CA" });
+    if (await link.getAttribute("href") !== "/api/ca") throw new Error("Missing local CA download");
+    for (const width of [320, 850, 1440]) {
+      await page.setViewportSize({ width, height: 800 });
+      if (await panel.evaluate(el => el.scrollWidth > el.clientWidth + 1)) throw new Error("CA instructions overflow at " + width);
+    }
   });
 
   await check(`${name} a proxied request shows up in the log`, async () => {

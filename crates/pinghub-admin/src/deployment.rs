@@ -99,7 +99,7 @@ const CATALOG: &[Recipe] = &[
         workload: "database",
         summary: "SQL and vector search together",
         private: true,
-        versions: &["pg16", "pg17"],
+        versions: &["1.0.0-pg19", "1.0.0-pg18", "pg17", "pg16"],
         repository: "docker.io/pgvector/pgvector",
         port: 5432,
         memory: 512,
@@ -110,7 +110,7 @@ const CATALOG: &[Recipe] = &[
         workload: "database",
         summary: "Dedicated vector search",
         private: true,
-        versions: &["v1.15.5", "v1.16.3"],
+        versions: &["v1.20.4", "v1.16.3", "v1.15.5"],
         repository: "docker.io/qdrant/qdrant",
         port: 6333,
         memory: 1024,
@@ -121,7 +121,7 @@ const CATALOG: &[Recipe] = &[
         workload: "database",
         summary: "Relational database",
         private: true,
-        versions: &["16", "17"],
+        versions: &["19.0", "18.7", "17", "16"],
         repository: "docker.io/library/postgres",
         port: 5432,
         memory: 384,
@@ -132,7 +132,7 @@ const CATALOG: &[Recipe] = &[
         workload: "database",
         summary: "Cache and background job queues",
         private: true,
-        versions: &["8.1-alpine"],
+        versions: &["9.2.2-alpine", "8.1-alpine"],
         repository: "docker.io/valkey/valkey",
         port: 6379,
         memory: 256,
@@ -143,7 +143,7 @@ const CATALOG: &[Recipe] = &[
         workload: "database",
         summary: "Relational database",
         private: true,
-        versions: &["8.4"],
+        versions: &["9.7.4.1", "26.10.0.1", "8.4"],
         repository: "docker.io/library/mysql",
         port: 3306,
         memory: 768,
@@ -1216,6 +1216,30 @@ fn export_image(record: &Record, recipe: Recipe) -> String {
 
 fn catalog_image(recipe: Recipe, version: &str) -> String {
     let digest = match (recipe.id, version) {
+        ("postgres", "19.0") => {
+            "4ea94de574c17f0372722806c949757050fbb1cd7648410fe45d6bba275cc00e"
+        }
+        ("postgres", "18.7") => {
+            "64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8bf713704eefa9328"
+        }
+        ("pgvector", "1.0.0-pg19") => {
+            "982950097fbc56a7e66f3e2a064d767c7421bd58cf879d9ea1e4be403e2bb837"
+        }
+        ("pgvector", "1.0.0-pg18") => {
+            "63e9cea029fb69c2afb405eadc3e39e40d0619028d7745d203c04fd3352d3f2d"
+        }
+        ("mysql", "9.7.4.1") => {
+            "2649e23cc0ddb47550b1d4159662390e43a2326a190ae40365479ef94bded9c0"
+        }
+        ("mysql", "26.10.0.1") => {
+            "b2d806b60b499a55279a781a292f057263190c4a769e81cd18af013b31ebee92"
+        }
+        ("qdrant", "v1.20.4") => {
+            "82ffd84c4e2fff9634e7d2ef1e48c17f397585e0f96e6d90362b95c89d8e6439"
+        }
+        ("valkey", "9.2.2-alpine") => {
+            "ae04a5023e8dcdcf6aee74542ca38e1e55769bad888e7b2fb99c232b6a63b21a"
+        }
         ("valkey", "8.1-alpine") => {
             "bed06242130285d540e3ab29a3a4128b72a05aeef0753d89320d5c1bd9a3998f"
         }
@@ -1273,7 +1297,12 @@ fn compose(spec: &Spec, image: &str, managed: bool) -> Result<String, String> {
                 "POSTGRES_PASSWORD".into(),
                 json!(secret_ref("POSTGRES_PASSWORD")),
             );
-            data_volume = Some("/var/lib/postgresql/data");
+            // The official images (including pgvector) moved PGDATA to
+            // <major>/docker in 18. Mounting the old path loses writes on recreation.
+            data_volume = Some(match spec.version.as_str() {
+                "16" | "17" | "pg16" | "pg17" => "/var/lib/postgresql/data",
+                _ => "/var/lib/postgresql",
+            });
             container["healthcheck"] = json!({"test": ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "pinghub", "-d", "app"], "interval": "3s", "timeout": "2s", "retries": 20});
         }
         "mysql" => {
@@ -1885,6 +1914,38 @@ mod tests {
         );
         for recipe in CATALOG {
             assert_eq!(recipe.private, !recipe.repository.is_empty());
+        }
+    }
+
+    #[test]
+    fn catalog_defaults_and_postgres_storage_survive_export() {
+        for entry in CATALOG.iter().filter(|r| r.private) {
+            assert!(is_digest(&catalog_image(*entry, entry.versions[0])));
+        }
+        for (id, version, target) in [
+            ("postgres", "16", "data:/var/lib/postgresql/data"),
+            ("postgres", "17", "data:/var/lib/postgresql/data"),
+            ("pgvector", "pg16", "data:/var/lib/postgresql/data"),
+            ("pgvector", "pg17", "data:/var/lib/postgresql/data"),
+            ("postgres", "18.7", "data:/var/lib/postgresql"),
+            ("postgres", "19.0", "data:/var/lib/postgresql"),
+            ("pgvector", "1.0.0-pg18", "data:/var/lib/postgresql"),
+            ("pgvector", "1.0.0-pg19", "data:/var/lib/postgresql"),
+        ] {
+            let spec: Spec = serde_json::from_value(json!({
+                "recipe": id, "version": version, "engine": "podman"
+            }))
+            .unwrap();
+            let image = catalog_image(validate(&spec).unwrap(), version);
+            if target == "data:/var/lib/postgresql" {
+                assert!(is_digest(&image));
+            }
+            let yaml = compose(&spec, &image, false).unwrap();
+            let doc: Value = serde_yaml::from_str(&yaml).unwrap();
+            let app = &doc["services"]["app"];
+            assert_eq!(app["volumes"], json!([target]));
+            assert_eq!(app["image"], image);
+            assert!(app.get("ports").is_none());
         }
     }
 

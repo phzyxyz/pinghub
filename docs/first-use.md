@@ -18,11 +18,27 @@ When the inventory is populated, choose **New deployment** first. A Compose expo
 
 1. Check the app from Pinghub's own network namespace. For a native daemon try `http://127.0.0.1:8000`. A container's loopback points to that container.
 2. Enter the domain without a scheme or path. Use `api.localhost` for a local test. The suggested plan name is editable. Choose a readiness path returning 2xx or 3xx, for example `/health`. Readiness does not follow redirects.
-3. Review the listener, owner, destination and issuer before connecting. The starter private CA needs local client trust. For public HTTPS on a new domain select Let’s Encrypt and enter an account email. Review the [subscriber terms](https://letsencrypt.org/repository/) before applying. Verify DNS, inbound TCP 80 for [HTTP-01](https://letsencrypt.org/docs/challenge-types/) and 443 for HTTPS. Wildcard names need a separately configured DNS-01 resolver. Staging certificates are for tests only.
+3. Review the listener, owner, destination and issuer before connecting. The starter private CA needs [local client trust](local-https.md). For public HTTPS on a new domain select Let’s Encrypt and enter an account email. Review the [subscriber terms](https://letsencrypt.org/repository/) before applying. Verify DNS, inbound TCP 80 for [HTTP-01](https://letsencrypt.org/docs/challenge-types/) and 443 for HTTPS. Wildcard names need a separately configured DNS-01 resolver. Staging certificates are for tests only.
 4. Review alone does not save a plan or place an order. Connecting checks readiness before moving the route. A failed attempt appears in the timeline. Check the cause and the recovery result. Reopen the plan to adjust an endpoint. Confirm issuance in Certificates and test from an external client. The preview cannot attest to DNS, reachability or browser trust. A conflicting installed certificate requires separate operator review.
 5. Routes shows HTTP rules, destinations and ownership. Use the owning deployment to disconnect. Use Routers for matching rules and Services for pools. New creates only. Save applies immediately. For a full YAML change use Config, validate, inspect the diff and review history before restoring an older version.
 
 ## Management access
+
+### Use YAML without a browser
+
+Run `pinghubd --config /path/to/config.yaml` and restart after editing the file. Routes start independently of owner enrollment. The daemon always binds the management listener. Keep it on loopback even when you never open the UI. The CLI uses that same listener for migrations and plugins. Changing the port does not turn off the listener.
+
+### Remote administration
+
+SSH forwarding works without any third-party account. For an HTTPS gateway, keep the origin private, preserve Host and set `PINGHUB_ADMIN_ORIGIN` to the exact HTTPS origin before starting the daemon. The setting enables Secure cookies and binds passkeys to that origin. The gateway must terminate TLS. Keep the first setup code private and enroll an authenticator before inviting other administrators.
+
+Apply client IP restrictions and rate limits at the gateway. Pinghub identifies dashboard peers by the socket address. A shared gateway can cause several users to share a lockout. Application `trustedProxies` settings do not change admin trust. Do not add the gateway IP to an allowlist expecting it to identify an individual user.
+
+Cloudflare Access is optional. If used, scope it to the management hostname, allow only intended identities and verify the Access token at the connector. Keep a separate SSH recovery path. Stop forwarding before using loopback recovery.
+
+### Prometheus access
+
+Starting with 0.1.2, GET `/metrics` requires an authenticated administrator by default, including on loopback. For a local collector on a dedicated loopback console with no forwarding, set `PINGHUB_LOCAL_METRICS=1` and restart. This grants every local process read access to metrics. Remove the setting before adding any tunnel or proxy. The daemon rejects this opt-in with an external origin, Secure cookie mode or a non-loopback bind. Recovery mode suspends anonymous scraping. Block the metrics path at the gateway as well.
 
 ### First launch
 
@@ -35,7 +51,7 @@ On a fresh host without an externally supplied password, copy the setup code fro
 Open **Runtime → Account security**. Viewers can open their own **Account security** directly in the navigation.
 
 - **Sign-in methods** supports password changes for local users. Scan the QR code with an authenticator or paste the manual setup key into the app. Confirm the six-digit code within five minutes. The browser and server generate the enrollment screen locally.
-- Save all ten recovery codes in a separate secure location. Each code replaces the authenticator step once, alongside the password. Select **Use recovery code** on the login or confirmation form. Generate a replacement set if codes run low or are lost. A replacement invalidates the previous set. Password changes, authenticator changes, recovery code rotation and passkey changes end other sessions for this account.
+- Save all ten recovery codes in a separate secure location. Each code replaces the authenticator step once, alongside the password. After your password is accepted, choose **Use a recovery code** on the verification screen. This option appears only while unused codes remain. Generate a replacement set if codes run low or are lost. A replacement invalidates the previous set. Password changes, authenticator changes, recovery code rotation and passkey changes end other sessions for this account.
 - **Passkeys** work in current browsers on `http://localhost` or an explicitly configured HTTPS origin. Use `http://localhost:19080` for an SSH forward. The numeric address `127.0.0.1` is suitable for password access. Keep using the original hostname and port for the same passkey. Select **Add passkey**, name the device and approve the browser prompt. Enter the account name and choose **Use a passkey** next time. Device verification replaces both password and OTP in that flow. Keep a password and recovery method available for CLI use and other browsers. Removing a passkey here revokes it on this installation. Your device may retain its own copy.
 - **Sessions** displays the peer address, device, sign-in method, creation and most recent activity. A tunnel or frontend can make many peers appear under one address. Refresh the list on demand. Revoke a session to reject future authenticated calls. Use **Sign out** for this browser. An already running deployment continues. Sessions and pending challenges are held in memory and end on daemon restart.
 - **Login history** lists the last 256 recorded sign-ins and confirmations across accounts, using local display time. Unknown users appear as Unknown. Rejected malformed requests, requests throttled before checking credentials, and cancelled browser prompts are excluded. The list is intended for administration, not long-term compliance logging.
@@ -58,9 +74,15 @@ Set these environment variables before starting Pinghub. Store files outside app
 
 To generate a key on Unix in a private directory use `(umask 077 && python3 -c 'import base64,secrets; open("admin.totp","xb").write(base64.b32encode(secrets.token_bytes(20)))')`. Enroll it privately, back it up offline, and point the file variable to its absolute path. Never paste keys into tickets or URLs. For lost access replace the file from the host and restart. Invalid configured files prevent startup. Keep clocks synchronized. Accepted [TOTP](https://www.rfc-editor.org/rfc/rfc6238) steps cannot be reused in the running daemon. The last accepted step is stored with the account. File-managed authenticators use host recovery and cannot be replaced or assigned recovery codes in the dashboard.
 
+### Signing in and confirming changes
+
+Enter your username and password. If the account has an authenticator, type or paste the six digits into the verification screen and choose **Verify**. You can switch to an unused recovery code without first failing a sign-in. **Back** discards the verification request. After two minutes or three incorrect codes, start again with your password. Network sign-in limits can also apply. If you use a host-managed authenticator, follow the host recovery instructions above.
+
+The dashboard sends `step: "password"` with `user` and `password` to the login or confirmation endpoint. HTTP 202 with `authenticated: false` is an unfinished verification. It grants no access and never refreshes the current session. Send `step: "verify"`, the same `user`, the opaque `challenge` and a `code` to the same endpoint from the same peer. Confirmation also requires the original session cookie. To cancel, send `step: "cancel"`, `user` and `challenge`. HTTP 410 means start again. Keep challenges out of URLs and logs. Clients using the existing single request can continue sending all required credentials together.
+
 The dashboard limits sessions to 30 minutes idle and 12 hours total. Passive polling does not refresh idle time. After five minutes confirm identity before the next protected non-read request, including POST previews. API clients receiving HTTP 428 with `reauth: true` should POST credentials to `/api/reauth`, retain the new cookie and retry once. A missing revision also uses HTTP 428 without that flag. Do not retry writes on uncertain network outcomes. A fresh CLI login accepts the current single-use code from `PINGHUB_ADMIN_CODE`. Remove it from your environment immediately afterwards.
 
-The restricted viewer receives no proxy configuration, workload logs or per-service addresses. Its security page shows only its own sessions and login events. Independently authenticated webhooks and publisher endpoints retain their own authorization. Local Prometheus access on loopback is separate. Review [session management](https://cheatsheetseries.owasp.org/cheatsheets/Session_Management_Cheat_Sheet.html) when exposing an admin frontend.
+The restricted viewer receives no proxy configuration, workload logs or per-service addresses. Its security page shows only its own sessions and login events. Independently authenticated webhooks and publisher endpoints retain their own authorization. See [Prometheus access](#prometheus-access) for local collectors. Review [session management](https://cheatsheetseries.owasp.org/cheatsheets/Session_Management_Cheat_Sheet.html) when exposing an admin frontend.
 
 ## Dashboard protection
 

@@ -25,9 +25,9 @@ async function configure(mode) {
       consolePage = await context.newPage();
       consolePage.on("request", (request) => { if (new URL(request.url()).pathname === "/api/overview") requests++; });
       await consolePage.goto(base + "/#/overview");
-      await consolePage.getByLabel("User").fill("admin");
-      await consolePage.getByLabel("Password").fill("pinghub-lab-bench");
-      await consolePage.getByRole("button", { name: "Enter", exact: true }).click();
+      await consolePage.getByLabel("Username", { exact: true }).fill("admin");
+      await consolePage.getByLabel("Password", { exact: true }).fill("pinghub-lab-bench");
+      await consolePage.getByRole("button", { name: "Sign in", exact: true }).click();
       await consolePage.getByRole("heading", { name: "System", exact: true }).waitFor();
     }
     if (mode === "hidden") {
