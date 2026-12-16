@@ -32,6 +32,7 @@ pub struct CertStore {
     writer: std::sync::Mutex<()>,
     renew: RwLock<HashSet<String>>,
     retry_after: RwLock<HashMap<String, std::time::Instant>>,
+    pub(crate) staples: super::local::status::Cache,
     pub(crate) issuer: tokio::sync::Mutex<()>,
 }
 
@@ -60,6 +61,7 @@ impl CertStore {
             writer: std::sync::Mutex::new(()),
             renew: RwLock::new(HashSet::new()),
             retry_after: RwLock::new(HashMap::new()),
+            staples: Default::default(),
             issuer: tokio::sync::Mutex::new(()),
         })
     }

@@ -3,6 +3,7 @@
 ## 0.1.2 (unreleased)
 
 - Offer [local HTTPS trust](docs/local-https.md) with consent during a fresh interactive demo. Inspect or remove client trust with `pinghubctl trust` and `pinghubctl untrust`. Renew legacy local site certificates for strict TLS clients while retaining the original CA.
+- Serve signed certificate status for local HTTPS so Windows curl can verify Pinghub sites with revocation checks enabled.
 
 - Ask for a second factor only after verifying the dashboard password. Sign-in and protected changes share six-digit entry, password visibility controls and a separate recovery option. Setup and account settings use a larger QR code. CLI authentication stays compatible.
 

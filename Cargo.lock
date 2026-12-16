@@ -2706,10 +2706,12 @@ dependencies = [
  "rustls-webpki",
  "serde",
  "serde_json",
+ "sha1 0.10.7",
  "time",
  "tokio",
  "tracing",
  "x509-parser 0.16.0",
+ "yasna",
 ]
 
 [[package]]

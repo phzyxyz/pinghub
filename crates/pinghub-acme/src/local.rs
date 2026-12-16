@@ -1,3 +1,5 @@
+pub(crate) mod status;
+
 use std::fs;
 
 use anyhow::{ensure, Context};
@@ -41,7 +43,7 @@ pub fn issue(store: &CertStore, name: &str) -> anyhow::Result<CertRecord> {
 }
 
 pub fn ca_pem(store: &CertStore) -> anyhow::Result<String> {
-    Ok(ca_pair(store, false)?.1)
+    Ok(ca_pair(store, CaMode::LoadOrCreate)?.1)
 }
 
 pub fn ca_download(store: &CertStore) -> anyhow::Result<(String, Vec<u8>)> {
@@ -56,14 +58,20 @@ pub fn ca_download(store: &CertStore) -> anyhow::Result<(String, Vec<u8>)> {
 /// Used only before starting the first interactive demo. Never offer an
 /// existing root, even if another process created it during bootstrap.
 pub fn fresh_demo_ca(store: &CertStore) -> anyhow::Result<String> {
-    Ok(ca_pair(store, true)?.1)
+    Ok(ca_pair(store, CaMode::Fresh)?.1)
 }
 
 fn load_or_create_ca(store: &CertStore) -> anyhow::Result<Issuer<'static, KeyPair>> {
-    Ok(ca_pair(store, false)?.0)
+    Ok(ca_pair(store, CaMode::LoadOrCreate)?.0)
 }
 
-fn ca_pair(store: &CertStore, fresh: bool) -> anyhow::Result<(Issuer<'static, KeyPair>, String)> {
+enum CaMode {
+    Fresh,
+    LoadOrCreate,
+    Existing,
+}
+
+fn ca_pair(store: &CertStore, mode: CaMode) -> anyhow::Result<(Issuer<'static, KeyPair>, String)> {
     let dir = store.dir();
     // Serialize creation with concurrent issuer, download and handoff processes.
     let guard = fs::OpenOptions::new()
@@ -84,7 +92,10 @@ fn ca_pair(store: &CertStore, fresh: bool) -> anyhow::Result<(Issuer<'static, Ke
         "Local CA pair incomplete. Restore the matching ca.pem and ca.key from backup."
     );
     if has_cert {
-        ensure!(!fresh, "Refusing automatic trust of a pre-existing root");
+        ensure!(
+            !matches!(mode, CaMode::Fresh),
+            "Refusing automatic trust of a pre-existing root"
+        );
         let cert_pem = fs::read_to_string(&cert_path)?;
         let key_pem = fs::read_to_string(&key_path)?;
         let key = KeyPair::from_pem(&key_pem).context("parse CA key")?;
@@ -107,6 +118,7 @@ fn ca_pair(store: &CertStore, fresh: bool) -> anyhow::Result<(Issuer<'static, Ke
         let issuer = Issuer::from_ca_cert_pem(&cert_pem, key).context("parse CA certificate")?;
         return Ok((issuer, cert_pem));
     }
+    ensure!(!matches!(mode, CaMode::Existing), "Missing local CA");
     ensure!(
         !store
             .list()

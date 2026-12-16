@@ -80,6 +80,37 @@ loopback and `localhost` always refers to the client itself.
 | Ubuntu / Debian | The system CA bundle is shared by all users. Install the OS `ca-certificates` package first. Run the CLI as yourself. Only the install, removal and refresh utilities request sudo. |
 | Other stores | Restart the browser if necessary. Browsers, language runtimes, containers or managed devices may have separate stores. Check the actual HTTPS connection. For a single command, prefer an explicit CA file. |
 
+## Windows and certificate status
+
+Windows curl uses Schannel. It can trust the root and still reject a local
+site if the server supplies no revocation information. Pinghub now includes
+a signed OCSP response in the TLS handshake when a client requests one.
+This works with a trusted root or a per-request CA file. An upgrade can
+reuse an existing Pinghub root and current 90-day leaf. Restart the server
+with its original data directory. No additional trust installation is needed.
+
+The local issuer signs only for a current, verified internal leaf. The
+certificate worker caches the response in memory for up to an hour and
+attempts refresh 15 minutes before expiry. It never extends the response
+past certificate expiry. Failed refreshes can reuse an unexpired response
+for that exact certificate. Without a valid response, clients that require
+revocation status may reject HTTPS. Check the server clock, certificate
+worker logs and access to the original matching CA files. Keep verification
+enabled.
+
+For .NET clients using a custom trust store, set both
+`SocketsHttpHandler.SslOptions.CertificateRevocationCheckMode` and
+`X509ChainPolicy.RevocationMode` to `X509RevocationMode.Online`.
+In the Windows 11 test with .NET 10.0.16, setting only the chain policy
+returned `RevocationStatusUnknown` for both TLS 1.2 and TLS 1.3.
+
+There is no public status endpoint or external lookup for this private CA.
+A replaced certificate stops receiving new responses, but an existing
+response can remain valid until its next update. Clients that do not check
+OCSP may still accept the certificate until expiry. If a private key is
+compromised, remove the old root from clients and replace it. Public ACME
+and operator-supplied chains retain their own status handling.
+
 ## Automation and recovery
 
 `--status` inspects the selected certificate and reports its local store
@@ -118,6 +149,9 @@ Build the UI, then build the daemon and CLI together with
 `cargo test --locked -p pinghub-trust -p pinghub-acme`. Set
 `PINGHUB_BIN` to the daemon and run `python scripts/lab-trust.py`.
 The default test checks TLS, authenticated CA download, the fingerprint
-and refusal without consent. Only use `--disposable-ubuntu` inside an
+and refusal without consent. On Windows and macOS it also checks native
+curl with the CA scoped to the command and rejects unknown roots and
+incorrect hostnames. Where supported, OpenSSL independently requires a
+valid TLS 1.3 staple. Only use `--disposable-ubuntu` inside an
 expendable Ubuntu Docker container with system CA tools. That flag changes
 the container's system trust and checks byte-for-byte restoration.

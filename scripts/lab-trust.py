@@ -10,6 +10,7 @@ import json
 import os
 from pathlib import Path
 import secrets
+import shutil
 import socket
 import ssl
 import subprocess
@@ -24,6 +25,53 @@ MUTATE = sys.argv[1:] == ["--disposable-ubuntu"]
 if MUTATE and not (sys.platform == "linux" and Path("/.dockerenv").exists()
                    and "ID=ubuntu" in Path("/etc/os-release").read_text()):
     sys.exit("The system trust test requires a disposable Ubuntu Docker container.")
+
+
+def native_https(ca, port):
+    # Scope trust to one connection. Never change the machine's revocation policy.
+    if os.name == "nt":
+        curl = Path(os.environ["SystemRoot"]) / "System32" / "curl.exe"
+        version = subprocess.check_output([curl, "-q", "-V"], text=True)
+        assert "Schannel" in version, version
+    elif sys.platform == "darwin":
+        curl = Path("/usr/bin/curl")
+    else:
+        return
+
+    def request(host, *flags):
+        return subprocess.run(
+            [curl, "-q", "--noproxy", "*", "-4", "-fsS", "--max-time", "8",
+             "--output", os.devnull, "--write-out", "%{http_code}", *flags, f"https://{host}:{port}/"],
+            capture_output=True, text=True, timeout=12,
+        )
+
+    trusted = ["--cacert", str(ca)]
+    for flags in [[], ["--tls-max", "1.2"]]:
+        r = request("localhost", *trusted, *flags)
+        assert r.returncode == 0 and r.stdout == "200", (r.returncode, r.stderr, r.stdout)
+    for r in [request("localhost"), request("127.0.0.1", *trusted)]:
+        assert r.returncode in (35, 60) and r.stdout == "000", (r.returncode, r.stderr, r.stdout)
+    print("PASS native curl with default checks and TLS 1.2, rejection of unknown CA and wrong hostname")
+
+
+def verify_staple(ca, port):
+    # OpenSSL 3.6+ can independently require a signed, matching OCSP response.
+    openssl = shutil.which("openssl")
+    if not openssl:
+        return
+    help_text = subprocess.run([openssl, "s_client", "-help"], capture_output=True, text=True, timeout=8)
+    if "-ocsp_check_leaf" not in help_text.stdout + help_text.stderr:
+        return
+    # In TLS 1.2 CertificateStatus follows certificate verification. OpenSSL's
+    # -ocsp_check_leaf works only in TLS 1.3. Schannel exercises both above.
+    r = subprocess.run(
+        [openssl, "s_client", "-connect", f"127.0.0.1:{port}", "-servername", "localhost",
+         "-verify_hostname", "localhost", "-CAfile", str(ca), "-verify_return_error",
+         "-ocsp_check_leaf", "-status", "-tls1_3"],
+        input="", text=True, capture_output=True, timeout=10,
+    )
+    assert r.returncode == 0 and "Cert Status: good" in r.stdout, (r.returncode, r.stderr)
+    print("PASS OpenSSL verified the stapled local certificate status over TLS 1.3")
 
 
 def exercise(base):
@@ -107,6 +155,8 @@ def exercise(base):
             else:
                 raise TimeoutError("Could not verify demo HTTPS")
             untrusted()
+            native_https(ca, tls)
+            verify_staple(ca, tls)
             pem = ca.read_bytes()
             pin = hashlib.sha256(ssl.PEM_cert_to_DER_cert(pem.decode())).hexdigest()
             assert api("GET", "ca")[0] in (401, 403)
