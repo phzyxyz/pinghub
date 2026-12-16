@@ -17,13 +17,13 @@ concurrency:
 jobs:
   native:
     name: ${{ matrix.os }} / ${{ github.event_name == 'workflow_dispatch' && 'release rehearsal' || 'checks' }}
-    # Routine runs use Linux. A manual run tests unsigned packages on all three hosts.
+    # Routine runs use Linux. A manual run tests unsigned packages on Linux, macOS and both Windows Server versions.
     strategy:
       fail-fast: false
       matrix:
-        os: ${{ fromJSON(github.event_name == 'workflow_dispatch' && '["ubuntu-24.04","macos-15","windows-2025"]' || '["ubuntu-24.04"]') }}
+        os: ${{ fromJSON(github.event_name == 'workflow_dispatch' && '["ubuntu-24.04","macos-15","windows-2022","windows-2025"]' || '["ubuntu-24.04"]') }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 60
+    timeout-minutes: ${{ github.event_name == 'workflow_dispatch' && matrix.os == 'ubuntu-24.04' && 90 || 60 }}
     defaults:
       run:
         shell: bash
@@ -51,6 +51,17 @@ jobs:
         with:
           python-version: '3.14'
 
+      - name: Confirm the Windows Server edition
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $os = Get-CimInstance Win32_OperatingSystem
+          $os | Select-Object Caption, Version, ProductType, OSArchitecture
+          $year = "${{ matrix.os }}".Split('-')[1]
+          if ($os.ProductType -ne 3 -or $os.Caption -notmatch $year) {
+            throw 'Expected a Windows Server runner matching the matrix'
+          }
+
       - name: Build the embedded dashboard
         working-directory: ui
         run: |
@@ -76,6 +87,10 @@ jobs:
           cargo fetch --locked
           python scripts/lab-licenses.py
           python scripts/lab-image-licenses.py
+
+      - name: Exercise the Linux package ABI gate
+        if: runner.os == 'Linux'
+        run: python scripts/lab-linux-abi.py
 
       - name: Verify release signature handling with disposable keys
         if: runner.os == 'Linux'
@@ -117,13 +132,25 @@ jobs:
       - name: Test the Rust workspace
         run: cargo test --locked --workspace --profile "$PROFILE" --no-fail-fast -- --test-threads=2
 
+      - name: Select the binaries for live tests
+        run: |
+          if [ "$PROFILE" = dev ]; then
+            echo "PINGHUB_BIN=$GITHUB_WORKSPACE/target/debug/pinghubd" >> "$GITHUB_ENV"
+          else
+            if [ "$RUNNER_OS" = Linux ]; then
+              bash scripts/package-linux.sh "$RUNNER_TEMP/pinghub-package"
+            else
+              python scripts/package-release.py "$RUNNER_TEMP/pinghub-package"
+            fi
+            python scripts/lab-archive.py "$RUNNER_TEMP/pinghub-package" >> "$GITHUB_ENV"
+          fi
+
       - name: Install the locked Chromium headless shell
         if: runner.os == 'Linux'
         run: node ui/node_modules/playwright/cli.js install --with-deps --only-shell chromium
 
       - name: Exercise disposable servers and WebAssembly plugins
         env:
-          PINGHUB_BIN: ${{ github.workspace }}/target/${{ env.PROFILE == 'dev' && 'debug' || 'release' }}/pinghubd${{ runner.os == 'Windows' && '.exe' || '' }}
           PINGHUB_TEST_WASM: '1'
           PINGHUB_TEST_PLUGIN_UI: ${{ runner.os == 'Linux' && '1' || '' }}
           PINGHUB_FIRST_USE_BROWSER: ${{ runner.os == 'Linux' && '1' || '' }}
@@ -136,10 +163,4 @@ jobs:
 
       - name: Check the live dashboard and proxy in Chromium
         if: runner.os == 'Linux'
-        env:
-          PINGHUB_BIN: ${{ github.workspace }}/target/${{ env.PROFILE == 'dev' && 'debug' || 'release' }}/pinghubd
         run: python scripts/lab-browser.py chromium e2e
-
-      - name: Rehearse an unsigned native package on this runner
-        if: github.event_name == 'workflow_dispatch'
-        run: python scripts/package-release.py "$RUNNER_TEMP/pinghub-package"

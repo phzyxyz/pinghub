@@ -379,7 +379,8 @@ Workloads supports `?offset=0&profile=http` with total and pages of up to 200 ro
 ## Building a release
 
 Build production console assets with `npm ci` and `npm run build` from `ui`.
-Set `PINGHUB_BUILD_ID` to the full clean Git commit. Build the daemon, CLI
+Build from a clean checkout and set `PINGHUB_BUILD_ID` to the full Git commit.
+For macOS and Windows, build the daemon, CLI
 and [optional monitor companion](plugins.md) with
 `cargo build --locked --release -p pinghubd -p pinghub-plugin`.
 
@@ -389,7 +390,24 @@ in `deny.toml` allows MPL 2.0 for the five reviewed versions. Review source
 availability before changing those entries. Run `python3 scripts/lab-licenses.py`
 after installing the dashboard dependencies to check notice coverage.
 
-Run `python3 scripts/package-release.py OUTPUT` in that build environment.
+On Linux, use the pinned glibc 2.34 builder. From the repository root,
+with Docker running and the console built from this commit, run
+
+```sh
+export PINGHUB_BUILD_ID="$(git rev-parse HEAD)"
+cargo fetch --locked
+bash scripts/package-linux.sh /path/to/new-output
+```
+
+The default target is Linux x86-64. Set `DOCKER_DEFAULT_PLATFORM=linux/arm64`
+for an ARM64 rehearsal. The script uses the locked Rust downloads and
+prebuilt console. The build and packaging run offline as an unprivileged
+user after the builder installs its prerequisites. Do not replace the host
+libc. Test the extracted archive on its target architecture before signing.
+See [Linux compatibility](releases.md#linux-compatibility).
+
+On macOS and Windows run `python3 scripts/package-release.py OUTPUT`.
+The Linux builder runs that same packager internally.
 Use Python 3.12 or newer for packaging. Keep the Cargo registry cache and
 the Rust toolchain's standard library copyright file available. The release
 script checks registry archives against the lockfile and includes the

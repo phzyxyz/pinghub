@@ -2,6 +2,7 @@
 
 ## 0.1.2 (unreleased)
 
+- Build native Linux packages against glibc 2.34 and check all three binaries before packaging. See [Linux compatibility](docs/releases.md#linux-compatibility).
 - Offer [local HTTPS trust](docs/local-https.md) with consent during a fresh interactive demo. Inspect or remove client trust with `pinghubctl trust` and `pinghubctl untrust`. Renew legacy local site certificates for strict TLS clients while retaining the original CA.
 - Serve signed certificate status for local HTTPS so Windows curl can verify Pinghub sites with revocation checks enabled.
 

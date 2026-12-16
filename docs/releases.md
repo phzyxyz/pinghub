@@ -2,6 +2,21 @@
 
 Download the three files for your platform from [GitHub Releases](https://github.com/phzyxyz/pinghub/releases). A valid signature identifies the bytes signed by the Pinghub publisher. It does not certify that the build passed production qualification. The signature covers the archive through a SHA-256 receipt. Apple notarization, Windows executable signing and plugin trust are separate.
 
+## Linux compatibility
+
+Native archives built for 0.1.2 target glibc 2.34 or newer. Check the
+host with `getconf GNU_LIBC_VERSION` and match `uname -m` to the archive.
+This requirement applies to the native binaries. The Docker image includes
+its own userspace. A musl-only host needs a different build or a compatible
+container. Older downloads retain their original requirements.
+
+The [packager](../scripts/package-release.py) requires GNU readelf on Linux.
+It checks the ELF architecture, dynamic loader and versioned glibc imports
+for the daemon, CLI and plugin tool before running them. It records the
+baseline and per-binary requirements in `manifest.json` under `linux`.
+This check alone cannot establish kernel, service manager or trust-store
+compatibility. See the [build procedure](operations.md#building-a-release).
+
 ## Before extracting
 
 Use the archive for your OS and CPU, its `.sha256` file and its `.sha256.sig` file. Keep all three original names together in a private folder. For Docker, use the **outer tar** containing the image and its sources.
