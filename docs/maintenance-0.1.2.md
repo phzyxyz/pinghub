@@ -1,6 +1,6 @@
 # Pinghub 0.1.2 maintenance review
 
-16 December 2026 · local candidate based on 69575d4 · feature freeze
+16 December 2026 · local application build `c66dd09` · feature freeze
 
 ## Release decision
 
@@ -11,7 +11,7 @@ Keep 0.1.1 available. Native validation and disposable signing rehearsals passed
 | Finding | Resolution | Scope and trade-off |
 | --- | --- | --- |
 | A management listener on loopback can sit behind a gateway. Its bind address alone cannot establish that a metrics request is local. | Require an administrator session by default. Permit anonymous local scraping only with the explicit [collector setting](first-use.md#prometheus-access), loopback bind and peer, and a compatible origin and recovery configuration. | Existing private collectors need a configuration change. Never forward a listener with this opt-in enabled. |
-| People confused the first-use code with the email or authenticator PIN. | Keep the one-time proof of server ownership. Label the expected length, show optional service and container instructions and catch malformed input before submitting it. | No additional account or third-party service required. Password and recovery code handling are unchanged. |
+| People confused the first-use code with the email or authenticator PIN. | Keep the one-time proof of server ownership. Label the expected length, show optional service and container instructions and catch malformed input before submitting it. | No additional account or third-party service required. Password sign-in and recovery follow the two-step flow below. |
 | Applying config during listener startup could encounter a port already held by the same process. | Cover socket adoption and registration with the locks used by staging. Release the UDP claim on shutdown. | Limited to listener changes. No extra work on the request path. |
 | The Qdrant lab assumed the host could reach a private container bridge. | Run the existing private-engine check inside the database container for Docker as well as Podman. | The test performs a real insert and vector query. It does not assert host access to a private IP. |
 
@@ -42,9 +42,9 @@ Mac arm64, locked Cargo development profile, production Vite assets, disposable 
 
 A busy Mac produced a native certificate-store I/O failure in Pingora and a Docker control timeout during rollback. Both migration checks passed on isolated reruns. The timeout correctly surfaced as recovery required. A passing rerun does not establish reliable recovery under resource exhaustion. Keep certificate verification enabled. The controlled retests below cover both cases. The earlier UDP conflict passed on retry before the listener change and cannot be attributed conclusively to the observed registration gap.
 
-## Native release validation
+## Earlier native release validation
 
-The tested source was `4546a93d03a6ab5e6db97f5388c42d71e6c9a2ef`. Each machine built locked release binaries and the production dashboard, which measured 106.53 KiB compressed against the 120 KiB limit. The only subsequent test change, `f3917d8`, selects the two database dropdowns by accessible role and name. No application binary changed for this retest.
+The tested source was `4546a93d03a6ab5e6db97f5388c42d71e6c9a2ef`. Each machine built locked release binaries and the production dashboard, which measured 106.53 KiB compressed against the 120 KiB limit. The database test change in `f3917d8` selects the two database dropdowns by accessible role and name. The new two-step sign-in work is reported separately below.
 
 | Platform | Rust workspace | Reliability | First use | Security | Plugins | Chromium UI | End to end |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -56,7 +56,7 @@ Counts are passes across the main runs and targeted retests. FastAPI ran separat
 
 Each local archive passed extraction, manifest and file hash checks, version checks for all three executables and the offline Hostinger example. Each archive receipt verified with a disposable P-256 key. Appending bytes to the archive failed verification as expected. The keys and rehearsal packages were discarded.
 
-## Controlled retests
+## Earlier controlled retests
 
 Each machine ran an independent native release proxy, local Node origin and loopback load client. The client offered 1,000 requests/s for 120 seconds with up to 16 keep-alive sockets, 256-byte responses, 32 KiB responses and periodic one-second streams. The table gives request latency from dispatch, followed by p99 including client scheduling delay. This was a regression check on shared lab machines. It does not measure production capacity or compare different servers.
 
@@ -86,9 +86,58 @@ The lab checked private host port bindings. PostgreSQL 16 and pg16 were covered 
 
 All eight Ubuntu migration cases passed, including Nginx, Caddy, Traefik and Apache HTTP Server, changed source, both failure paths and restart during cutover. Temporary lab data and deployment volumes were removed. The Ubuntu MySQL 8.4 tag was restored and all pre-existing image digests were accounted for.
 
-## First-use layout review
+## Two-step sign-in and setup
 
-Chromium compared the published 0.1.1 and the candidate in both themes on disposable accounts. At 1366 × 768 and 1920 × 1080, the authenticator card was 780 × 401 px, the QR code 180 × 180 px, and the six-digit field 512 px wide. The buttons occupy the same width as the QR code, just 12 px below it. This places the final action under the scanning step, away from the verification field. The initial owner form also requires vertical scrolling at 1024 × 600. The candidate adds setup guidance and retains the authenticator layout. A separate design pass can align the field and actions, improve the scan area and preserve compact layouts for short windows.
+The dashboard now asks for **Username** and **Password** first. Password-only accounts go straight to the dashboard. When an account has an authenticator, the next screen accepts the six digits through one input with six visible slots. Recovery appears there only when an unused code exists. A passkey remains a separate sign-in method. Sensitive changes use the same sequence in a confirmation dialog. The existing CLI can send a complete proof in one request. See [Signing in and confirming changes](first-use.md#signing-in-and-confirming-changes).
+
+### What the server verified
+
+- A valid password for an MFA account returned HTTP 202 with no session cookie. Configuration reads stayed unauthorized until the second step succeeded. Neither a wrong password nor an unknown username opened the code screen.
+- Password verification uses the existing store of at most 64 pending operations. An attempt is tied to the account, direct peer, and, for confirmation, the original session. The browser sends the code and challenge without sending the password again.
+- Verification ends after three incorrect codes or two minutes. In a separate timed Mac test, a challenge failed after 122 seconds. The unused recovery code worked with a fresh challenge. Entering the correct password repeatedly did not clear the configured failure limit.
+- Tests covered cancellation, exhausted and reused recovery codes, password change, regeneration, signing out everywhere, daemon restart and session rotation. Host-managed factors worked without offering dashboard recovery.
+
+### Layout and interaction
+
+The 0.1.1 setup screen placed the final action 12 px under a 180 px QR image. The new screen groups the code entry and action together. On Chromium at 1024 × 600 the card measured 804 × 438 px, the QR image 252 × 252 px, and the space below the digits 32 px. The initial owner form also fit at that window size. At 850 × 430 the pairing card measured 804 × 396 px with a 228 px image. The longer owner form still scrolls in short windows. On phones the pairing steps stack vertically.
+
+Both themes were checked with disposable credentials. Tests covered password visibility, leading zeroes, grouped paste, selection and deletion, switching methods, back navigation, the manual setup key, temporary passwords and a virtual WebAuthn authenticator. A WebKit editing discrepancy led to explicit Home and End handling. The small-window fixes also removed a clipped placeholder and an unwanted programmatic heading outline. Keyboard focus indicators remain visible on controls.
+
+### Validation on native systems
+
+The full suite started at `5f596bd`. The Rust implementation did not change afterward. The layout and keyboard fixes at `4de0817` and the first-use bundle split at `c66dd09` received targeted builds and retests. The table counts distinct passing cases across those runs. All fixtures used disposable accounts and local listeners.
+
+| Platform | Rust workspace | Security | First use | Reliability | Plugins | Chromium UI | End to end |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| macOS arm64 | 413 | 15 | 7 | 28 | 5 | 53 | 11 |
+| Ubuntu 26.04.1 x86-64 | 413 | 15 | 7 | 28 | 5 | 53 | 11 |
+| Windows 11 Home Single Language x64 | 415 | 15 | 7 | 27 | 5 | 53 | 11 |
+
+The original Mac browser test looked for a sign-in control while already signed in. The corrected test passed. On Ubuntu a duplicate variable in the new size test prevented that script from starting. After the correction at `aa83ed0`, Ubuntu passed the setup and lockout rerun and then all 15 security cases together on the final build. Each platform passed TypeScript and a local package verification with a disposable key, including rejection of an altered archive. The two license suites passed all nine cases per system. Ten signature cases passed on Mac and Ubuntu and nine on Windows. The Windows suites skipped two POSIX-only cases for PATH isolation and a temporary signer. Windows Server was not tested. Both changed Rust files passed rustfmt. A workspace-wide formatting check still reports differences in untouched files.
+
+### Browser and size checks
+
+Chromium covered the sign-in and setup flows on all three systems. macOS WebKit and Ubuntu Firefox also exercised code editing, recovery, cancellation and confirmation. Firefox passed a separate viewer and host-managed authenticator test on Ubuntu. On Mac, a separate check decoded the rendered QR image at widths of 1024, 850, 768, 390 and 320 CSS pixels in both Chromium and WebKit. It completed enrollment using the decoded key. No real owner secrets were used. Mobile sizes were emulated. Safari itself, physical phone cameras and physical passkey devices were outside this run.
+
+The entry HTML references 106.09 KiB of compressed JavaScript and CSS. Counting lazy resources in new Chromium contexts gave **112.11 KiB for sign-in** and **114.29 KiB for owner setup**, including the entry assets. The latter measured 120.20 KiB before account management was split out. The browser test now checks the 120 KiB limit during setup. Neither screen made an API call during the 6.3-second idle sample after network activity settled. No runtime dependency was added.
+
+### Authentication during proxy traffic
+
+A 45-second run on each platform sent 45,000 mixed requests to a loopback proxy while three authentication checks ran against separate disposable processes on the same host. All three checks finished during traffic. There were no request errors or dropped requests. Dispatch p99 measured 1.40 ms on Mac, 2.60 ms on Ubuntu and 8.30 ms on Windows.
+
+A separate test exercised one process as both the proxy and the dashboard server. Each 30-second window offered 1,000 requests/s with 16 keep-alive sockets, 256-byte and 32 KiB responses and one-second streams. During active windows the test client signed in five times with a password and a fresh recovery code, checked dashboard access before and after verification, then signed out. During comparison windows the same configured proxy ran without sign-ins. The initial pair ran idle first. The two repeat pairs reversed and then restored the order. Latencies measure dispatch to response on a shared machine. Use these samples to compare the test windows only.
+
+| Platform | Initial p99 in ms, idle → sign-ins | First repeat, sign-ins → idle | Second repeat, idle → sign-ins |
+| --- | ---: | ---: | ---: |
+| macOS | 1.35 → 3.10 | 1.20 → 2.35 | 1.75 → 1.30 |
+| Ubuntu | 2.80 → 2.60 | 2.65 → 2.55 | 2.60 → 2.60 |
+| Windows | 5.50 → 8.90 | 5.60 → 4.35 | 3.65 → 3.75 |
+
+The first pair used `4de0817` on Mac and Ubuntu and `c66dd09` on Windows. All repeats used `c66dd09`. The proxy completed all 540,000 requests in these 18 windows without errors or shedding. One Mac login cycle took about 2.7 seconds in the initial pair. Ten subsequent cycles completed in 36.6–80.4 ms. The original p99 increase did not recur on Mac. The Ubuntu comparisons stayed within 0.20 ms. Windows p99 rose in the first two comparisons and changed by 0.10 ms in the third.
+
+Two additional Windows comparisons ran after the other suites ended. The first measured 5.30 ms during sign-ins and 5.90 ms idle. The second measured 5.45 ms idle and 5.40 ms during sign-ins. All 120,000 requests completed without errors or shedding. The initial increase did not persist in those runs. These tests do not isolate the cause of the earlier outliers or establish a production latency bound.
+
+Across the separate-process and same-process checks the saved logs account for 795,000 completed requests with zero errors or shedding. The Mac and Ubuntu labs each handled 225,000 and Windows handled 345,000. Temporary test environments and workspace fixtures were removed on all three systems.
 
 ## Release boundary
 
