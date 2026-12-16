@@ -10,6 +10,8 @@ import tempfile
 import time
 import urllib.request
 
+from lab_ports import reserve_tls_port
+
 ROOT = Path(__file__).resolve().parent.parent
 
 
@@ -18,10 +20,11 @@ def exercise(suite):
         base = Path(directory)
         with ExitStack() as stack:
             ports = []
-            for _ in range(4):
+            for _ in range(3):
                 listener = stack.enter_context(socket.socket())
                 listener.bind(("127.0.0.1", 0))
                 ports.append(listener.getsockname()[1])
+            ports.insert(1, reserve_tls_port(stack))
             # --demo serves its own whoami. Never rely on someone else's service.
             probe = stack.enter_context(socket.socket())
             probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)

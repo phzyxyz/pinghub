@@ -18,6 +18,8 @@ import sys
 import tempfile
 import time
 
+from lab_ports import reserve_tls_port
+
 ROOT = Path(__file__).resolve().parents[1]
 BIN = Path(os.environ["PINGHUB_BIN"]).resolve()
 CTL = BIN.with_name("pinghubctl" + BIN.suffix)
@@ -52,6 +54,12 @@ def native_https(ca, port):
     for r in [request("localhost"), request("127.0.0.1", *trusted)]:
         assert r.returncode in (35, 60) and r.stdout == "000", (r.returncode, r.stderr, r.stdout)
     print("PASS native curl with default checks and TLS 1.2, rejection of unknown CA and wrong hostname")
+    if os.name == "nt" and (os.environ.get("GITHUB_ACTIONS") or shutil.which("pwsh")):
+        subprocess.run(
+            ["pwsh", "-NoProfile", "-NonInteractive", "-File",
+             str(Path(__file__).with_name("lab-windows-https.ps1")), "-CaFile", str(ca), "-Port", str(port)],
+            check=True, timeout=40,
+        )
 
 
 def verify_staple(ca, port):
@@ -78,10 +86,11 @@ def exercise(base):
     env = {k: v for k, v in os.environ.items() if not k.startswith("PINGHUB_")}
     with ExitStack() as stack:
         ports = []
-        for _ in range(4):
+        for _ in range(3):
             listener = stack.enter_context(socket.socket())
             listener.bind(("127.0.0.1", 0))
             ports.append(listener.getsockname()[1])
+        ports.insert(1, reserve_tls_port(stack))
         probe = stack.enter_context(socket.socket())
         probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         probe.bind(("127.0.0.1", 3000))
