@@ -105,9 +105,9 @@ try {
   await page.goto(input.url);
   await heading("Create administrator");
   page.off("response", collect);
-  let bytes = 0;
-  for (const asset of assets.values()) bytes += gzipSync(await asset.body(), { level: 9 }).length;
-  assert(bytes > 0 && bytes <= 120 * 1024, "First-use JS and CSS (gzip bytes): " + bytes);
+  let assetBytes = 0;
+  for (const asset of assets.values()) assetBytes += gzipSync(await asset.body(), { level: 9 }).length;
+  assert(assetBytes > 0 && assetBytes <= 120 * 1024, "First-use JS and CSS (gzip bytes): " + assetBytes);
   await layouts("owner");
   await eye("New password");
   await eye("Confirm password");
