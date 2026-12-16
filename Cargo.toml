@@ -6,6 +6,7 @@ members = [
     "crates/pinghub-middleware",
     "crates/pinghub-observe",
     "crates/pinghub-acme",
+    "crates/pinghub-trust",
     "crates/pinghub-proxy",
     "crates/pinghub-admin",
     "crates/pinghub-supervisor",

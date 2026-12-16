@@ -7,7 +7,7 @@ use serde_json::{json, Value};
 
 fn main() {
     if let Err(error) = run() {
-        eprintln!("{error}");
+        eprintln!("{error:#}");
         std::process::exit(1);
     }
 }
@@ -25,6 +25,9 @@ fn package(path: &str) -> Result<String> {
 
 fn run() -> Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
+    if matches!(args.first().map(String::as_str), Some("trust" | "untrust")) {
+        return pinghub_trust::run(&args);
+    }
     if args.first().is_some_and(|arg| arg == "--version" || arg == "-V") {
         println!("pinghubctl {} ({})", env!("CARGO_PKG_VERSION"), option_env!("PINGHUB_BUILD_ID").unwrap_or("local"));
         return Ok(());
@@ -33,10 +36,11 @@ fn run() -> Result<()> {
         .first()
         .is_none_or(|arg| arg == "--help" || matches!(arg.as_str(), "migrate" | "plugins") && args.len() == 1)
     {
+        println!("{}\n", pinghub_trust::HELP);
         println!("pinghubctl plugins list | show ID | inspect FILE | install FILE APPROVAL.json | apply ACTION.json");
         println!("pinghubctl migrate list | preview PLAN.json | show ID | watch ID | start ID | cancel ID | rollback ID");
         println!(
-            "Set PINGHUB_ADMIN_PASSWORD and optionally PINGHUB_ADMIN_USER or PINGHUB_ADMIN_URL. For MFA, set PINGHUB_ADMIN_CODE to a fresh authenticator code."
+            "For plugins and migration, set PINGHUB_ADMIN_PASSWORD and optionally PINGHUB_ADMIN_USER or PINGHUB_ADMIN_URL. For MFA, set PINGHUB_ADMIN_CODE to a fresh authenticator code."
         );
         return Ok(());
     }
@@ -87,10 +91,10 @@ fn run() -> Result<()> {
                 "start" | "cancel" | "rollback" => {
                     ("POST", format!("/api/migration/{id}/{action}"), None, false)
                 }
-                _ => bail!("Run pinghubctl migrate for usage."),
+                _ => bail!("Run pinghubctl --help for usage."),
             }
         }
-        _ => bail!("Run pinghubctl migrate for usage."),
+        _ => bail!("Run pinghubctl --help for usage."),
     };
     let base =
         std::env::var("PINGHUB_ADMIN_URL").unwrap_or_else(|_| "http://127.0.0.1:9080".into());

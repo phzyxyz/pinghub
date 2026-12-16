@@ -14,7 +14,7 @@ use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
-use pinghub_acme::{ca_pem, import_provided, reconcile, CertStore, ChallengeStore, PROVIDED_ISSUER};
+use pinghub_acme::{ca_download, import_provided, reconcile, CertStore, ChallengeStore, PROVIDED_ISSUER};
 use pinghub_config::{
     load_yaml, redact, Config, EntryPoint, HistoryStore, Middleware, Router as RouteSpec, Service,
     ValidationError,
@@ -810,16 +810,20 @@ async fn renew_certificate(State(state): State<Arc<Admin>>, Path(name): Path<Str
 }
 
 async fn local_ca(State(state): State<Arc<Admin>>) -> Response {
-    match ca_pem(&state.certs) {
-        Ok(pem) => (
-            StatusCode::OK,
-            [
-                (header::CONTENT_TYPE, "application/x-pem-file"),
-                (header::CONTENT_DISPOSITION, "attachment; filename=\"pinghub-local-ca.pem\""),
-            ],
-            pem,
-        )
-            .into_response(),
+    match ca_download(&state.certs) {
+        Ok((pem, der)) => {
+            let fingerprint = format!("{:x}", sha2::Sha256::digest(der));
+            (
+                StatusCode::OK,
+                [
+                    (header::CONTENT_TYPE, "application/x-pem-file"),
+                    (header::CONTENT_DISPOSITION, "attachment; filename=\"pinghub-local-ca.pem\""),
+                    (header::CACHE_CONTROL, "no-store"),
+                    (header::HeaderName::from_static("x-pinghub-ca-sha256"), fingerprint.as_str()),
+                ],
+                pem,
+            ).into_response()
+        }
         Err(error) => (StatusCode::NOT_FOUND, Json(msg(error.to_string()))).into_response(),
     }
 }

@@ -794,6 +794,16 @@ async function deep(browserType, name) {
     await page.getByRole("heading", { name: "Certificates" }).waitFor();
     const body = await page.locator("main").innerText();
     if (!/local|valid|certificate/i.test(body)) throw new Error(body.slice(0, 160));
+    await page.getByText("Local HTTPS", { exact: true }).click();
+    await page.getByRole("button", { name: "Show fingerprint" }).click();
+    const panel = page.locator("details").filter({ hasText: "Local HTTPS" });
+    await panel.getByText(/SHA-256 [0-9a-f]{64}/).waitFor({ timeout: 5000 });
+    const link = panel.getByRole("link", { name: "Download CA" });
+    if (await link.getAttribute("href") !== "/api/ca") throw new Error("Missing local CA download");
+    for (const width of [320, 850, 1440]) {
+      await page.setViewportSize({ width, height: 800 });
+      if (await panel.evaluate(el => el.scrollWidth > el.clientWidth + 1)) throw new Error("CA instructions overflow at " + width);
+    }
   });
 
   await check(`${name} a proxied request shows up in the log`, async () => {

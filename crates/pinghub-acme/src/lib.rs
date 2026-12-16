@@ -10,7 +10,7 @@ mod local;
 mod provided;
 mod store;
 
-pub use local::{ca_pem, issue as issue_local};
+pub use local::{ca_download, ca_pem, fresh_demo_ca, issue as issue_local};
 pub use provided::{import as import_provided, ISSUER as PROVIDED_ISSUER};
 pub use store::{CertRecord, CertStore, ChallengeStore};
 
@@ -52,7 +52,7 @@ pub async fn reconcile(
             if local_only && !local {
                 continue;
             }
-            if !visited.insert(name.as_str()) || !needs_issue(store, name) {
+            if !visited.insert(name.as_str()) || !needs_issue(store, name, local) {
                 continue;
             }
             store.mark(name, "renewing", None);
@@ -75,7 +75,7 @@ pub async fn reconcile(
     }
 }
 
-fn needs_issue(store: &CertStore, name: &str) -> bool {
+fn needs_issue(store: &CertStore, name: &str, local: bool) -> bool {
     if let Some(record) = store.get(name) {
         if record.issuer == PROVIDED_ISSUER && !record.cert_pem.is_empty() {
             return false;
@@ -89,8 +89,16 @@ fn needs_issue(store: &CertStore, name: &str) -> bool {
     }
     match store.get(name) {
         None => true,
-        Some(record) => renewal_due(&record, now_unix()),
+        // Pre-trust releases used rcgen's default expiry and omitted the
+        // authority key identifier required by strict TLS clients. Reissue
+        // only these local leaves. Keep the CA and uploaded chains intact.
+        Some(record) => legacy_local_leaf(&record, local) || renewal_due(&record, now_unix()),
     }
+}
+
+fn legacy_local_leaf(record: &CertRecord, local: bool) -> bool {
+    local && record.issuer == "internal"
+        && record.not_after_unix == rcgen::date_time_ymd(4096, 1, 1).unix_timestamp()
 }
 
 fn renewal_due(record: &CertRecord, now: i64) -> bool {
@@ -137,6 +145,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_legacy_internal_leaves_get_a_one_time_reissue() {
+        let dir = std::env::temp_dir().join(format!("pinghub-legacy-ca-{}", std::process::id()));
+        let store = CertStore::open(&dir).unwrap();
+        let mut leaf = issue_local(&store, "localhost").unwrap();
+        assert!(!legacy_local_leaf(&leaf, true));
+        leaf.not_after_unix = rcgen::CertificateParams::default().not_after.unix_timestamp();
+        assert!(legacy_local_leaf(&leaf, true));
+        assert!(!legacy_local_leaf(&leaf, false));
+        leaf.issuer = PROVIDED_ISSUER.to_string();
+        assert!(!legacy_local_leaf(&leaf, true));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn a_short_lived_certificate_renews_in_its_final_third() {
         let mut params = rcgen::CertificateParams::new(vec!["example.test".into()]).unwrap();
         params.not_before = rcgen::date_time_ymd(2025, 1, 1);
@@ -174,7 +196,7 @@ mod tests {
             error: None,
         }).unwrap();
         store.request_renew("app.example.com");
-        assert!(!needs_issue(&store, "app.example.com"));
+        assert!(!needs_issue(&store, "app.example.com", false));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

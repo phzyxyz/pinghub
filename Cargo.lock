@@ -2706,6 +2706,7 @@ dependencies = [
  "rustls-webpki",
  "serde",
  "serde_json",
+ "time",
  "tokio",
  "tracing",
  "x509-parser 0.16.0",
@@ -2906,6 +2907,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "pinghub-trust"
+version = "0.1.2"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "libc",
+ "rcgen",
+ "sha2 0.10.9",
+ "x509-parser 0.16.0",
+]
+
+[[package]]
 name = "pinghubd"
 version = "0.1.2"
 dependencies = [
@@ -2925,6 +2938,7 @@ dependencies = [
  "pinghub-observe",
  "pinghub-proxy",
  "pinghub-supervisor",
+ "pinghub-trust",
  "pingora",
  "pingora-rustls",
  "rustls-pemfile",

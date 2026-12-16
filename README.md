@@ -24,7 +24,7 @@ docker compose -f deploy/compose.demo.yaml up --build
 ```
 
 1. Open [the local dashboard](http://127.0.0.1:9080). On a fresh installation, use the one-time code in the startup output to create your owner account. Keep the output private.
-2. Open **Routes** and find the rule for `localhost`. The demo redirects HTTP on port 8080. Its HTTPS endpoint is `https://localhost:8443/`. The demo uses a private certificate authority. Follow the [local HTTPS walkthrough](https://pinghub.phzyx.xyz/start/) to verify the certificate.
+2. Open **Routes** and find the rule for `localhost`. The demo redirects HTTP on port 8080. Its HTTPS endpoint is `https://localhost:8443/`. A fresh native demo offers to trust its private CA. Press Enter to skip. Use `pinghubctl trust` or `pinghubctl untrust` later. See [Local HTTPS](docs/local-https.md) for the scope, fingerprint and Docker instructions.
 3. In **Workloads**, inspect the service and its traffic. Press **?** on any console page for help.
 
 Stop the demo with Ctrl+C. For Compose, run `docker compose -f deploy/compose.demo.yaml down` to remove the demo containers. The named volume keeps your account and settings.

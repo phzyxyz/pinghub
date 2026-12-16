@@ -33,6 +33,7 @@ const DeploymentsPage = lazy(() => import("./pages/Deployments").then((page) => 
 const WorkloadsPage = lazy(() => import("./pages/Workloads").then((page) => ({ default: page.WorkloadsPage })));
 const PluginsPage = lazy(() => import("./pages/Plugins"));
 const DiagnosticsPage = lazy(() => import("./pages/Diagnostics"));
+const LocalTrust = lazy(() => import("./pages/LocalTrust"));
 const RouteAccess = lazy(() => import("./pages/RouteAccess"));
 
 const RoutesPage = lazy(() => import("./pages/Routes"));
@@ -932,10 +933,10 @@ function Certificates() {
     <>
       <header className="top">
         <div><h1>Certificates</h1><p className="lede">Managed TLS and uploaded certificates.</p></div>
-        <a className="btn ghost" href="/api/ca">Download CA</a>
       </header>
       {error && <p className="error" role="alert">{error}</p>}
       <div className="cluster">
+        <Suspense fallback={null}><LocalTrust /></Suspense>
         <details className="sheet tune">
           <summary>Install your certificate</summary>
           <p className="hint">The name is the hostname on the router. Extra names inside the certificate are served too. The key must match the certificate.</p>

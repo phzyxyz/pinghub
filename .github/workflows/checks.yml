@@ -131,6 +131,7 @@ jobs:
           python scripts/lab-reliability.py
           python scripts/lab-first-use.py
           python scripts/lab-security.py
+          python scripts/lab-trust.py
           python scripts/lab-plugins.py
 
       - name: Check the live dashboard and proxy in Chromium

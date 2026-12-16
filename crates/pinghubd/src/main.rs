@@ -43,12 +43,21 @@ fn main() {
 fn boot() -> anyhow::Result<()> {
     let args = Args::from_env();
     let root = args.root.clone();
+    // Only offer a root we generate ourselves in a fresh native demo.
+    // Never elevate the server or infer consent from a pre-existing config.
+    let fresh_demo = args.demo && !args.explicit && args.inherit.is_none()
+        && create_demo_directory(&root)?;
+    let offer = fresh_demo && !args.no_trust && pinghub_trust::can_offer()
+        && args.admin_port.as_ref().is_none_or(|address| {
+            address.parse::<std::net::SocketAddr>().is_ok_and(|addr| addr.ip().is_loopback())
+        });
     std::fs::create_dir_all(&root)?;
     if args.explicit && !args.config_file.is_file() {
         bail!("configuration file {} does not exist", args.config_file.display());
     }
     let history = Arc::new(HistoryStore::for_file(args.config_file.clone()));
     let mut config = load_or_create(&history, &args)?;
+    let offer = offer && load_yaml(SAMPLE).is_ok_and(|sample| sample == config);
     if let Some(address) = &args.admin_port {
         config.admin.address = address.clone();
     }
@@ -233,6 +242,14 @@ fn boot() -> anyhow::Result<()> {
         server.add_service(background_service("whoami", Whoami));
     }
 
+    if offer {
+        let result = pinghub_acme::fresh_demo_ca(&certs).and_then(|pem| {
+            pinghub_trust::offer(&pem, &cert_dir.join("ca.pem"))
+        });
+        if let Err(error) = result {
+            eprintln!("Local HTTPS trust setup incomplete: {error:#}. Continuing startup.");
+        }
+    }
     let admin_address = snapshot.load().config.admin.address.clone();
     println!("Pinghub");
     println!("  console   http://{admin_address}");
@@ -250,12 +267,27 @@ fn boot() -> anyhow::Result<()> {
     println!("  hosting   http://{host_address}");
     if args.demo {
         println!("  demo      https://localhost:8443  ->  http://127.0.0.1:3000");
-        println!("  trust the local CA from the Certificates page");
+        println!("  trust     pinghubctl trust --status --ca {:?}  (run on the client)", cert_dir.join("ca.pem"));
+        println!("  For Docker or another device, open Certificates → Local HTTPS in the console.");
     }
     for line in &tunnel_lines {
         println!("{line}");
     }
     server.run_forever();
+}
+
+fn create_demo_directory(root: &std::path::Path) -> std::io::Result<bool> {
+    let builder = &mut std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    match builder.create(root) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+        Err(e) => Err(e),
+    }
 }
 
 fn load_or_create(history: &HistoryStore, args: &Args) -> anyhow::Result<pinghub_config::Config> {
@@ -467,6 +499,7 @@ struct Args {
     root: PathBuf,
     config_file: PathBuf,
     demo: bool,
+    no_trust: bool,
     inherit: Option<PathBuf>,
     admin_port: Option<String>,
 }
@@ -476,12 +509,14 @@ impl Args {
         let mut root = PathBuf::from("data");
         let mut config_file = None;
         let mut demo = false;
+        let mut no_trust = false;
         let mut inherit = None;
         let mut admin_port = None;
         let mut args = env::args().skip(1);
         while let Some(arg) = args.next() {
             match arg.as_str() {
                 "--demo" => demo = true,
+                "--no-trust" => no_trust = true,
                 "--inherit" => inherit = args.next().map(PathBuf::from),
                 "--admin-port" => admin_port = args.next(),
                 "--config" => {
@@ -503,7 +538,8 @@ impl Args {
                     std::process::exit(0);
                 }
                 "--help" | "-h" => {
-                    println!("pinghubd [--config data/config.yaml] [--demo]");
+                    println!("pinghubd [--config data/config.yaml] [--demo] [--no-trust]");
+                    println!("  --no-trust skips the first interactive demo's optional CA trust offer");
                     println!("  POST /api/upgrade hands the listen sockets to a new process");
                     std::process::exit(0);
                 }
@@ -518,7 +554,7 @@ impl Args {
         let config_file = config_file.unwrap_or_else(|| root.join("config.yaml"));
         root = config_file.parent().filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| std::path::Path::new(".")).to_path_buf();
-        Self { explicit, root, config_file, demo, inherit, admin_port }
+        Self { explicit, root, config_file, demo, no_trust, inherit, admin_port }
     }
 }
 
