@@ -1,6 +1,8 @@
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { api, send, type Session } from "../api";
 import { register, supportsPasskeys } from "../passkeys";
+import { AuthFrame, CodeInput, Continue, SecretField } from "./AuthFields";
+import { Icon } from "../icons";
 import "./security.css";
 
 type QR = { id: string; size: number; path: string; secret: string };
@@ -78,7 +80,7 @@ function Codes({ value, done }: { value: Result; done: () => void }) {
       </h2>
       <p>
         {value.codes
-          ? "Store these offline. Each code works once with your password. You won’t see these codes again."
+          ? "Store these offline. Each code works once with your password if you lose access to your authenticator. You won’t see them again."
           : "Share this once using a private channel. The recipient must choose a new password on first sign-in."}
       </p>
       <div className="access-list">
@@ -86,9 +88,9 @@ function Codes({ value, done }: { value: Result; done: () => void }) {
           <code key={i}>{c}</code>
         ))}
       </div>
-      <div className="access-actions">
+      <div className="auth-actions">
         <button
-          className="btn ghost"
+          className="auth-secondary"
           onClick={async () => {
             try {
               await navigator.clipboard.writeText(list.join("\n"));
@@ -98,46 +100,46 @@ function Codes({ value, done }: { value: Result; done: () => void }) {
             }
           }}
         >
-          Copy
+          {value.codes ? "Copy codes" : "Copy"}
         </button>
-        <button className="btn" onClick={done}>
-          {value.codes ? "I saved the codes" : "Done"}
+        <button className="auth-primary" onClick={done}>
+          {value.codes ? "I saved the codes" : "Done"}<Icon name="arrowRight" />
         </button>
-        <span role="status">{copied}</span>
       </div>
+      <span role="status">{copied}</span>
     </section>
   );
 }
 
-function Authenticator({ qr }: { qr: QR }) {
+function Authenticator({ qr, busy, back, setup = false, error }: {
+  qr: QR; busy: boolean; back: () => void; setup?: boolean; error?: string;
+}) {
   return (
     <div className="access-qr">
-      <svg
-        role="img"
-        aria-label="Authenticator QR code"
-        shapeRendering="crispEdges"
-        viewBox={"0 0 " + qr.size + " " + qr.size}
-      >
-        <rect width={qr.size} height={qr.size} fill="white" />
-        <path d={qr.path} fill="black" />
-      </svg>
-      <div>
-        <p>Scan with your authenticator app, then enter its code.</p>
+      <div className="auth-scan">
+        <svg role="img" aria-label="Authenticator QR code" shapeRendering="crispEdges"
+          viewBox={"0 0 " + qr.size + " " + qr.size}>
+          <rect width={qr.size} height={qr.size} fill="white" />
+          <path d={qr.path} fill="black" />
+        </svg>
         <details>
           <summary>Enter a setup key instead</summary>
           <code>{qr.secret}</code>
         </details>
-        <label>
-          Six-digit code
-          <input
-            name="otp"
-            autoComplete="one-time-code"
-            inputMode="numeric"
-            required
-            pattern="[0-9]{6}"
-            maxLength={6}
-          />
-        </label>
+      </div>
+      <div>
+        <h2>Scan the QR code</h2>
+        <p>Open your authenticator app, add an account and scan this code.</p>
+        <div className="auth-caption">Six-digit code</div>
+        <CodeInput />
+        {error && <p className="error" role="alert">{error}</p>}
+        {!setup && <small>Verifying ends other sessions and replaces your previous codes.</small>}
+        <div className="auth-actions">
+          <button type="button" className="auth-back" disabled={busy} onClick={back}>
+            <Icon name="back" />{setup ? "Back" : "Cancel"}
+          </button>
+          <Continue busy={busy}>{setup ? "Create account" : "Verify code"}</Continue>
+        </div>
       </div>
     </div>
   );
@@ -146,22 +148,12 @@ function Authenticator({ qr }: { qr: QR }) {
 function PasswordFields() {
   return (
     <>
-      <label>
-        New password
-        <input
-          type="password"
-          autoComplete="new-password"
-          name="password"
-          minLength={15}
-          required
-          aria-describedby="password-length"
-        />
-      </label>
-      <small id="password-length">Use at least 15 characters. A password manager can generate one.</small>
-      <label>
-        Confirm password
-        <input type="password" name="confirm" autoComplete="new-password" required />
-      </label>
+      <div className="auth-passwords">
+        <SecretField label="New password" autoComplete="new-password" name="password"
+          minLength={15} aria-describedby="password-length" />
+        <SecretField label="Confirm password" name="confirm" autoComplete="new-password" />
+      </div>
+      <small id="password-length">Use at least 15 characters.</small>
     </>
   );
 }
@@ -177,6 +169,8 @@ export function Setup({ initial, onIn }: { initial: Session; onIn: OnIn }) {
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const fresh = initial.setup;
+  const title = useRef<HTMLHeadingElement>(null);
+  useEffect(() => { title.current?.focus(); }, [qr]);
   const [factor, wantFactor] = useState(false);
   async function save(e: FormEvent<HTMLFormElement>) {
     e.preventDefault();
@@ -212,87 +206,60 @@ export function Setup({ initial, onIn }: { initial: Session; onIn: OnIn }) {
     }
   }
   return (
-    <main className="login access-setup">
-      <div className="login-card">
-        <div className="mark">
-          <span className="brand-glyph" aria-hidden="true" />
-          Pinghub
-        </div>
-        {complete ? (
-          <Codes value={{ codes: complete.codes }} done={() => onIn(complete.session)} />
-        ) : (
-          <form onSubmit={save}>
-            <h1>{!fresh ? "Choose your password" : qr ? "Add an authenticator" : "Create administrator"}</h1>
-            <div hidden={!!qr}>
-              {fresh ? (
-                <>
-                  <p className="sub">Create a Pinghub account with a new password. Your server login stays separate.</p>
-                  <details className="setup-help">
-                    <summary>Where do I find the setup code?</summary>
-                    <p>Copy the 64 characters after <code>setup code</code> in the latest Pinghub startup output. An email or authenticator code won’t work here.</p>
-                    <p>For a systemd service named pinghub, run this on the server in a private terminal:</p>
-                    <code>sudo journalctl -b -u pinghub -o cat | grep 'setup code' | tail -1</code>
-                    <p>For Docker, open the container logs. Restarting Pinghub replaces an unused code. If someone else manages this server, ask them to complete setup.</p>
-                  </details>
-                  <label>
-                    Setup code
-                    <input name="token" type="password" placeholder="64-character server setup code" autoComplete="off" required />
-                  </label>
-                  <label>
-                    Username
-                    <input name="user" autoComplete="username" defaultValue="admin" maxLength={48} required />
-                  </label>
-                </>
-              ) : (
-                <p>
-                  Replace the temporary password for <strong>{initial.user}</strong> to continue.
-                </p>
-              )}
-              <PasswordFields />
-              {fresh && (
-                <label className="check">
-                  <input type="checkbox" checked={factor} onChange={(e) => wantFactor(e.target.checked)} />
-                  Set up an authenticator now
+    <AuthFrame size={complete || qr ? "wide" : "owner"}>
+      {complete ? (
+        <Codes value={{ codes: complete.codes }} done={() => onIn(complete.session)} />
+      ) : (
+        <form onSubmit={save}>
+          <h1 ref={title} tabIndex={-1}>{!fresh ? "Choose your password" : qr ? "Add an authenticator" : "Create administrator"}</h1>
+          <div hidden={!!qr} className="auth-owner">
+            {fresh ? (
+              <>
+                <p>This account is for the Pinghub dashboard. Your server login stays separate.</p>
+                <details className="setup-help">
+                  <summary>Where do I find the setup code?</summary>
+                  <p>Copy the 64 characters after <code>setup code</code> in the latest Pinghub startup output. An email or authenticator code won’t work here.</p>
+                  <p>For a systemd service named pinghub, run this on the server in a private terminal:</p>
+                  <code>sudo journalctl -b -u pinghub -o cat | grep 'setup code' | tail -1</code>
+                  <p>For Docker, open the container logs. Restarting Pinghub replaces an unused code. If someone else manages this server, ask them to complete setup.</p>
+                </details>
+                <SecretField label="Setup code" name="token" placeholder="64-character server setup code" autoComplete="off" />
+                <label className="auth-field">
+                  Username
+                  <input name="user" autoComplete="username" autoCapitalize="none" spellCheck={false} defaultValue="admin" maxLength={48} required />
                 </label>
-              )}
-            </div>
-            {qr && <Authenticator qr={qr} />}
-            {error && (
-              <p className="error" role="alert">
-                {error}
+              </>
+            ) : (
+              <p>
+                Replace the temporary password for <strong>{initial.user}</strong> to continue.
               </p>
             )}
-            <div className="access-actions">
-              <button className="btn" disabled={busy}>
-                {!fresh ? "Save password" : factor && !qr ? "Continue" : "Create account"}
-              </button>
-              {qr && (
-                <button
-                  type="button"
-                  className="btn ghost"
-                  disabled={busy}
-                  onClick={() => {
-                    setQR(undefined);
-                    setError("");
-                  }}
-                >
-                  Back
-                </button>
-              )}
+            <PasswordFields />
+            {fresh && (
+              <label className="check">
+                <input type="checkbox" checked={factor} onChange={(e) => wantFactor(e.target.checked)} />
+                Set up an authenticator now
+              </label>
+            )}
+          </div>
+          {qr ? (
+            <Authenticator qr={qr} setup busy={busy} error={error}
+              back={() => { setQR(undefined); setError(""); }} />
+          ) : (
+            <>
+              {error && <p className="error" role="alert">{error}</p>}
+              <Continue busy={busy}>{!fresh ? "Save password" : factor ? "Continue" : "Create account"}</Continue>
               {!fresh && (
-                <button
-                  type="button"
-                  className="btn ghost"
-                  onClick={() => api.logout().then(() => location.reload())}
-                >
+                <button type="button" className="auth-secondary" disabled={busy}
+                  onClick={() => api.logout().then(() => location.reload())}>
                   Sign out
                 </button>
               )}
-            </div>
-          </form>
-        )}
-      </div>
-    </main>
+            </>
+          )}
+        </form>
+      )}
+    </AuthFrame>
   );
 }
 
@@ -406,7 +373,7 @@ export default function Security({ onIdentity }: { onIdentity: OnIn }) {
           Activity records could not be read or saved. Check storage and permissions on the host.
         </p>
       )}
-      {error && (
+      {error && !qr && (
         <p role="alert" className="error">
           {error}
         </p>
@@ -417,7 +384,7 @@ export default function Security({ onIdentity }: { onIdentity: OnIn }) {
         </p>
       )}
       {secret ? (
-        <article className="card">
+        <article className="card access-copy">
           <Codes value={secret} done={() => reveal(undefined)} />
         </article>
       ) : (
@@ -487,14 +454,7 @@ export default function Security({ onIdentity }: { onIdentity: OnIn }) {
                       );
                     }}
                   >
-                    <Authenticator qr={qr} />
-                    <div className="access-actions">
-                      <button className="btn">Verify code</button>
-                      <button type="button" className="btn ghost" onClick={clear}>
-                        Cancel
-                      </button>
-                    </div>
-                    <small>Verifying ends other sessions and replaces your previous codes.</small>
+                    <Authenticator qr={qr} busy={busy} back={clear} error={error} />
                   </form>
                 )}
                 <div className="access-row">

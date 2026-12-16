@@ -6,6 +6,7 @@ use webauthn_rs::prelude::{PasskeyAuthentication, PasskeyRegistration, Webauthn,
 const LIFE: Duration = Duration::from_secs(120);
 
 pub(super) enum Ceremony {
+    Password { peer: IpAddr, attempts: u8 },
     Otp(String),
     Policy(safeguards::Policy, u64, IpAddr),
     Register(PasskeyRegistration, String),
@@ -66,6 +67,30 @@ impl Pending {
             .map(|c| c.kind)
             .ok_or_else(|| bad("This request expired. Start again."))
     }
+    // Only charged after matching the account, peer and original session.
+    // A retry must never extend the original two-minute deadline.
+    pub fn password_attempt(
+        &mut self,
+        id: &str,
+        user: &str,
+        session: &str,
+        ip: IpAddr,
+    ) -> Option<u8> {
+        let c = self.0.get_mut(id)?;
+        let Ceremony::Password { peer, attempts } = &mut c.kind else {
+            return None;
+        };
+        if c.user != user || c.session != session || *peer != ip || c.until <= Instant::now() {
+            return None;
+        }
+        *attempts = attempts.checked_sub(1)?;
+        Some(*attempts)
+    }
+
+    pub fn discard(&mut self, id: &str) {
+        self.0.remove(id);
+    }
+
     pub fn otp(
         &mut self,
         id: &str,
@@ -283,5 +308,46 @@ impl Request<'_> {
         // Drop other challenges for this account after updating the stored counter.
         pending.clear(&p.user);
         self.issue(db, &p.user, "Passkey", p.renew, None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn password_challenges_bind_context_and_expire_without_refresh() {
+        let mut pending = Pending::default();
+        let peer = IpAddr::from([127, 0, 0, 1]);
+        let ticket = || Ceremony::Password { peer, attempts: 3 };
+        let id = pending.put("owner", "session", ticket());
+        let until = pending.0[&id].until;
+        assert_eq!(
+            pending.password_attempt(&id, "other", "session", peer),
+            None
+        );
+        assert_eq!(pending.password_attempt(&id, "owner", "", peer), None);
+        assert_eq!(
+            pending.password_attempt(&id, "owner", "session", IpAddr::from([127, 0, 0, 2])),
+            None
+        );
+        assert_eq!(
+            pending.password_attempt(&id, "owner", "session", peer),
+            Some(2)
+        );
+        assert_eq!(pending.0[&id].until, until);
+        pending.0.get_mut(&id).unwrap().until = Instant::now();
+        assert_eq!(
+            pending.password_attempt(&id, "owner", "session", peer),
+            None
+        );
+        pending.expire();
+        assert!(pending.0.is_empty());
+        for _ in 0..70 {
+            pending.put("owner", "", ticket());
+        }
+        assert_eq!(pending.0.len(), 64);
+        pending.clear("owner");
+        assert!(pending.0.is_empty());
     }
 }

@@ -138,6 +138,86 @@ class Console(unittest.TestCase):
         self.call("logout",{})
         self.assertFalse(self.call("login",auth)["mfa"])
 
+    def test_password_challenge_and_session_rotation(self):
+        self.owner()
+        codes = self.enroll()
+        auth = dict(user="alice", password=self.password, step="password")
+        original = self.f.cookie
+        self.f.cookie = ""
+        self.assertNotIn("codeAvailable", self.call("session"))
+        self.assertEqual(self.call("login", dict(auth, password="wrong"), 401),
+                         self.call("login", dict(auth, user="missing"), 401))
+        status, result, headers = self.f.request("login", auth)
+        self.assertEqual(status, 202)
+        self.assertNotIn("Set-Cookie", headers)
+        self.assertEqual(headers["Cache-Control"], "no-store")
+        self.assertEqual(set(result), {"authenticated", "challenge", "recovery"})
+        self.assertFalse(result["authenticated"])
+        self.assertTrue(result["recovery"])
+        self.assertFalse(self.call("session")["authenticated"])
+        self.call("config", expected=401)
+        proof = dict(user="alice", challenge=result["challenge"], step="verify", code=codes[0])
+        self.call("login", dict(proof, user="someone"), 410)
+        self.call("login", dict(proof, password=self.password), 422)
+        self.f.cookie = original
+        self.call("reauth", proof, 410)
+        self.f.cookie = ""
+        self.call("login", dict(proof, code="bad"), 401)
+        self.assertTrue(self.call("login", proof)["authenticated"])
+        self.call("login", dict(proof, code=codes[1]), 410)
+        self.assertEqual(self.call("security")["remaining"], 9)
+        self.assertEqual(self.call("security")["history"][0]["method"], "Recovery code")
+        second = self.f.cookie
+        proof.update(challenge=self.call("reauth", auth, 202)["challenge"], code=codes[1])
+        self.f.cookie = original
+        self.call("reauth", proof, 410)
+        self.f.cookie = second
+        self.call("login", proof, 410)
+        self.call("reauth", proof)
+        self.assertNotEqual(self.f.cookie, second)
+        self.f.cookie = second
+        self.call("config", expected=401)
+
+    def test_challenge_cancellation_attempt_limit_and_revocation(self):
+        self.owner()
+        codes = self.enroll()
+        auth = dict(user="alice", password=self.password, step="password")
+        def begin():
+            return dict(user="alice", step="verify", code=codes[0],
+                        challenge=self.call("login", auth, 202)["challenge"])
+        proof = begin()
+        self.call("login", dict(user="alice", step="cancel", challenge=proof["challenge"]))
+        self.call("login", proof, 410)
+        proof = begin()
+        for status in [401, 401, 410]:
+            self.call("login", dict(proof, code="invalid"), status)
+        self.call("login", proof, 410)
+        self.assertEqual(self.call("security")["remaining"], 10)
+        proof = begin()
+        self.call("security", dict(action="regenerate"))
+        self.call("login", proof, 410)
+        proof = begin()
+        self.call("logout/all", {})
+        self.call("login", proof, 410)
+        proof = begin()
+        self.f.stop()
+        self.start()
+        self.call("login", proof, 410)
+        self.assertFalse(self.call("session")["authenticated"])
+
+    def test_exhausted_recovery_codes_and_password_change(self):
+        self.owner()
+        codes = self.enroll()
+        auth = dict(user="alice", password=self.password, step="password")
+        for code in codes:
+            ticket = self.call("login", auth, 202)
+            self.assertTrue(ticket["recovery"])
+            self.call("login", dict(user="alice", step="verify", challenge=ticket["challenge"], code=code))
+        ticket = self.call("login", auth, 202)
+        self.assertFalse(ticket["recovery"])
+        self.call("security", dict(action="password", password=secrets.token_hex(20)))
+        self.call("login", dict(user="alice", step="verify", challenge=ticket["challenge"], code=codes[0]), 410)
+
     def test_sessions_and_login_history(self):
         self.owner()
         self.call("login",dict(user="alice",password="wrong"),401)

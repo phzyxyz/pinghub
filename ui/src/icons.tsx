@@ -1,3 +1,4 @@
+import { useState } from "react";
 import type { ComponentPropsWithoutRef } from "react";
 
 // Line icons drawn on the same 20 by 20 grid as the instrument icons on the
@@ -29,6 +30,8 @@ const ICONS = {
     <path d="M3 9.2V4a1 1 0 0 1 1-1h5.2a1 1 0 0 1 .7.3l7 7a1 1 0 0 1 0 1.4l-5.2 5.2a1 1 0 0 1-1.4 0l-7-7a1 1 0 0 1-.3-.7z" />
     <path d="M7 7h.01" />
   </>,
+  eyeOff: <path d="m2.5 2.5 15 15M4 6.7 2 10s3 5.5 8 5.5q1.7 0 3.1-.6M7 5.1Q8.4 4.5 10 4.5c5 0 8 5.5 8 5.5l-2 2.8M8.2 8.2a2.55 2.55 0 0 0 3.6 3.6" />,
+  passkey: <><circle cx="7" cy="6" r="3.3"/><path d="M1.5 17v-.6a5.6 5 0 0 1 9.3-3.8M15.5 12.5V18m0-2h1.8"/><circle cx="15.5" cy="10" r="2.5"/></>,
   eye: <>
     <path d="M2 10s3-5.5 8-5.5S18 10 18 10s-3 5.5-8 5.5S2 10 2 10z" />
     <circle cx="10" cy="10" r="2.4" />
@@ -77,4 +80,17 @@ export function IconButton({ icon, label, className = "", type = "button", ...pr
   return <button {...props} type={type} className={("tool-button " + className).trim()} aria-label={label} title={label}>
     <Icon name={icon} />
   </button>;
+}
+
+export function ThemeSwitch() {
+  const [theme, setTheme] = useState(document.documentElement.dataset.theme === "aurora" ? "aurora" : "clean");
+  const dark = theme === "aurora";
+  const next = dark ? "clean" : "aurora";
+  return <IconButton icon={dark ? "sun" : "moon"}
+    label={dark ? "Switch to light theme" : "Switch to dark theme"}
+    onClick={() => {
+      document.documentElement.dataset.theme = next;
+      localStorage.setItem("pinghub-theme", next);
+      setTheme(next);
+    }} />;
 }

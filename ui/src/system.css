@@ -89,7 +89,6 @@ body { background: linear-gradient(151deg, var(--panel-2), var(--bg) 45rem); }
 .card, .sheet, .recipe { border-radius: 4px; }
 .recipe { border-top: 2px solid var(--line); }
 .recipe:hover, .recipe:focus-visible { border-top-color: var(--copper); }
-.login-card { border-top: 3px solid var(--copper); }
 .system-screen { container-type: inline-size; }
 .system-hero { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 12px; margin: 0 0 22px; }
 .system-hero h1 { font: 600 clamp(1.85rem, 3vw, 2.7rem)/1.2 system-ui, sans-serif; letter-spacing: normal; }

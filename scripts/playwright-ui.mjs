@@ -64,7 +64,7 @@ async function login(page, password = PASSWORD) {
   await page.getByRole("heading", { name: "Sign in" }).waitFor();
   await page.locator("input[autocomplete=username]").fill("admin");
   await page.locator("input[type=password]").fill(password);
-  await page.getByRole("button", { name: "Enter" }).click();
+  await page.getByRole("button", { name: "Sign in" }).click();
 }
 
 function themeSwitch(page) {
@@ -244,7 +244,7 @@ async function deep(browserType, name) {
     await page.route(endpoint, route => route.fulfill({ status:428, json:{reauth:true} }), {times:1});
     await page.getByRole("button",{name:"Review route"}).click();
     const dialog = page.getByRole("dialog",{name:"Confirm identity"});
-    await dialog.getByLabel("Password").fill(PASSWORD);
+    await dialog.getByLabel("Password", { exact: true }).fill(PASSWORD);
     await dialog.getByRole("button",{name:"Confirm and continue"}).click();
     await page.getByRole("heading",{name:"Review stepup-localhost"}).waitFor();
     await page.getByRole("button",{name:"Back to settings"}).click();

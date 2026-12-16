@@ -20,7 +20,7 @@ const FilesPage = lazy(() => import("./pages/Files").then((page) => ({ default: 
 const ImagesPage = lazy(() => import("./pages/Images").then((page) => ({ default: page.ImagesPage })));
 import { SystemPage } from "./pages/System";
 import { useLiveEvents } from "./live";
-import { Icon, IconButton } from "./icons";
+import { Icon, IconButton, ThemeSwitch } from "./icons";
 const ProjectsPage = lazy(() => import("./pages/Projects").then((page) => ({ default: page.ProjectsPage })));
 const QuotasPage = lazy(() => import("./pages/Quotas").then((page) => ({ default: page.QuotasPage })));
 const SitesPage = lazy(() => import("./pages/Sites").then((page) => ({ default: page.SitesPage })));
@@ -36,6 +36,8 @@ const DiagnosticsPage = lazy(() => import("./pages/Diagnostics"));
 const RouteAccess = lazy(() => import("./pages/RouteAccess"));
 
 const RoutesPage = lazy(() => import("./pages/Routes"));
+const Login = lazy(() => import("./pages/Login"));
+const Verify = lazy(() => import("./pages/Login").then(m => ({ default: m.Verify })));
 const Security = lazy(() => import("./pages/Security"));
 const Setup = lazy(() => import("./pages/Security").then(m => ({default:m.Setup})));
 const Guide = lazy(() => import("./pages/Guide"));
@@ -248,7 +250,9 @@ export function App() {
       <Setup initial={identity} onIn={enter} />
     </Suspense>;
   }
-  if (!authed) return <Login codeAvailable={!!identity?.codeAvailable} passkeys={identity?.passkeys} onIn={enter} />;
+  if (!authed) return <Suspense fallback={<main className="login">Opening sign-in…</main>}>
+    <Login passkeys={identity?.passkeys} onIn={enter} />
+  </Suspense>;
 
   const active = viewer && route !== "security" ? "overview" : route;
   const groups = [
@@ -305,7 +309,7 @@ export function App() {
         })}
       </nav>}
       {guide && <Suspense fallback={null}><Guide route={active} viewer={viewer} onClose={() => setGuide(false)} /></Suspense>}
-      {verify && identity && <Verify session={identity} done={(ok) => { verify(ok); setVerify(null); }} />}
+      {verify && identity && <Suspense fallback={null}><Verify session={identity} done={(ok) => { verify(ok); setVerify(null); }} /></Suspense>}
       <main className="main" id="main" ref={main} tabIndex={-1}>
         <Suspense fallback={<p className="sub" role="status">Opening view…</p>}>
         {error && <p className="error" role="alert">{error}</p>}
@@ -343,70 +347,6 @@ export function App() {
 
 function BrandGlyph() {
   return <span className="brand-glyph" aria-hidden="true" />;
-}
-
-function ThemeSwitch() {
-  const [theme, setTheme] = useState(document.documentElement.dataset.theme === "aurora" ? "aurora" : "clean");
-  const dark = theme === "aurora";
-  const next = dark ? "clean" : "aurora";
-  return <IconButton icon={dark ? "sun" : "moon"}
-    label={dark ? "Switch to light theme" : "Switch to dark theme"}
-    onClick={() => {
-      document.documentElement.dataset.theme = next;
-      localStorage.setItem("pinghub-theme", next);
-      setTheme(next);
-    }} />;
-}
-
-function Verify({ session, done }: { session: Session; done: (ok: boolean) => void }) {
-  const ref = useRef<HTMLDialogElement>(null);
-  useEffect(() => { const dialog = ref.current!; dialog.showModal(); return () => dialog.close(); }, []);
-  return <dialog ref={ref} className="ph-dialog verify" aria-label="Confirm identity" onCancel={() => done(false)}>
-    <Login renew={session.user} passkeys={session.hasPasskey} codeAvailable={session.mfa} onIn={() => done(true)} />
-    <button className="btn ghost" onClick={() => done(false)}>Cancel</button>
-  </dialog>;
-}
-
-function Login({ onIn, codeAvailable, renew, passkeys }: { onIn: (session: Session) => void; codeAvailable: boolean; renew?: string; passkeys?: boolean }) {
-  const [recovery, setRecovery] = useState(false);
-  const [code, setCode] = useState("");
-  const [user, setUser] = useState("admin");
-  const [password, setPassword] = useState("");
-  const [error, setError] = useState("");
-  const [busy, setBusy] = useState(false);
-  return (
-    <main className="login">
-      <form
-        className="login-card"
-        onSubmit={(event) => {
-          event.preventDefault();
-          setBusy(true);
-          setError("");
-          api.login(renew ?? user, password, code.trim(), !!renew).then(onIn).catch((reason: Error) => setError(reason.message)).finally(() => setBusy(false));
-        }}
-      >
-        <div className="mark"><BrandGlyph /> Pinghub</div>
-        <h1>{renew ? "Confirm identity" : "Sign in"}</h1>
-        {renew ? <p className="sub">Confirm as {renew} to continue the pending action.</p> : <label><span>User</span><input value={user} onChange={(event) => setUser(event.target.value)} autoComplete="username" /></label>}
-        <label><span>Password</span><input type="password" value={password} onChange={(event) => setPassword(event.target.value)} autoComplete="current-password" autoFocus /></label>
-        {codeAvailable && <div>
-          <label><span>{recovery ? "Recovery code" : "Authenticator code" + (renew ? "" : " if configured")}</span>
-            <input autoComplete="one-time-code" type={recovery ? "password" : "text"} inputMode={recovery ? "text" : "numeric"}
-              pattern={recovery ? undefined : "[0-9]{6}"} maxLength={recovery ? 48 : 6} value={code} onChange={e => setCode(e.target.value)} /></label>
-          <button type="button" className="btn ghost" onClick={() => {setRecovery(!recovery); setCode("");setError("");}}>
-            {recovery ? "Use authenticator" : "Use recovery code"}</button>
-        </div>}
-        {error && <p className="error" role="alert">{error}</p>}
-        <button className="btn" disabled={busy}>{busy ? "Checking…" : renew ? "Confirm and continue" : "Enter"}</button>
-        {passkeys && <button type="button" className="btn ghost" disabled={busy} onClick={async () => {
-          setBusy(true); setError("");
-          try { onIn(await (await import("./passkeys")).authenticate(renew ?? user, !!renew)); }
-          catch (e) { setError((e as Error).message); }
-          finally { setBusy(false); }
-        }}>Use a passkey</button>}
-      </form>
-    </main>
-  );
 }
 
 function Topology({ config }: { config?: PingConfig }) {

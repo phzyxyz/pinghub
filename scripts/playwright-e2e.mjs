@@ -41,7 +41,7 @@ async function login(page) {
   await page.getByRole("heading", { name: "Sign in" }).waitFor();
   await page.locator("input[autocomplete=username]").fill("admin");
   await page.locator("input[type=password]").fill(PASSWORD);
-  await page.getByRole("button", { name: "Enter" }).click();
+  await page.getByRole("button", { name: "Sign in" }).click();
   await page.getByRole("heading", { name: "System" }).waitFor();
 }
 
