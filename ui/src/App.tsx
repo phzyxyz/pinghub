@@ -39,7 +39,7 @@ const RoutesPage = lazy(() => import("./pages/Routes"));
 const Login = lazy(() => import("./pages/Login"));
 const Verify = lazy(() => import("./pages/Login").then(m => ({ default: m.Verify })));
 const Security = lazy(() => import("./pages/Security"));
-const Setup = lazy(() => import("./pages/Security").then(m => ({default:m.Setup})));
+const Setup = lazy(() => import("./pages/Enrollment"));
 const Guide = lazy(() => import("./pages/Guide"));
 
 const RUN = [

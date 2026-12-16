@@ -3,6 +3,7 @@ import { createRequire } from "node:module";
 import { readFileSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { createHmac } from "node:crypto";
+import { gzipSync } from "node:zlib";
 import assert from "node:assert/strict";
 
 const { chromium } = createRequire(new URL("../ui/package.json", import.meta.url))("playwright");
@@ -94,8 +95,19 @@ try {
       },
     });
   });
+  // Count the lazy enrollment code as well as the initial HTML dependencies.
+  const assets = new Map();
+  const collect = response => {
+    const path = new URL(response.url()).pathname;
+    if (/\.(js|css)$/.test(path)) assets.set(path, response);
+  };
+  page.on("response", collect);
   await page.goto(input.url);
   await heading("Create administrator");
+  page.off("response", collect);
+  let bytes = 0;
+  for (const asset of assets.values()) bytes += gzipSync(await asset.body(), { level: 9 }).length;
+  assert(bytes > 0 && bytes <= 120 * 1024, "First-use JS and CSS (gzip bytes): " + bytes);
   await layouts("owner");
   await eye("New password");
   await eye("Confirm password");
