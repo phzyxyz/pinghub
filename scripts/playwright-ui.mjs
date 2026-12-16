@@ -584,8 +584,8 @@ async function deep(browserType, name) {
     await page.getByRole("button", {name:"New deployment"}).click();
     await page.getByRole("button", {name:/^Create database or cache/}).click();
     await page.locator(".recipe").filter({ has: page.getByText("PostgreSQL", { exact: true }) }).click();
-    const variant = page.getByLabel("PostgreSQL variant", { exact: true });
-    const version = page.getByLabel("Version", { exact: true });
+    const variant = page.getByRole("combobox", { name: "PostgreSQL variant", exact: true });
+    const version = page.getByRole("combobox", { name: "Version", exact: true });
     if (await version.inputValue() !== "19.0") throw new Error("Unexpected PostgreSQL default");
     await variant.selectOption("pgvector");
     await version.selectOption("1.0.0-pg18");
