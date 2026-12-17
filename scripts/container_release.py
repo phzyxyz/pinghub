@@ -18,10 +18,14 @@ def recipe(rev):
     if not re.fullmatch(r'[0-9a-f]{40}', rev):
         raise ValueError('Use the full application revision')
     source = git('show', rev + ':deploy/Dockerfile')
-    stages = re.findall(rb'^FROM (\S+)', source, re.M)
-    if len(stages) != 3 or not stages[-1].startswith(b'debian:trixie-slim@sha256:'):
-        raise ValueError('Review the release stage and source collector for this Dockerfile')
-    return source + (ROOT / 'deploy/Dockerfile.release').read_bytes()
+    current = (ROOT / 'deploy/Dockerfile').read_bytes()
+    # Freeze everything through the tagged UI and Rust builds. Only the
+    # operating system, HTTP client and container launcher come from packaging.
+    boundary = b'RUN --mount=type=bind,from=ui,source=/ui,target=/src/ui python3 scripts/release_notices.py /notices\n'
+    if (source.count(boundary) != 1 or current.count(boundary) != 1
+            or source.partition(boundary)[0] != current.partition(boundary)[0]):
+        raise ValueError('Review changes to the application build before packaging')
+    return current
 
 
 def context(rev, destination):
@@ -31,9 +35,10 @@ def context(rev, destination):
         for item in source:
             item.pax_headers = {}  # Do not turn Git global comments into leading per-file headers.
             stream = source.extractfile(item) if item.isfile() else None
-            if item.name == 'deploy/Dockerfile':
-                item.size = len(dockerfile)
-                stream = io.BytesIO(dockerfile)
+            if item.name in ('deploy/Dockerfile', 'deploy/entrypoint.sh', 'docs/docker-release.md'):
+                data = dockerfile if item.name == 'deploy/Dockerfile' else (ROOT / item.name).read_bytes()
+                item.size = len(data)
+                stream = io.BytesIO(data)
             archive.addfile(item, stream)
 
 

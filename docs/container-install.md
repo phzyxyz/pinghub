@@ -62,18 +62,24 @@ build runner, install packages or grant host access.
 
 ## Build from source instead
 
-From a clean, trusted checkout of the v0.1.2 application tag, run
+Use the reviewed packaging checkout or the verified container bundle for the
+three runtime files. The original application tag alone uses the earlier base
+image and HTTP client. Set `PACKAGING` to the absolute path of the reviewed
+directory. From a fresh, disposable checkout of the v0.1.2 application tag, run
 
 ```sh
 (
   set -eu
   revision=$(git rev-parse HEAD)
   test "$revision" = 18c4ddc2b5fdb7309f222402e68c9cb339c4cabc
-  docker build --build-arg PINGHUB_BUILD_ID="$revision" -f deploy/Dockerfile -t localhost/pinghub:0.1.2 .
+  cp "$PACKAGING/deploy/Dockerfile" "$PACKAGING/deploy/entrypoint.sh" deploy/
+  cp "$PACKAGING/docs/docker-release.md" docs/
+  docker build --build-arg PINGHUB_BUILD_ID="$revision" --build-arg PINGHUB_VERSION=0.1.2 \
+    -f deploy/Dockerfile -t localhost/pinghub:0.1.2 .
 )
 ```
 
-Use the release Compose file from this guide. For the tagged repository's self-contained
+Use the release Compose file from this guide. In the same updated checkout, for a self-contained
 sample with a backend, use `docker compose -f deploy/compose.demo.yaml up --build`
 instead. The sample uses a separate volume. See [local HTTPS](local-https.md)
 for certificate verification. Do not copy any CA private key to a client.

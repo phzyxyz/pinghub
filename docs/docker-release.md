@@ -32,8 +32,16 @@ The release includes the Dockerfile, entrypoint and image assembly scripts.
 Inside the image, Debian copyright notices are in
 `/usr/share/doc/<package>/copyright`. Pinghub's license, notices, dependency
 index and corresponding MPL sources are in `/usr/share/pinghub/`. The
-image contains this guide. The Debian source files are in the **outer
-release archive**, outside the runtime filesystem.
+image contains this guide. The outer archive supplies Debian sources in `sources/` and the exact curl
+tarball in `upstream/`. The HTTP client is built from the pinned upstream
+source for HTTP and HTTPS, with system OpenSSL and HTTP/2 support. Its
+version and checksum are recorded under `upstream` in the inventory.
+
+The image has no package manager, compiler or archive utility. To inspect
+installed components, use `cat /usr/share/pinghub/runtime.tsv` and
+`curl --version`. Back up a stopped volume with a separate trusted tool.
+Shell scripts requiring extra programs need a purpose-built application
+image. Keep a writable data volume at /app/data for UID 10001.
 
 ## Build for redistribution
 
@@ -49,9 +57,12 @@ python3 scripts/package-image.py "pinghub:$revision" /path/to/release
 ```
 
 Build without cached package layers so Debian can apply available security
-updates. The runtime uses Debian 13 slim and requests curl from
-[Debian Backports](https://backports.debian.org/Instructions/). The source helper
-reads the matching signed indexes. Record the actual package versions for
+updates. The runtime carries selected files from Debian 13, including
+the loader, shared library dependencies, notices, CA bundle and dpkg records.
+The source helper reads the matching signed indexes. Before changing the
+HTTP client pin, [verify the upstream signature](https://curl.se/docs/verify.html),
+then update the ADD checksum, label, fixture and package inventory together.
+Check the protocol list and certificate verification after each change. Record the actual package versions for
 each platform. Inspect the saved image with a current vulnerability database
 before sharing it. A clean lockfile audit covers only one part of the image.
 
@@ -74,8 +85,9 @@ the matching bundle when retiring a tag. See [Debian's guidance](https://www.deb
 
 For a public candidate, use the release tools from a reviewed packaging
 checkout. Build the application from its immutable tag. The release context
-appends a final scratch stage so replaced Debian files from lower layers
-are excluded. Keep the combined Dockerfile and source inventory with each
+keeps the tagged application build intact and supplies this checkout's
+Dockerfile runtime stages, entrypoint and container guide. Only the
+selected files enter the final scratch stage. Keep the combined Dockerfile and source inventory with each
 architecture. This process prepares files locally and performs no push.
 
 ```sh

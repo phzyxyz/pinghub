@@ -45,14 +45,23 @@ class SourceRelease(unittest.TestCase):
         recipe = (Path(__file__).resolve().parents[1] / "deploy/Dockerfile").read_text()
         base, script = tool["source_helper"](recipe)
         self.assertIn("FROM " + base, recipe)
-        self.assertIn("curl/trixie-backports", recipe)
-        self.assertIn("deb-src http://deb.debian.org/debian trixie-backports main", script)
-        self.assertLess(script.index("trixie-backports"), script.index("apt-get"))
+        self.assertNotIn("trixie-backports", script)
+        _, legacy = tool["source_helper"](recipe + "\ncurl/trixie-backports")
+        self.assertIn("deb-src http://deb.debian.org/debian trixie-backports main", legacy)
         _, old = tool["source_helper"]("FROM debian:bookworm-slim@sha256:" + "a" * 64)
         self.assertNotIn("backports", old)
         for tag in ("trixie-slim", "testing-slim@sha256:" + "b" * 64):
             with self.assertRaises(ValueError):
                 tool["source_helper"]("FROM debian:" + tag)
+
+    def test_pinned_http_client(self):
+        recipe = (Path(__file__).resolve().parents[1] / "deploy/Dockerfile").read_text()
+        client = tool["client_source"](recipe, "8.24.0")
+        self.assertEqual(len(client["sha256"]), 64)
+        for bad in (recipe.replace("curl.se", "other.invalid"), recipe.replace("sha256:", "sha512:"),
+                    recipe.replace("curl-8.24.0", "curl-8.23.0")):
+            with self.assertRaises(ValueError):
+                tool["client_source"](bad, "8.24.0")
 
     def test_binary_rebuild_and_epoch(self):
         rows = inventory("libsample\tamd64\t1:1.2-3+b2\tsample\t1:1.2-3\tinstalled\n"

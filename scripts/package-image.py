@@ -9,6 +9,7 @@ import subprocess
 import tarfile
 import tempfile
 import tomllib
+import urllib.request
 
 from release_signature import stem as release_stem, write_receipt
 
@@ -31,6 +32,15 @@ cd /usr/share/pinghub
 for path in LICENSE NOTICE TRADEMARKS.md THIRD_PARTY.md dependencies.json licenses/MPL-2.0.txt; do
     test -s "$path"
 done
+if test -s runtime.tsv; then
+    test -s /usr/share/doc/curl/copyright
+    test -s /var/lib/dpkg/status
+    while read -r package rest; do
+        test -s "/usr/share/doc/$package/copyright" || exit 1
+    done < runtime.tsv
+    cat runtime.tsv
+    exit 0
+fi
 for package in $(dpkg-query -W -f='${Package} '); do
     test -s "/usr/share/doc/$package/copyright" || { echo "Missing copyright for $package" >&2; exit 1; }
 done
@@ -44,11 +54,30 @@ def source_helper(dockerfile):
     if not base:
         raise ValueError("Review the Debian source helper for this base image")
     fetch = FETCH
-    if base[2] == "trixie":
+    if base[2] == "trixie" and "curl/trixie-backports" in dockerfile:
         backports = ("echo 'deb-src http://deb.debian.org/debian trixie-backports main' "
                      "> /etc/apt/sources.list.d/pinghub-backports.list")
         fetch = fetch.replace("set -eu", "set -eu\n" + backports, 1)
     return base[1], fetch
+
+
+def client_source(dockerfile, version):
+    match = re.search(r"^ADD --checksum=sha256:([a-f0-9]{64}) "
+                      r"(https://curl\.se/download/curl-(\d+\.\d+\.\d+)\.tar\.xz) /tmp/curl\.tar\.xz$",
+                      dockerfile, re.M)
+    if not match or match[3] != version:
+        raise ValueError("Expected the pinned HTTP client source for the image version")
+    return dict(name="curl", version=version, sha256=match[1], url=match[2])
+
+
+def bundle_client(root, client):
+    directory = root / "upstream"
+    directory.mkdir()
+    dest = directory / client["url"].rsplit("/", 1)[1]
+    with urllib.request.urlopen(client["url"], timeout=45) as response, dest.open("xb") as file:
+        shutil.copyfileobj(response, file)
+    if sha(dest) != client["sha256"]:
+        raise ValueError("Unexpected curl source checksum")
 
 
 def sha(path):
@@ -137,7 +166,7 @@ def write_distribution(root, rev):
     (root / "docs/local-https.md").write_bytes(
         subprocess.check_output(["git", "show", f"{rev}:docs/local-https.md"], cwd=ROOT))
     for path in ("scripts/package-image.py", "scripts/container_release.py",
-                 "deploy/Dockerfile.release", "deploy/compose.release.yaml",
+                 "deploy/entrypoint.sh", "docs/docker-release.md", "deploy/compose.release.yaml",
                  "docs/container-install.md"):
         shutil.copyfile(ROOT / path, root / path)
     (root / "README.md").write_text(
@@ -171,6 +200,15 @@ def build(image, output, *, distribution=False):
         if capture(*run, "--entrypoint", binary, image_id, "--version").strip() != f"{binary} {version} ({rev})":
             raise ValueError(f"Image revision mismatch in {binary}")
     packages = inventory(capture(*run, "--entrypoint", "sh", image_id, "-ec", INVENTORY))
+    client = None
+    client_version = labels.get("xyz.phzyx.pinghub.curl")
+    if distribution or client_version:
+        client = client_source((ROOT / "deploy/Dockerfile").read_text(), client_version)
+        client_info = capture(*run, "--entrypoint", "curl", image_id, "--version")
+        if (not client_info.startswith(f"curl {client_version} ")
+                or "Protocols: http https" not in client_info.splitlines()
+                or any(p["source"] == "curl" for p in packages)):
+            raise ValueError("Unexpected HTTP client version, protocols or duplicate package")
     required = {(r["source"], r["sourceVersion"]) for r in packages}
     stem = release_stem(version, rev, f"linux-{arch}-docker")
     output.mkdir(parents=True, exist_ok=True)
@@ -193,6 +231,10 @@ def build(image, output, *, distribution=False):
             write_distribution(root, rev)
         else:
             (root / "README.md").write_bytes((root / "docs/docker-release.md").read_bytes())
+        if client:
+            if client != client_source((root / "deploy/Dockerfile").read_text(), client_version):
+                raise ValueError("The packaged recipe must match the pinned client")
+            bundle_client(root, client)
         base, fetch = source_helper((root / "deploy/Dockerfile").read_text())
         source_tar = work / "sources.tar"
         print(f"Fetching {len(required)} source packages for {len(packages)} binaries", flush=True)
@@ -214,6 +256,8 @@ def build(image, output, *, distribution=False):
         report = dict(version=version, revision=rev, platform=platform, imageId=image_id,
                       configDigest="sha256:" + hashlib.sha256(config).hexdigest(),
                       imageSha256=sha(saved), packages=packages, sources=sources)
+        if client:
+            report["upstream"] = [client]
         (root / "inventory.json").write_text(json.dumps(report, indent=2, sort_keys=True) + "\n")
         (root / "SHA256SUMS").write_bytes("".join(
             f"{sha(p)}  {p.relative_to(root).as_posix()}\n" for p in sorted(root.rglob("*"))

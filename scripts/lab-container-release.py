@@ -117,9 +117,24 @@ def run(engine, image, backend, old):
     peer = project + '-backend'
     previous = project + '-previous'
     helper = ['run', '--rm', '--network', 'none', '--read-only', '--entrypoint', 'sh']
+
+    def archive(name, data=None):
+        # Use the lab fixture's tar, not an archive reader shipped with the proxy.
+        mount = ['-v', name + ':/app/data']
+        if data is not None:
+            cmd(*helper, *mount, image, '-c', 'test -w /app/data')
+        return cmd(*helper, '--pull=never', '--cap-drop=ALL', '--user=10001:10001',
+                   '-i', *mount, backend, '-c',
+                   'tar cf - -C /app/data .' if data is None else 'tar xf - -C /app/data',
+                   data=data, as_bytes=True)
+
     try:
         cid, info = start(True)
         enroll(cid)
+        cmd('exec', '-i', cid, 'sh', '-ec',
+            'read -r PINGHUB_ADMIN_PASSWORD; export PINGHUB_ADMIN_PASSWORD PINGHUB_ADMIN_USER=operator; '
+            'exec pinghubctl migrate list', data=(password + '\n').encode())
+        print('PASS in-container CLI authentication and HTTP client')
         print('PASS fresh owner, loopback TCP/UDP, UID, read-only, no socket, redirect, gated config and metrics')
         volume = next(m['Name'] for m in info['Mounts'] if m['Destination'] == '/app/data')
         network, = info['NetworkSettings']['Networks']
@@ -134,13 +149,18 @@ def run(engine, image, backend, old):
         login()
         ca = cmd('exec', cid, 'cat', '/app/data/certs/ca.pem')
         https(ca)
+        require(cmd('exec', cid, 'curl', '-q', '--silent', '--show-error', '--fail',
+                    '--noproxy', '*', '--max-time', '5', '--cacert', '/app/data/certs/ca.pem',
+                    '--resolve', 'localhost:443:127.0.0.1', 'https://localhost/') == 'pinghub-fixture',
+                'HTTPS client routing')
+        print('PASS client TLS with explicit CA and hostname verification')
         print('PASS recreated with persisted owner, login, trusted TLS and real upstream')
         stop_cleanly(cid)
         mount = ['-v', volume + ':/app/data']
-        state = cmd(*helper, *mount, image, '-c', 'tar cf - -C /app/data .', as_bytes=True)
+        state = archive(volume)
         require(len(state) > 1024, 'Empty backup')
         cmd(*helper, *mount, image, '-c', 'printf "broken: [" > /app/data/config.yaml')
-        cmd(*helper, '-i', *mount, image, '-c', 'tar xf - -C /app/data', data=state)
+        archive(volume, state)
         cid, _ = start(False)
         login()
         https(ca)
@@ -161,11 +181,10 @@ def run(engine, image, backend, old):
                 stop_cleanly(previous, standalone=True)
                 cmd('rm', previous)
             prior_boot(True)
-            backup = cmd(*helper, '-v', prior + ':/app/data', image, '-c',
-                         'tar cf - -C /app/data .', as_bytes=True)
+            backup = archive(prior)
             # Use a new clone for the upgrade, keeping the old volume untouched.
             clone = project + '-clone'
-            cmd(*helper, '-i', '-v', clone + ':/app/data', image, '-c', 'tar xf - -C /app/data', data=backup)
+            archive(clone, backup)
             cmd('run', '--name', previous, '-d', '--pull=never', '-v', clone + ':/app/data',
                 '-p', '127.0.0.1:' + str(admin) + ':9080', image)
             ready(previous, False)
