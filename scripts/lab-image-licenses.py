@@ -33,6 +33,22 @@ def archive(items):
 
 
 class SourceRelease(unittest.TestCase):
+    def test_runtime_advisory_boundaries(self):
+        check = tool["check_runtime"]
+        env = ["LANG=C", "LC_ALL=C", "PATH=/usr/bin", "PINGHUB_ADMIN_USER=admin"]
+        check({"Env": env}, ["lib/libgcc_s.so.1", "usr/bin/dash"])
+        for override in ("LANG=other", "LC_ALL=C.UTF-8", "GCONV_PATH=/tmp",
+                         "LOCPATH=/tmp", "NLSPATH=/tmp", "LD_PRELOAD=extra.so"):
+            with self.subTest(override=override), self.assertRaises(ValueError):
+                check({"Env": env + [override]}, [])
+        with self.assertRaises(ValueError):
+            check({"Env": env[1:]}, [])
+        for path in ("usr/lib/locale/locale-archive", "lib/gconv/CP1255.so",
+                     "lib/gconv/CP1258.so", "usr/lib/libstdc++.so.6",
+                     "usr/share/messages.mo", "usr/lib/libc++.so"):
+            with self.subTest(path=path), self.assertRaises(ValueError):
+                check({"Env": env}, [path])
+
     def test_release_overlay(self):
         empty = "sha256:" + hashlib.sha256(bytes(1024)).hexdigest()
         for tail in ([], [empty]):

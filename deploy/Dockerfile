@@ -71,6 +71,7 @@ printf '%s\n' base-files ca-certificates > /tmp/packages
 for exe in /usr/bin/dash /usr/bin/mkdir /usr/bin/id /usr/bin/cat /usr/bin/tini \
            /usr/local/bin/pinghubd /usr/local/bin/pinghubctl /usr/local/bin/pinghub-plugin /usr/local/bin/curl; do
     cp -L --parents "$exe" /rootfs
+    echo "$exe" >> /tmp/programs
     case "$exe" in /usr/bin/*) dpkg-query -S "$exe" | cut -d: -f1 >> /tmp/packages ;; esac
     ldd "$exe" > /tmp/needed
     if grep -q 'not found' /tmp/needed; then cat /tmp/needed; exit 1; fi
@@ -92,6 +93,16 @@ while read -r package; do
 done < /tmp/shipped
 dpkg-query -W -f='${Package}\t${Architecture}\t${Version}\t${source:Package}\t${source:Version}\t${db:Status-Status}\n' $(cat /tmp/shipped) > runtime.tsv
 cat runtime.tsv
+# The runtime uses libgcc_s for unwinding. Check all linked objects for
+# new C++ or message catalog dependencies before discarding the build tools.
+cat /tmp/programs /tmp/unique > /tmp/objects
+while read -r elf; do
+    readelf -W -d --dyn-syms "/rootfs$elf" > /tmp/elf
+    if grep -Eq 'libstdc\+\+|GLIBCXX_|CXXABI_|UND[[:space:]]+(__)?catopen(@|$)' /tmp/elf; then
+        echo "Review C++ or locale catalog dependency in $elf" >&2
+        exit 1
+    fi
+done < /tmp/objects
 chroot /rootfs /usr/local/bin/curl -V
 chroot /rootfs /usr/local/bin/pinghubd --version
 ASSEMBLE
@@ -109,6 +120,7 @@ LABEL org.opencontainers.image.title="Pinghub" \
       xyz.phzyx.pinghub.curl="8.24.0"
 USER 10001:10001
 WORKDIR /app
-ENV PINGHUB_ADMIN_USER=admin LC_ALL=C.UTF-8
+# Only the built-in C locale is present in the scratch filesystem.
+ENV PINGHUB_ADMIN_USER=admin LANG=C LC_ALL=C
 EXPOSE 80 443 443/udp 9080
 ENTRYPOINT ["/usr/local/bin/pinghub-entrypoint"]
