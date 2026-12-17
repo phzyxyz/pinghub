@@ -1,0 +1,80 @@
+name: Publish signed 0.1.2 containers
+on:
+  push:
+    branches: [release/containers-0.1.2]
+    paths: [.github/workflows/containers.yml]
+permissions:
+  contents: read
+  packages: write
+  id-token: write
+concurrency:
+  group: release-containers-0.1.2
+  cancel-in-progress: false
+jobs:
+  publish:
+    if: github.repository == 'phzyxyz/pinghub'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      IMAGE: ghcr.io/phzyxyz/pinghub
+      RELEASE: https://github.com/phzyxyz/pinghub/releases/download/v0.1.2
+    steps:
+      - name: Authenticate the two approved release bundles
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 3 https://raw.githubusercontent.com/phzyxyz/pinghub/18c4ddc2b5fdb7309f222402e68c9cb339c4cabc/release/pinghub-release.pub -o public.pem
+          openssl pkey -pubin -in public.pem -outform DER >public.der
+          echo 'c99dd35c11809474362ad9dec701bf629bed7f7ef512589ddc24d89d061ccfc8  public.der' | sha256sum -c -
+          for arch in amd64 arm64; do
+            file=pinghub-0.1.2-18c4ddc2b5fd-linux-$arch-docker.tar
+            case "$arch" in
+              amd64) hash=8541430a91bfed1c60d234ed5ee3fb1f54e7e4c5591357243c6c7005db648dea ;;
+              arm64) hash=4ed52f68aaa5424625a7045685c89313dfc8b3561b71c2e8d79288ad3bb963e5 ;;
+            esac
+            for item in "$file.sha256" "$file.sha256.sig" "$file"; do
+              curl -fLsS --retry 3 "$RELEASE/$item" -o "$item"
+            done
+            printf '%s  %s\n' "$hash" "$file" | cmp - "$file.sha256"
+            openssl dgst -sha256 -verify public.pem -signature "$file.sha256.sig" "$file.sha256"
+            sha256sum -c "$file.sha256"
+            tar xf "$file" --strip-components=1 "${file%.tar}/image.tar" "${file%.tar}/inventory.json"
+            jq -er --arg a "$arch" 'select(.platform == ("linux/" + $a)) | .configDigest' inventory.json > "$arch.config"
+            mv image.tar "$arch.tar"
+          done
+          command -v skopeo || { sudo apt-get update -qq && sudo apt-get install -qy skopeo; }
+          curl -fsSL --retry 3 https://github.com/sigstore/cosign/releases/download/v3.1.6/cosign-linux-amd64 -o cosign
+          echo '318a99ade4156a0c4113aa983b46c0a0830fa7896a096c63121ee47b610a94c6  cosign' | sha256sum -c -
+          chmod +x cosign
+      - name: Push and verify platform manifests, then sign each digest
+        shell: bash
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          export DOCKER_CONFIG="$RUNNER_TEMP/registry"
+          mkdir -m 700 "$DOCKER_CONFIG"
+          trap 'rm -rf "$DOCKER_CONFIG"' EXIT
+          echo "$TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          unset TOKEN
+          for arch in amd64 arm64; do
+            ref="$IMAGE:0.1.2-$arch"
+            skopeo copy --authfile "$DOCKER_CONFIG/config.json" --format oci --digestfile "$arch.digest" "docker-archive:$arch.tar" "docker://$ref"
+            digest=$(cat "$arch.digest")
+            docker buildx imagetools inspect "$IMAGE@$digest" --raw > "$arch.manifest"
+            test "$(jq -er .config.digest "$arch.manifest")" = "$(cat "$arch.config")"
+            echo "$arch $digest"
+          done
+          docker buildx imagetools create -t "$IMAGE:0.1.2" "$IMAGE@$(cat amd64.digest)" "$IMAGE@$(cat arm64.digest)"
+          skopeo inspect --authfile "$DOCKER_CONFIG/config.json" --raw "docker://$IMAGE:0.1.2" > index.json
+          index=sha256:$(sha256sum index.json | cut -d' ' -f1)
+          jq -e '.manifests | length == 2' index.json
+          for arch in amd64 arm64; do
+            test "$(jq -er --arg a "$arch" '.manifests[] | select(.platform.architecture == $a and .platform.os == "linux") | .digest' index.json)" = "$(cat "$arch.digest")"
+          done
+          echo "Index $index"
+          for digest in "$(cat amd64.digest)" "$(cat arm64.digest)" "$index"; do
+            ./cosign sign --yes "$IMAGE@$digest"
+            ./cosign verify --certificate-identity "https://github.com/$GITHUB_WORKFLOW_REF" --certificate-oidc-issuer https://token.actions.githubusercontent.com "$IMAGE@$digest" > /dev/null
+            echo "Verified $digest"
+          done
