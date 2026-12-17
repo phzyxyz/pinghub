@@ -567,6 +567,24 @@ pub(crate) fn prepare_socket(socket: &TcpStream) {
     }
 }
 
+#[cfg(target_os = "linux")]
+pub(super) fn set_cork(session: &pingora::proxy::Session, enabled: bool) -> bool {
+    use std::os::fd::{AsRawFd, BorrowedFd};
+    let Some(socket) = session.as_downstream().stream()
+        .and_then(|io| io.as_ref().as_any().downcast_ref::<Transport>())
+    else {
+        return false;
+    };
+    let raw = socket.as_raw_fd();
+    if raw < 0 {
+        return false; // Pingora virtual transports have no socket.
+    }
+    // SAFETY: the plain transport owns this descriptor throughout the
+    // synchronous socket option call. No descriptor is retained across I/O.
+    let fd = unsafe { BorrowedFd::borrow_raw(raw) };
+    socket2::SockRef::from(&fd).set_tcp_cork(enabled).is_ok()
+}
+
 const PROXY_V2: &[u8] = b"\r\n\r\n\0\r\nQUIT\n";
 
 async fn read_proxy_header(socket: &mut TcpStream) -> Option<Option<SocketAddr>> {
@@ -731,6 +749,44 @@ mod tests {
     fn compiled(yaml: &str) -> pinghub_config::CompiledSnapshot {
         let config = pinghub_config::load_yaml(yaml).unwrap_or_else(|errors| panic!("{errors:?}"));
         pinghub_config::compile(&config, 1)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn only_complete_small_replies_are_corked_and_logging_releases_the_socket() {
+        use pingora::proxy::{ProxyHttp, Session};
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        let stream = listener.accept().await.unwrap().0.into_std().unwrap();
+        let probe = socket2::Socket::from(stream.try_clone().unwrap());
+        let io = super::Transport::from(TcpStream::from_std(stream).unwrap());
+        let mut session = Session::new_h1(Box::new(io));
+        client.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n").await.unwrap();
+        assert!(session.as_downstream_mut().read_request().await.unwrap());
+        let hub = Hub::new(
+            Arc::new(ArcSwap::from_pointee(compiled(&config_yaml(addr, addr)))),
+            Arc::new(PeerTable::new()),
+            Arc::new(ChallengeStore::new()),
+            Arc::new(ChainEnv::new()),
+            Arc::new(Metrics::new()),
+            Arc::new(LogHub::open(std::path::Path::new("."))),
+            pinghub_observe::TraceHub::open().0,
+        );
+        let mut ctx = hub.new_ctx();
+        ctx.sized_out = true;
+        ctx.bytes_out = 2;
+        let mut body = Some(bytes::Bytes::from_static(b"ok"));
+        hub.response_body_filter(&mut session, &mut body, false, &mut ctx).unwrap();
+        assert!(!probe.tcp_cork().unwrap());
+        ctx.lane = pinghub_observe::Lane::Sse;
+        hub.response_body_filter(&mut session, &mut body, true, &mut ctx).unwrap();
+        assert!(!probe.tcp_cork().unwrap());
+        ctx.lane = pinghub_observe::Lane::Http;
+        hub.response_body_filter(&mut session, &mut body, true, &mut ctx).unwrap();
+        assert!(probe.tcp_cork().unwrap());
+        hub.logging(&mut session, None, &mut ctx).await;
+        assert!(!probe.tcp_cork().unwrap());
     }
 
     #[tokio::test]
