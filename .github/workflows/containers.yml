@@ -56,12 +56,14 @@ jobs:
           mkdir -m 700 "$DOCKER_CONFIG"
           trap 'rm -rf "$DOCKER_CONFIG"' EXIT
           echo "$TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          GH_TOKEN="$TOKEN" gh api /orgs/phzyxyz/packages/container/pinghub/versions --jq '.[]|[.id,.name,.metadata.container.tags]'
           unset TOKEN
           for arch in amd64 arm64; do
             ref="$IMAGE:0.1.2-$arch"
-            skopeo copy --authfile "$DOCKER_CONFIG/config.json" --format oci --digestfile "$arch.digest" "docker-archive:$arch.tar" "docker://$ref"
+            skopeo inspect --raw "oci-archive:$arch.tar" | jq -er .config.digest | cmp - "$arch.config"
+            skopeo copy --authfile "$DOCKER_CONFIG/config.json" --format oci --digestfile "$arch.digest" "oci-archive:$arch.tar" "docker://$ref"
             digest=$(cat "$arch.digest")
-            docker buildx imagetools inspect "$IMAGE@$digest" --raw > "$arch.manifest"
+            skopeo inspect --authfile "$DOCKER_CONFIG/config.json" --raw "docker://$IMAGE@$digest" > "$arch.manifest"
             test "$(jq -er .config.digest "$arch.manifest")" = "$(cat "$arch.config")"
             echo "$arch $digest"
           done
