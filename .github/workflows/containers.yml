@@ -1,0 +1,82 @@
+name: Verify or publish signed containers
+
+on:
+  workflow_call:
+    inputs:
+      version:
+        type: string
+        required: true
+      revision:
+        type: string
+        required: true
+      amd64_sha256:
+        type: string
+        required: true
+      arm64_sha256:
+        type: string
+        required: true
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Released version without the v prefix
+        type: string
+        required: true
+      revision:
+        description: Full commit of the release tag
+        type: string
+        required: true
+      amd64_sha256:
+        description: Reviewed AMD64 outer tar SHA-256
+        type: string
+        required: true
+      arm64_sha256:
+        description: Reviewed ARM64 outer tar SHA-256
+        type: string
+        required: true
+      publish:
+        description: Publish a NEW version from main after verification
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+env:
+  VERSION: ${{ inputs.version }}
+  REVISION: ${{ inputs.revision }}
+  AMD64_SHA256: ${{ inputs.amd64_sha256 }}
+  ARM64_SHA256: ${{ inputs.arm64_sha256 }}
+
+jobs:
+  verify:
+    if: ${{ !inputs.publish }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: bash scripts/registry.sh verify
+
+  publish:
+    if: >-
+      inputs.publish && github.event_name == 'workflow_dispatch' &&
+      github.repository == 'phzyxyz/pinghub' &&
+      github.workflow_ref == 'phzyxyz/pinghub/.github/workflows/containers.yml@refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+    concurrency:
+      group: publish-pinghub-containers
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: bash scripts/registry.sh verify
+      - run: bash scripts/registry.sh publish
+        env:
+          TOKEN: ${{ github.token }}

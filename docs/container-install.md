@@ -1,17 +1,50 @@
-# Run Pinghub from a verified container bundle
+# Run Pinghub with Docker or rootless Podman
 
 The image runs a Linux daemon on AMD64 or ARM64. Choose the server's
 architecture. Docker with Compose v2 or newer, or rootless Podman with
 a compatible Compose provider, must already work. No install script changes
 your engine, firewall or system trust. The examples use a Linux shell.
 
-## Verify the release first
+## Start from the public registry
 
-Use this path only when the [release](https://github.com/phzyxyz/pinghub/releases)
-includes the Docker tar **and** its signed receipt for your CPU. A native
-tar.gz is a different package. For an unpublished image use a local source
-build from the tagged checkout as described below.
+For a fresh install, run these commands from the repository root on main.
+For a standalone Compose download, use the [installation page](https://pinghub.phzyx.xyz/start/install/#containers).
+Use one engine throughout. Set `engine=podman` for rootless Podman. Run it
+as a regular user with a Compose provider, subordinate UID/GID ranges and
+working rootless networking. Use the same shell for the commands below.
 
+```sh
+engine=docker
+export PINGHUB_IMAGE=ghcr.io/phzyxyz/pinghub@sha256:68d851a28091354d743478386f0374ac3a3b6561790e475fc62a77623cd71593
+```
+
+The digest pins the 0.1.2 index. With [Cosign](https://docs.sigstore.dev/cosign/system_config/installation/),
+verify its publisher before pulling. Stop on any error. The certificate
+identifies the original release workflow branch, even after later releases.
+
+```sh
+cosign verify \
+  --certificate-identity 'https://github.com/phzyxyz/pinghub/.github/workflows/containers.yml@refs/heads/release/containers-0.1.2' \
+  --certificate-oidc-issuer 'https://token.actions.githubusercontent.com' \
+  "$PINGHUB_IMAGE" &&
+"$engine" pull "$PINGHUB_IMAGE" &&
+"$engine" compose -p pinghub -f deploy/compose.release.yaml up -d &&
+"$engine" compose -p pinghub -f deploy/compose.release.yaml logs --tail 30
+```
+
+Continue with [first sign-in](#first-sign-in). The index selects one of
+these signed manifests. To verify either child directly, substitute
+`ghcr.io/phzyxyz/pinghub@sha256:…` with the full digest in the Cosign command.
+
+| Linux CPU | Manifest digest | Matching image and sources |
+|---|---|---|
+| AMD64 | `sha256:a5ae68c621dbbe1f97f72a3570de1e3f6b290011f7214a8d1f41a12ddc039537` | [AMD64 bundle](https://github.com/phzyxyz/pinghub/releases/download/v0.1.2/pinghub-0.1.2-18c4ddc2b5fd-linux-amd64-docker.tar) |
+| ARM64 | `sha256:22a4762d0129318d8909a5f862f83a7201f4c013c9fa251d3e0da2810dd13e42` | [ARM64 bundle](https://github.com/phzyxyz/pinghub/releases/download/v0.1.2/pinghub-0.1.2-18c4ddc2b5fd-linux-arm64-docker.tar) |
+
+## Alternative for offline systems
+
+Get the platform bundle and both companion files from the
+[0.1.2 release](https://github.com/phzyxyz/pinghub/releases/tag/v0.1.2).
 Download the outer tar, .sha256 and .sha256.sig together. Follow the
 [signature verification steps](releases.md) with the trusted verifier,
 release public key and full commit. Only after verification, extract the tar
@@ -28,7 +61,7 @@ Tag the loaded ID locally with `docker tag ID localhost/pinghub:0.1.2`.
 For a previously verified registry pull, use its full digest reference.
 Never substitute a floating tag. Keep the matching source bundle.
 
-## Start locally
+### Start the offline image
 
 In the extracted folder with deploy/compose.release.yaml, run:
 
@@ -38,7 +71,9 @@ docker compose -p pinghub -f deploy/compose.release.yaml up -d
 docker compose -p pinghub -f deploy/compose.release.yaml logs --tail 30
 ```
 
-Keep this log private. Open http://127.0.0.1:9080 in the host browser. For
+## First sign-in
+
+Keep the startup log private. Open http://127.0.0.1:9080 in the host browser. For
 a remote host forward that port over SSH. Use the current startup code to
 create the owner and enroll an authenticator. No default password exists.
 Check that the console retains your account after recreation. On Podman,

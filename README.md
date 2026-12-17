@@ -13,11 +13,22 @@ Keep your current pipeline, or use the built-in runner when you need it.
 [Choose your platform](https://pinghub.phzyx.xyz/start/install/) or [download a native archive](https://github.com/phzyxyz/pinghub/releases/latest).
 Use the [signature verification guide](docs/releases.md) before unpacking an archive.
 
-### Start locally
+### Docker and Podman
+
+Pull the public Linux image for AMD64 or ARM64 without signing in.
+
+```sh
+docker pull ghcr.io/phzyxyz/pinghub:0.1.2
+```
+
+Use the [signed, digest-pinned Compose guide](docs/container-install.md) to start
+Pinghub with persistent storage and loopback-only ports. It covers Docker,
+rootless Podman, offline bundles and recovery.
+
+### Try the two-service demo
 
 With a [verified native build](docs/releases.md) on your PATH, run `pinghubd --demo` in a new, empty directory.
 The native demo uses ports 3000, 8080, 8443, 9080 and 9081 and saves its state under that working directory.
-For a persistent container, see [Docker and Podman installation](docs/container-install.md).
 For a sample backend with Docker Compose, run this from the repository root.
 
 ```sh

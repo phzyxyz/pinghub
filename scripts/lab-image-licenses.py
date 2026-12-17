@@ -1,11 +1,15 @@
 """Offline fixtures for source matching and failed Docker release assembly."""
 import hashlib
 import io
+import json
 from pathlib import Path
 import runpy
 import tarfile
 import tempfile
 import unittest
+from unittest.mock import patch
+
+import registry_bundle
 
 tool = runpy.run_path(str(Path(__file__).with_name("package-image.py")))
 plan = tool["source_plan"]
@@ -30,6 +34,49 @@ def archive(items):
             entry.size = len(data)
             tar.addfile(entry, io.BytesIO(data))
     return fp.getvalue()
+
+
+class RegistryRelease(unittest.TestCase):
+    def test_release_inputs(self):
+        rev = "b" * 40
+        hashes = ["a" * 64, "f" * 64]
+        registry_bundle.check_inputs("0.1.2", rev, hashes)
+        for args in (("v0.1.2", rev, hashes), ("0.1.3-rc.2", rev, hashes),
+                     ("01.1.3", rev, hashes), ("0.1.3", "main", hashes),
+                     ("0.1.3", rev, [hashes[0], "x" * 64])):
+            with self.subTest(args=args), self.assertRaises(ValueError):
+                registry_bundle.check_inputs(*args)
+
+    def test_registry_payload(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            path = root / "fixture.tar"
+            digest = "a" * 64
+            Path(str(path) + ".sha256").write_bytes(f"{digest}  {path.name}\n".encode())
+            image = b"example"
+            inventory = dict(platform="linux/amd64", configDigest="sha256:" + "b" * 64,
+                             imageSha256=hashlib.sha256(image).hexdigest(), sources=[1], upstream=[1])
+            with tarfile.open(path, "w") as tar:
+                for name, data in [("inventory.json", json.dumps(inventory).encode()), ("image.tar", image)]:
+                    entry = tarfile.TarInfo("fixture/" + name)
+                    entry.size = len(data)
+                    tar.addfile(entry, io.BytesIO(data))
+
+            def unpack(arch="amd64", expected=digest):
+                registry_bundle.unpack(path, "0.1.3", "b" * 40, arch, expected, root)
+
+            # The real verifier must fail before extraction without a signature.
+            with self.assertRaises((OSError, ValueError)):
+                unpack()
+            self.assertFalse((root / "amd64.tar").exists())
+            with patch.object(registry_bundle, "process"):
+                with self.assertRaises(ValueError):
+                    unpack(expected="c" * 64)
+                with self.assertRaises(ValueError):
+                    unpack(arch="arm64")
+                unpack()
+                self.assertEqual((root / "amd64.tar").read_bytes(), image)
+                self.assertEqual((root / "amd64.config").read_text().strip(), inventory["configDigest"])
 
 
 class SourceRelease(unittest.TestCase):
