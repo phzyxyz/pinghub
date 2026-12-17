@@ -78,3 +78,5 @@ Use an isolated checkout for the live tests. See the
 - The workflow becomes available after it reaches the default branch. Verify
   the first hosted run before choosing any required status checks. A passing
   run grants no permission to sign, upload, deploy or publish.
+
+For signed registry delivery, follow the [container publication procedure](../docs/container-publication.md).

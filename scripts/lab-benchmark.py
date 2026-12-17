@@ -1,6 +1,8 @@
 """Sequential Docker comparison with a shared origin and a mixed Pinghub soak."""
 
 import argparse
+import hashlib
+import re
 import contextlib
 import json
 import os
@@ -184,6 +186,19 @@ def pull_images():
     return pins
 
 
+def replay_pins(path):
+    pins = json.loads(path.read_text())
+    if set(pins) != set(IMAGES):
+        raise ValueError("Specify every comparison image")
+    for name, digest in pins.items():
+        repository = IMAGES[name].split(":")[0]
+        if not re.fullmatch(re.escape(repository) + r"@sha256:[0-9a-f]{64}", digest):
+            raise ValueError("Unexpected digest for " + name)
+        if subprocess.run(["docker", "image", "inspect", digest], capture_output=True).returncode:
+            command("docker", "pull", digest, timeout=450)
+    return pins
+
+
 def build_images(path, pins, binary, label):
     root = path / "images"
     root.mkdir()
@@ -205,7 +220,7 @@ COPY pinghubd /usr/local/bin/pinghubd
 ENTRYPOINT ["/usr/local/bin/pinghubd"]
 """)
     for fixture, name in [(pinghub, "pinghub"), (tomcat, "tomcat")]:
-        command("docker", "build", "--label", f"com.pinghub.lab={label}", "-t", f"{label}-{name}:local", str(fixture), timeout=450)
+        command("docker", "buildx", "build", "--load", "--label", f"com.pinghub.lab={label}", "-t", f"{label}-{name}:local", str(fixture), timeout=450)
 
 
 @contextlib.contextmanager
@@ -319,6 +334,10 @@ def record(path, row):
     print(json.dumps(view), flush=True)
 
 
+def misses_target(row, count):
+    return row["offered"] != count or row["n"] != count or row["shed"] or row["errors"]
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--binary", type=Path, required=True)
@@ -327,14 +346,22 @@ def main():
     parser.add_argument("--duration", type=int, default=75)
     parser.add_argument("--soak", type=int, default=3600)
     parser.add_argument("--rate", type=int, default=1500)
+    parser.add_argument("--comparison-only", action="store_true",
+                        help="Stop after the direct baseline and fixed-load proxy rounds")
+    parser.add_argument("--pins", type=Path, help="Use the exact JSON image map from an earlier run")
     settings = parser.parse_args()
+    if min(settings.rounds, settings.rate, settings.duration) < 1:
+        parser.error("Rounds, rate and duration must be positive")
+    if settings.comparison_only:
+        settings.soak = 0
     settings.results = settings.results.resolve()
     if settings.results.exists():
         raise RuntimeError("Use a fresh results path.")
     label = f"pinghub-bench-{os.getpid()}"
     network = label + "-net"
-    pins = pull_images()
+    pins = replay_pins(settings.pins) if settings.pins else pull_images()
     record(settings.results, {"area": "environment", "label": label, "digests": pins,
+                              "binarySha256": hashlib.sha256(settings.binary.read_bytes()).hexdigest(),
                               "rate": settings.rate, "rounds": settings.rounds, "duration": settings.duration,
                               "soak": settings.soak, "resourceLimits": {"cpus": 2, "memory": "768m"}})
     with tempfile.TemporaryDirectory(prefix=label + "-") as work, contextlib.ExitStack() as cleanup:
@@ -352,17 +379,38 @@ def main():
         origin, origin_port = cleanup.enter_context(container(path, label, network, "origin", pins["origin"]))
         direct = load(origin, origin, origin_port, 10, settings.rate)
         record(settings.results, {"area": "control", "server": "origin-direct", **direct})
+        failed = set()
+        incomplete = set()
+        if misses_target(direct, 10 * settings.rate):
+            incomplete.add("origin-direct")
         for attempt in range(1, settings.rounds + 1):
             order = random.Random(5819 + attempt).sample(PROXIES, len(PROXIES))
             for kind in order:
+                if settings.comparison_only and kind in failed:
+                    continue
                 image = f"{label}-{kind}:local" if kind in {"pinghub", "tomcat"} else pins[kind]
                 try:
                     with container(path, label, network, kind, image) as (name, port):
-                        output("node", str(ROOT / "lab-request-load.mjs"), str(port), "10", str(settings.rate), "http", timeout=30)
+                        warm = output("node", str(ROOT / "lab-request-load.mjs"), str(port), "10",
+                                      str(settings.rate), "http", timeout=35)
+                        if settings.comparison_only:
+                            warmup = json.loads(warm)
+                            record(settings.results, {"area": "warmup", "round": attempt, "server": kind, **warmup})
+                            if misses_target(warmup, 10 * settings.rate):
+                                incomplete.add(kind)
                         measured = load(name, origin, port, settings.duration, settings.rate)
+                        if misses_target(measured, settings.duration * settings.rate):
+                            incomplete.add(kind)
                         record(settings.results, {"area": "comparison", "round": attempt, "server": kind, **measured})
                 except Exception as error:
+                    failed.add(kind)
                     record(settings.results, {"area": "comparison", "round": attempt, "server": kind, "failure": str(error)})
+        if settings.comparison_only:
+            record(settings.results, {"area": "complete", "failed": sorted(failed),
+                                      "missedTarget": sorted(incomplete)})
+            if failed or incomplete:
+                raise SystemExit("Incomplete comparison")
+            return
         with container(path, label, network, "pinghub", f"{label}-pinghub:local") as (name, port):
             try:
                 console = Console(f"http://127.0.0.1:{port_for(name, 19080)}")
