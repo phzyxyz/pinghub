@@ -69,3 +69,31 @@ charge, link it alongside the exact platform digest and keep it available
 for as long as the image is distributed. Repeat for each architecture.
 Do not advertise a bare image as the complete distribution. Keep a copy of
 the matching bundle when retiring a tag. See [Debian's guidance](https://www.debian.org/CD/vendors/legal).
+
+## Single-layer registry candidate
+
+For a public candidate, use the release tools from a reviewed packaging
+checkout. Build the application from its immutable tag. The release context
+appends a final scratch stage so replaced Debian files from lower layers
+are excluded. Keep the combined Dockerfile and source inventory with each
+architecture. This process prepares files locally and performs no push.
+
+```sh
+set -eu
+version=0.1.2
+revision=$(git rev-parse "v$version^{commit}")
+work=$(mktemp -d)
+python3 scripts/container_release.py "$revision" "$work/context.tar"
+arch=amd64  # use arm64 on the ARM64 builder
+image="localhost/pinghub:$version-$arch"
+docker buildx build --platform "linux/$arch" --no-cache --load --provenance=false \
+  --build-arg PINGHUB_BUILD_ID="$revision" --build-arg PINGHUB_VERSION="$version" \
+  -f deploy/Dockerfile -t "$image" - < "$work/context.tar"
+python3 scripts/package-image.py --distribution "$image" "$work/bundles"
+```
+
+Run the [installation and recovery checks](container-install.md) using
+the bundled Compose definition. Record the saved image configuration digest,
+not just the local engine ID. After assembling the registry index, check that
+every platform descriptor resolves to its approved config digest. Verify the
+exact index and per-platform pulls before advertising a registry command.

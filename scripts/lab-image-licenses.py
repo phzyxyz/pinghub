@@ -33,6 +33,14 @@ def archive(items):
 
 
 class SourceRelease(unittest.TestCase):
+    def test_release_overlay(self):
+        empty = "sha256:" + hashlib.sha256(bytes(1024)).hexdigest()
+        for tail in ([], [empty]):
+            tool["check_layers"](["runtime", *tail])
+        for layers in ([], [empty], ["base", "upgrade"], ["base", empty, "extra"]):
+            with self.assertRaises(ValueError):
+                tool["check_layers"](layers)
+
     def test_runtime_source_repositories(self):
         recipe = (Path(__file__).resolve().parents[1] / "deploy/Dockerfile").read_text()
         base, script = tool["source_helper"](recipe)

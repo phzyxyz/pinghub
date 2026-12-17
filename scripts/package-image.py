@@ -124,7 +124,31 @@ def capture(*args):
     return subprocess.check_output(args, cwd=ROOT, text=True)
 
 
-def build(image, output):
+def check_layers(layers):
+    # BuildKit may emit an empty WORKDIR tar after the runtime copy.
+    empty = "sha256:" + hashlib.sha256(bytes(1024)).hexdigest()
+    if not layers or layers[0] == empty or layers[1:] not in ([], [empty]):
+        raise ValueError("Unexpected extra filesystem content in release image")
+
+
+def write_distribution(root, rev):
+    from container_release import recipe
+    (root / "deploy/Dockerfile").write_bytes(recipe(rev))
+    (root / "docs/local-https.md").write_bytes(
+        subprocess.check_output(["git", "show", f"{rev}:docs/local-https.md"], cwd=ROOT))
+    for path in ("scripts/package-image.py", "scripts/container_release.py",
+                 "deploy/Dockerfile.release", "deploy/compose.release.yaml",
+                 "docs/container-install.md"):
+        shutil.copyfile(ROOT / path, root / path)
+    (root / "README.md").write_text(
+        "# Pinghub container bundle\n\n"
+        "Follow the [installation and recovery guide](docs/container-install.md) "
+        "from this directory. Check the signed receipt with an independently "
+        "trusted verifier before loading the image. Keep inventory.json and "
+        "the matching sources with this bundle.\n")
+
+
+def build(image, output, *, distribution=False):
     info, = json.loads(capture("docker", "image", "inspect", image))
     image_id = info["Id"]
     labels = info["Config"]["Labels"] or {}
@@ -132,6 +156,14 @@ def build(image, output):
     if not re.fullmatch("[a-f0-9]{40}", rev) or info["Os"] != "linux":
         raise ValueError("Build the Linux release with a full PINGHUB_BUILD_ID")
     version = tomllib.loads(capture("git", "show", f"{rev}:Cargo.toml"))["workspace"]["package"]["version"]
+    if distribution:
+        check_layers(info["RootFS"]["Layers"])
+        if (capture("git", "rev-parse", f"v{version}^{{commit}}").strip() != rev
+                or info["Architecture"] not in ("amd64", "arm64")
+                or info["Config"]["User"] != "10001:10001"
+                or labels.get("org.opencontainers.image.version") != version
+                or labels.get("org.opencontainers.image.source") != "https://github.com/phzyxyz/pinghub"):
+            raise ValueError("Expected the single-layer release image for the selected version")
     arch = info["Architecture"]
     platform = "linux/" + arch
     run = ["docker", "run", "--rm", "--network=none", "--read-only", "--platform", platform]
@@ -157,7 +189,10 @@ def build(image, output):
                      "scripts/release_signature.py", "docs/releases.md", "release/pinghub-release.pub"):
             (root / path).parent.mkdir(exist_ok=True)
             (root / path).write_bytes(subprocess.check_output(["git", "show", f"{rev}:{path}"], cwd=ROOT))
-        (root / "README.md").write_bytes((root / "docs/docker-release.md").read_bytes())
+        if distribution:
+            write_distribution(root, rev)
+        else:
+            (root / "README.md").write_bytes((root / "docs/docker-release.md").read_bytes())
         base, fetch = source_helper((root / "deploy/Dockerfile").read_text())
         source_tar = work / "sources.tar"
         print(f"Fetching {len(required)} source packages for {len(packages)} binaries", flush=True)
@@ -195,5 +230,6 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("image", help="Trusted local Pinghub release image built from this repository")
     parser.add_argument("output", type=Path)
+    parser.add_argument("--distribution", action="store_true", help="Require the release overlay and include Compose")
     args = parser.parse_args()
-    build(args.image, args.output.resolve())
+    build(args.image, args.output.resolve(), distribution=args.distribution)

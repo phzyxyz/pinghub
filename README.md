@@ -17,7 +17,8 @@ Use the [signature verification guide](docs/releases.md) before unpacking an arc
 
 With a [verified native build](docs/releases.md) on your PATH, run `pinghubd --demo` in a new, empty directory.
 The native demo uses ports 3000, 8080, 8443, 9080 and 9081 and saves its state under that working directory.
-For a source checkout with Docker Compose, run this from the repository root.
+For a persistent container, see [Docker and Podman installation](docs/container-install.md).
+For a sample backend with Docker Compose, run this from the repository root.
 
 ```sh
 docker compose -f deploy/compose.demo.yaml up --build
