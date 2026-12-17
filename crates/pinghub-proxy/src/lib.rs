@@ -201,6 +201,8 @@ pub struct Ctx {
     live: Option<LiveConn>,
     sized_in: bool,
     sized_out: bool,
+    #[cfg(target_os = "linux")]
+    corked: bool,
     headers_rewritten: bool,
     accept_encoding: String,
     listen_port: u16,
@@ -421,6 +423,8 @@ impl ProxyHttp for Hub {
             live: None,
             sized_in: false,
             sized_out: false,
+            #[cfg(target_os = "linux")]
+            corked: false,
             headers_rewritten: false,
             accept_encoding: String::new(),
             listen_port: 0,
@@ -1500,6 +1504,18 @@ impl ProxyHttp for Hub {
         _end_of_stream: bool,
         ctx: &mut Self::CTX,
     ) -> Result<Option<Duration>> {
+        // Pingora filters a batch before writing it. Only coalesce a complete
+        // small reply when its header is still in that same batch. Never wait
+        // for another upstream read or hold back a streaming response.
+        #[cfg(target_os = "linux")]
+        if _end_of_stream && ctx.lane == Lane::Http && !ctx.websocket
+            && ctx.sized_out && (1..=1024).contains(&ctx.bytes_out)
+            && body.as_ref().is_some_and(|b| b.len() as u64 == ctx.bytes_out)
+            && _session.as_downstream().response_written().is_none()
+            && _session.as_downstream_mut().is_body_done()
+        {
+            ctx.corked = front::set_cork(_session, true);
+        }
         if let Some((meter, chunk)) = ctx.live.as_ref()
             .and_then(|live| live.meter.as_ref()).zip(body.as_ref())
         {
@@ -1521,6 +1537,10 @@ impl ProxyHttp for Hub {
     }
 
     async fn logging(&self, session: &mut Session, error: Option<&Error>, ctx: &mut Self::CTX) {
+        #[cfg(target_os = "linux")]
+        if ctx.corked && !front::set_cork(session, false) {
+            session.as_downstream_mut().set_keepalive(None);
+        }
         self.end_cache_lead(ctx);
         if let Some(mut live) = ctx.live.take() {
             live.bytes_in = ctx.bytes_in;
