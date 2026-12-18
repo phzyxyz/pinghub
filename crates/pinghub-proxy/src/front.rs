@@ -28,6 +28,11 @@ use crate::admit::{room, ConnectionProtocol, Connections, ListenerAdmission};
 use crate::inherit::{bind_or_inherit, released, ListenerShare};
 use crate::{resolver_handle, CertResolver, Hub};
 
+#[cfg(any(target_os = "linux", windows))]
+use crate::plain::Plain;
+#[cfg(not(any(target_os = "linux", windows)))]
+type Plain = Transport;
+
 const TCP_CONNECTIONS: u32 = 16384;
 const CLIENT_CONNECTIONS: u32 = 64;
 
@@ -315,7 +320,7 @@ fn dial_authority(host: &str, port: u16) -> String {
 // whole line is available. In particular a timed peek can miss CONNECT on Windows.
 async fn plain_transport(
     mut socket: TcpStream, snapshot: &ArcSwap<CompiledSnapshot>, peer: IpAddr, metrics: Option<&Metrics>,
-) -> Option<Transport> {
+) -> Option<Plain> {
     const METHOD: &[u8; 8] = b"CONNECT ";
     let mut prefix = [0; METHOD.len()];
     let idle = Duration::from_secs(60);
@@ -327,14 +332,14 @@ async fn plain_transport(
             return None;
         }
         if !prefix[..n].eq_ignore_ascii_case(&METHOD[..n]) {
-            return Some(Transport::from(socket));
+            return Some(Plain::from(socket));
         }
     }
     let mut n = tokio::time::timeout(idle, socket.read(&mut prefix)).await.ok()?.ok()?;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
     while n > 0 {
         if !prefix[..n].eq_ignore_ascii_case(&METHOD[..n]) {
-            let mut transport = Transport::from(socket);
+            let mut transport = Plain::from(socket);
             transport.rewind(&prefix[..n]);
             return Some(transport);
         }
@@ -577,24 +582,18 @@ async fn serve_one(
                             }
                         }
                     };
-                    let mut transport = if tls {
-                        Transport::from(socket)
-                    } else {
-                        let ip = proxy_client.unwrap_or(peer).ip();
-                        let Some(stream) = plain_transport(socket, &snapshot, ip, admission.metrics()).await else {
-                            return;
-                        };
-                        stream
-                    };
-                    transport.set_socket_digest(socket_digest(&transport, proxy_client.unwrap_or(peer), local));
-                    if !trusted.is_empty() {
-                        set_source_addresses(&mut transport, SourceAddresses {
-                            peer: Some(peer.ip()),
-                            proxy_client: proxy_client.map(|addr| addr.ip()),
-                            forwarded_client: None,
-                        });
-                    }
+                    let digest = socket_digest(&socket, proxy_client.unwrap_or(peer), local);
+                    let sources = (!trusted.is_empty()).then_some(SourceAddresses {
+                        peer: Some(peer.ip()),
+                        proxy_client: proxy_client.map(|addr| addr.ip()),
+                        forwarded_client: None,
+                    });
                     let io = if tls {
+                        let mut transport = Transport::from(socket);
+                        transport.set_socket_digest(digest);
+                        if let Some(addresses) = sources {
+                            set_source_addresses(&mut transport, addresses);
+                        }
                         match tokio::time::timeout(Duration::from_secs(60), acceptor.tls_handshake(transport)).await {
                             Ok(Ok(stream)) => Box::new(stream) as Stream,
                             Ok(Err(error)) => {
@@ -607,6 +606,14 @@ async fn serve_one(
                             }
                         }
                     } else {
+                        let ip = proxy_client.unwrap_or(peer).ip();
+                        let Some(mut transport) = plain_transport(socket, &snapshot, ip, admission.metrics()).await else {
+                            return;
+                        };
+                        transport.set_socket_digest(digest);
+                        if let Some(addresses) = sources {
+                            set_source_addresses(&mut transport, addresses);
+                        }
                         Box::new(transport)
                     };
                     let mut reuse = ServerApp::process_new(&proxy, io, &shutdown).await;
@@ -631,22 +638,9 @@ pub(crate) fn prepare_socket(socket: &TcpStream) {
     }
 }
 
-#[cfg(target_os = "linux")]
-pub(super) fn set_cork(session: &pingora::proxy::Session, enabled: bool) -> bool {
-    use std::os::fd::{AsRawFd, BorrowedFd};
-    let Some(socket) = session.as_downstream().stream()
-        .and_then(|io| io.as_ref().as_any().downcast_ref::<Transport>())
-    else {
-        return false;
-    };
-    let raw = socket.as_raw_fd();
-    if raw < 0 {
-        return false; // Pingora virtual transports have no socket.
-    }
-    // SAFETY: the plain transport owns this descriptor throughout the
-    // synchronous socket option call. No descriptor is retained across I/O.
-    let fd = unsafe { BorrowedFd::borrow_raw(raw) };
-    socket2::SockRef::from(&fd).set_tcp_cork(enabled).is_ok()
+#[cfg(any(target_os = "linux", windows))]
+pub(super) fn plain_stream(session: &pingora::proxy::Session) -> Option<&Plain> {
+    session.as_downstream().stream()?.as_ref().as_any().downcast_ref::<Plain>()
 }
 
 const PROXY_V2: &[u8] = b"\r\n\r\n\0\r\nQUIT\n";
@@ -767,12 +761,12 @@ fn address_block(family: u8, body: &[u8]) -> Option<SocketAddr> {
 }
 
 // Only the listener sets this metadata. Incoming headers cannot set it.
-pub(crate) fn set_source_addresses(transport: &mut Transport, addresses: SourceAddresses) {
+pub(crate) fn set_source_addresses(transport: &mut impl GetProxyDigest, addresses: SourceAddresses) {
     let response = pingora::http::ResponseHeader::build(200, None).expect("valid status");
     transport.set_proxy_digest(ProxyDigest::new(Box::new(response), Some(Box::new(addresses))));
 }
 
-fn socket_digest(stream: &Transport, peer: SocketAddr, local: SocketAddr) -> pingora::protocols::SocketDigest {
+fn socket_digest(stream: &TcpStream, peer: SocketAddr, local: SocketAddr) -> pingora::protocols::SocketDigest {
     #[cfg(unix)]
     let digest = {
         use std::os::unix::io::AsRawFd;
@@ -815,16 +809,14 @@ mod tests {
         pinghub_config::compile(&config, 1)
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     #[tokio::test]
-    async fn only_complete_small_replies_are_corked_and_logging_releases_the_socket() {
+    async fn only_complete_small_replies_arm_a_single_vectored_write() {
         use pingora::proxy::{ProxyHttp, Session};
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let mut client = TcpStream::connect(addr).await.unwrap();
-        let stream = listener.accept().await.unwrap().0.into_std().unwrap();
-        let probe = socket2::Socket::from(stream.try_clone().unwrap());
-        let io = super::Transport::from(TcpStream::from_std(stream).unwrap());
+        let io = super::Plain::from(listener.accept().await.unwrap().0);
         let mut session = Session::new_h1(Box::new(io));
         client.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n").await.unwrap();
         assert!(session.as_downstream_mut().read_request().await.unwrap());
@@ -842,15 +834,15 @@ mod tests {
         ctx.bytes_out = 2;
         let mut body = Some(bytes::Bytes::from_static(b"ok"));
         hub.response_body_filter(&mut session, &mut body, false, &mut ctx).unwrap();
-        assert!(!probe.tcp_cork().unwrap());
+        assert!(!super::plain_stream(&session).unwrap().armed());
         ctx.lane = pinghub_observe::Lane::Sse;
         hub.response_body_filter(&mut session, &mut body, true, &mut ctx).unwrap();
-        assert!(!probe.tcp_cork().unwrap());
+        assert!(!super::plain_stream(&session).unwrap().armed());
         ctx.lane = pinghub_observe::Lane::Http;
         hub.response_body_filter(&mut session, &mut body, true, &mut ctx).unwrap();
-        assert!(probe.tcp_cork().unwrap());
+        assert!(super::plain_stream(&session).unwrap().armed());
         hub.logging(&mut session, None, &mut ctx).await;
-        assert!(!probe.tcp_cork().unwrap());
+        assert!(!super::plain_stream(&session).unwrap().armed());
     }
 
     #[tokio::test]

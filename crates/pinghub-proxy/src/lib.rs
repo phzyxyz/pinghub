@@ -4,6 +4,8 @@
 mod admit;
 mod forward;
 mod front;
+#[cfg(any(target_os = "linux", windows))]
+mod plain;
 mod health;
 mod http3;
 mod inherit;
@@ -201,8 +203,8 @@ pub struct Ctx {
     live: Option<LiveConn>,
     sized_in: bool,
     sized_out: bool,
-    #[cfg(target_os = "linux")]
-    corked: bool,
+    #[cfg(any(target_os = "linux", windows))]
+    coalescing: bool,
     headers_rewritten: bool,
     accept_encoding: String,
     listen_port: u16,
@@ -423,8 +425,8 @@ impl ProxyHttp for Hub {
             live: None,
             sized_in: false,
             sized_out: false,
-            #[cfg(target_os = "linux")]
-            corked: false,
+            #[cfg(any(target_os = "linux", windows))]
+            coalescing: false,
             headers_rewritten: false,
             accept_encoding: String::new(),
             listen_port: 0,
@@ -1037,7 +1039,6 @@ impl ProxyHttp for Hub {
         } else {
             drop_spoofed_request_headers(upstream);
         }
-        let _ = upstream.insert_header("x-request-id", ctx.request_id.as_str());
         if ctx.websocket {
             let upgrade = header_value(&ctx.request.headers, "upgrade").unwrap_or("websocket");
             let _ = upstream.insert_header("upgrade", upgrade);
@@ -1064,8 +1065,18 @@ impl ProxyHttp for Hub {
         let client = format_ip(ctx.client_ip, &mut ip_buf);
         let scheme = shown_scheme(ctx);
         let host = shown_host(ctx);
-        let address = http::HeaderValue::try_from(client)
-            .map_err(|_| Error::explain(ErrorType::HTTPStatus(500), "invalid client address"))?;
+        let mut forwarded_buf = [0u8; 512];
+        let long;
+        let forwarded = match write_forwarded(client, scheme, host, &mut forwarded_buf) {
+            Some(value) => value,
+            None => {
+                long = forwarded_header(ctx.client_ip, scheme, host);
+                &long
+            }
+        };
+        let [id, address, public_host, forwarded] =
+            identity_headers(ctx.request_id.as_str(), client, host, forwarded)?;
+        upstream.insert_header("x-request-id", id)?;
         upstream.insert_header("x-forwarded-for", address.clone())?;
         upstream.insert_header("x-real-ip", address)?;
         match scheme {
@@ -1073,17 +1084,10 @@ impl ProxyHttp for Hub {
             "https" => upstream.insert_header("x-forwarded-proto", http::HeaderValue::from_static("https"))?,
             other => upstream.insert_header("x-forwarded-proto", other)?,
         }
-        let _ = upstream.insert_header("x-forwarded-host", host);
+        upstream.insert_header("x-forwarded-host", public_host)?;
         let via = stamp_via(&upstream.headers);
         upstream.insert_header("via", via)?;
-        // Drop any inbound value even if the replacement fails validation.
-        upstream.remove_header(&http::header::FORWARDED);
-        let mut forwarded_buf = [0u8; 512];
-        if let Some(text) = write_forwarded(client, scheme, host, &mut forwarded_buf) {
-            let _ = upstream.insert_header("forwarded", text);
-        } else {
-            let _ = upstream.insert_header("forwarded", forwarded_header(ctx.client_ip, scheme, host));
-        }
+        upstream.insert_header("forwarded", forwarded)?;
         if let Some(ssl) = session.as_downstream().digest().and_then(|item| item.ssl_digest.as_ref()) {
             if !ssl.cert_digest.is_empty() {
                 let mut hex = [0u8; 64];
@@ -1513,14 +1517,17 @@ impl ProxyHttp for Hub {
         // Pingora filters a batch before writing it. Only coalesce a complete
         // small reply when its header is still in that same batch. Never wait
         // for another upstream read or hold back a streaming response.
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         if _end_of_stream && ctx.lane == Lane::Http && !ctx.websocket
             && ctx.sized_out && (1..=1024).contains(&ctx.bytes_out)
             && body.as_ref().is_some_and(|b| b.len() as u64 == ctx.bytes_out)
             && _session.as_downstream().response_written().is_none()
             && _session.as_downstream_mut().is_body_done()
         {
-            ctx.corked = front::set_cork(_session, true);
+            if let Some(plain) = front::plain_stream(_session) {
+                plain.arm(true);
+                ctx.coalescing = true;
+            }
         }
         if let Some((meter, chunk)) = ctx.live.as_ref()
             .and_then(|live| live.meter.as_ref()).zip(body.as_ref())
@@ -1543,9 +1550,11 @@ impl ProxyHttp for Hub {
     }
 
     async fn logging(&self, session: &mut Session, error: Option<&Error>, ctx: &mut Self::CTX) {
-        #[cfg(target_os = "linux")]
-        if ctx.corked && !front::set_cork(session, false) {
-            session.as_downstream_mut().set_keepalive(None);
+        #[cfg(any(target_os = "linux", windows))]
+        if ctx.coalescing {
+            if let Some(plain) = front::plain_stream(session) {
+                plain.arm(false);
+            }
         }
         self.end_cache_lead(ctx);
         if let Some(mut live) = ctx.live.take() {
@@ -2423,6 +2432,36 @@ fn write_port(port: u16, buf: &mut [u8]) -> Option<usize> {
     }
     buf[..digits.len()].copy_from_slice(digits);
     Some(digits.len())
+}
+
+// The four fields have the same lifetime. Share one immutable payload
+// across them, but validate each value before replacing any inbound field.
+fn identity_headers(id: &str, ip: &str, host: &str, forwarded: &str) -> Result<[http::HeaderValue; 4]> {
+    let mut buf = Vec::with_capacity(id.len() + ip.len() + host.len() + forwarded.len());
+    for part in [id, ip, host, forwarded] {
+        buf.extend_from_slice(part.as_bytes());
+    }
+    let mut data = Bytes::from(buf);
+    let field = |bytes| http::HeaderValue::from_maybe_shared(bytes)
+        .map_err(|_| Error::explain(ErrorType::HTTPStatus(400), "invalid forwarding header"));
+    Ok([
+        field(data.split_to(id.len()))?,
+        field(data.split_to(ip.len()))?,
+        field(data.split_to(host.len()))?,
+        field(data)?,
+    ])
+}
+
+#[test]
+fn identity_fields_keep_exact_boundaries_and_reject_invalid_input() {
+    for host in ["", "site.test", "[::1]:8443", &"a".repeat(750)] {
+        let ip = "2001:db8::1";
+        let forwarded = forwarded_header(ip.parse().unwrap(), "https", host);
+        let values = identity_headers("r1", ip, host, &forwarded).unwrap();
+        assert_eq!(values.map(|v| v.to_str().unwrap().to_owned()), ["r1", ip, host, &forwarded]);
+    }
+    assert!(identity_headers("r1", "::1", "a\r\nb", "for=test").is_err());
+    assert!(identity_headers("r1", "::1", "example.org", "bad\0value").is_err());
 }
 
 fn write_forwarded<'a>(rendered: &str, proto: &str, host: &str, buf: &'a mut [u8]) -> Option<&'a str> {
