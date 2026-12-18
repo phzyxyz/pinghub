@@ -15,7 +15,7 @@
 // Modified for Pinghub. Use borrowed bounded task pipes and one response batch.
 use crate::task_pipe;
 use futures::future::OptionFuture;
-use futures::StreamExt;
+use futures::{FutureExt, StreamExt};
 
 use super::*;
 use crate::proxy_cache::{range_filter::RangeBodyFilter, ServeFromCache};
@@ -26,6 +26,32 @@ use pingora_core::protocols::http::{
     custom::CUSTOM_MESSAGE_QUEUE_SIZE,
     v1::common::is_upgrade_req as is_h1_upgrade_req,
 };
+
+// Check both sides of the request filters. A method rewrite or removal of
+// framing headers must never turn an upload or a tunnel into a serial exchange.
+fn simple_request(req: &RequestHeader) -> bool {
+    matches!(req.method, Method::GET | Method::HEAD)
+        && !req.headers.contains_key(header::EXPECT)
+        && !req.headers.contains_key(header::UPGRADE)
+        && !req.headers.contains_key(header::TRANSFER_ENCODING)
+        && !req.headers.contains_key(header::CONTENT_LENGTH)
+}
+
+fn can_relay_serially(session: &mut Session, req: &RequestHeader) -> bool {
+    matches!(
+        session.cache.phase(),
+        CachePhase::Disabled(NoCacheReason::NeverEnabled)
+    ) && !session.upstream_headers_mutated_for_cache()
+        && (session.downstream_session.as_http1().is_some()
+            || session.downstream_session.is_http2())
+        && simple_request(session.req_header())
+        && simple_request(req)
+        && !session.downstream_session.is_upgrade_req()
+        && !is_h1_upgrade_req(req)
+        && session.as_mut().is_body_empty()
+        && session.as_mut().is_body_done()
+        && session.as_ref().get_retry_buffer().is_none()
+}
 
 impl<SV, C> HttpProxy<SV, C>
 where
@@ -121,6 +147,7 @@ where
 
         debug!("Sending header to upstream {:?}", req);
 
+        let serial = self.inner.allow_serial_h1() && can_relay_serially(session, &req);
         match client_session.write_request_header(Box::new(req)).await {
             Ok(_) => { /* Continue */ }
             Err(e) => {
@@ -128,6 +155,83 @@ where
             }
         }
 
+        if serial {
+            session.as_mut().enable_retry_buffering();
+            return match self.relay_response(session, client_session, ctx).await {
+                Ok((down, up)) => (down, up, None),
+                Err(e) => (false, false, Some(e)),
+            };
+        }
+
+        // Keep the two queues, custom streams and joined futures off the
+        // common path. No separate task is spawned and socket affinity stays put.
+        Box::pin(self.relay_duplex(session, client_session, ctx)).await
+    }
+
+    async fn relay_response(
+        &self,
+        session: &mut Session,
+        client: &mut HttpSessionV1,
+        ctx: &mut SV::CTX,
+    ) -> Result<(bool, bool)>
+    where
+        SV: ProxyHttp + Send + Sync,
+        SV::CTX: Send + Sync,
+    {
+        let mut data = None;
+        self.filter_request_chunk(session, &mut data, true, ctx)
+            .await?;
+        send_body_to1(client, Some(HttpTask::Body(data, true))).await?;
+
+        let mut cache = ServeFromCache::new();
+        let mut range = RangeBodyFilter::new();
+        let mut state = ResponseStateMachine::new();
+        loop {
+            // Keep the normal close/reset and pipelining checks while the
+            // upstream is pending. Neither branch reads through a raw socket.
+            let result = tokio::select! {
+                task = client.read_response_task() => task,
+                idle = session.downstream_session.read_body_or_idle(true) => {
+                    idle.map_err(|e| e.into_down())?;
+                    return Err(Error::explain(InvalidHTTPHeader, "unexpected request body").into_down());
+                }
+            };
+            let first = result.unwrap_or_else(|e| HttpTask::Failed(e.into_up()));
+            // Coalesce the first ready, fixed-length payload with its header.
+            // Never wait for a body to flush headers or read past a boundary.
+            let pair = matches!(&first, HttpTask::Header(h, false)
+                if !h.status.is_informational() && h.headers.contains_key(header::CONTENT_LENGTH));
+            let mut tasks = Vec::with_capacity(if pair { 2 } else { 1 });
+            tasks.push(first);
+            if pair {
+                if let Some(task) = client.read_response_task().now_or_never() {
+                    tasks.push(task.unwrap_or_else(|e| HttpTask::Failed(e.into_up())));
+                }
+            }
+            let last = tasks.last().expect("batch has at least one task");
+            let end = last.is_end();
+            let reusable = end && !matches!(last, HttpTask::Failed(_)) && !client.was_upgraded();
+            let done = self
+                .filter_h1_batch(session, ctx, tasks, &mut cache, &mut range, &mut state)
+                .await?;
+            // A downstream filter may terminate the response early. Never
+            // recycle a connection unless its own parser reached a clean end.
+            if done == Some(true) || end {
+                return Ok((session.as_mut().finish_body().await.is_ok(), reusable));
+            }
+        }
+    }
+
+    async fn relay_duplex(
+        &self,
+        session: &mut Session,
+        client_session: &mut HttpSessionV1,
+        ctx: &mut SV::CTX,
+    ) -> (bool, bool, Option<Box<Error>>)
+    where
+        SV: ProxyHttp + Send + Sync,
+        SV::CTX: Send + Sync,
+    {
         let mut downstream_custom_message_writer = session
             .downstream_session
             .as_custom_mut()
@@ -385,11 +489,37 @@ where
             return Ok(None);
         }
 
-        let mut tasks = rx.batch(initial_task);
+        self.filter_h1_batch(
+            session,
+            ctx,
+            rx.batch(initial_task),
+            serve_from_cache,
+            range_body_filter,
+            response_state,
+        )
+        .await
+    }
+
+    async fn filter_h1_batch(
+        &self,
+        session: &mut Session,
+        ctx: &mut SV::CTX,
+        mut tasks: Vec<HttpTask>,
+        serve_from_cache: &mut ServeFromCache,
+        range_body_filter: &mut RangeBodyFilter,
+        response_state: &mut ResponseStateMachine,
+    ) -> Result<Option<bool>>
+    where
+        SV: ProxyHttp + Send + Sync,
+        SV::CTX: Send + Sync,
+    {
         let mut filtered = 0;
         for slot in &mut tasks {
             let mut t = std::mem::replace(slot, HttpTask::Done);
-            if self.revalidate_or_stale(session, &mut t, ctx).await {
+            if session.cache.enabled()
+                && matches!(t, HttpTask::Header(..) | HttpTask::Failed(_))
+                && Box::pin(self.revalidate_or_stale(session, &mut t, ctx)).await
+            {
                 serve_from_cache.enable();
                 response_state.enable_cached_response();
                 // skip downstream filtering entirely as the 304 will not be sent
@@ -871,9 +1001,8 @@ where
             // cache the original response before any downstream transformation
             // requests that bypassed cache still need to run filters to see if the response has become cacheable
             if session.cache.enabled() || session.cache.bypassing() {
-                if let Err(e) = self
-                    .cache_http_task(session, &task, ctx, serve_from_cache)
-                    .await
+                if let Err(e) =
+                    Box::pin(self.cache_http_task(session, &task, ctx, serve_from_cache)).await
                 {
                     session.cache.disable(NoCacheReason::StorageError);
                     if serve_from_cache.is_miss_body() {
@@ -1008,6 +1137,29 @@ where
         res
     }
 
+    async fn filter_request_chunk(
+        &self,
+        session: &mut Session,
+        data: &mut Option<Bytes>,
+        end_of_body: bool,
+        ctx: &mut SV::CTX,
+    ) -> Result<()>
+    where
+        SV: ProxyHttp + Send + Sync,
+        SV::CTX: Send + Sync,
+    {
+        session
+            .downstream_modules_ctx
+            .request_body_filter(data, end_of_body)
+            .await?;
+
+        // TODO: request body filter to have info about upgraded status?
+        // (can also check session.was_upgraded())
+        self.inner
+            .request_body_filter(session, data, end_of_body, ctx)
+            .await
+    }
+
     // TODO:: use this function to replace send_body_to2
     async fn send_body_to_pipe(
         &self,
@@ -1026,15 +1178,7 @@ where
         // affected by the request_body_filter
         let end_of_body = end_of_body || data.is_none();
 
-        session
-            .downstream_modules_ctx
-            .request_body_filter(&mut data, end_of_body)
-            .await?;
-
-        // TODO: request body filter to have info about upgraded status?
-        // (can also check session.was_upgraded())
-        self.inner
-            .request_body_filter(session, &mut data, end_of_body, ctx)
+        self.filter_request_chunk(session, &mut data, end_of_body, ctx)
             .await?;
 
         // the flag to signal to upstream
@@ -1154,6 +1298,122 @@ mod tests {
     use super::*;
     use std::sync::Arc;
     use tokio::io::AsyncWriteExt;
+
+    async fn request(line: &str) -> (Session, tokio::io::DuplexStream) {
+        let (mut client, server) = tokio::io::duplex(4096);
+        client.write_all(line.as_bytes()).await.unwrap();
+        let mut session = Session::new_h1(Box::new(server) as pingora_core::protocols::Stream);
+        assert!(session.read_request().await.unwrap());
+        (session, client)
+    }
+
+    #[tokio::test]
+    async fn serial_gate_checks_both_sides_of_filters() {
+        let (mut session, _client) = request("GET / HTTP/1.1\r\nHost: example.com\r\n\r\n").await;
+        let req = session.req_header().clone();
+        assert!(can_relay_serially(&mut session, &req));
+        for (key, value) in [
+            ("Expect", "100-continue"),
+            ("Transfer-Encoding", "chunked"),
+            ("Content-Length", "1"),
+            ("Upgrade", "websocket"),
+        ] {
+            let mut changed = req.clone();
+            changed.insert_header(key, value).unwrap();
+            assert!(!can_relay_serially(&mut session, &changed));
+        }
+        session.mark_upstream_headers_mutated_for_cache();
+        assert!(!can_relay_serially(&mut session, &req));
+        for line in [
+            "POST / HTTP/1.1\r\nHost: example.com\r\n\r\n",
+            "GET / HTTP/1.1\r\nHost: example.com\r\nContent-Length: 3\r\n\r\nabc",
+            "GET / HTTP/1.1\r\nHost: example.com\r\nConnection: upgrade\r\nUpgrade: websocket\r\n\r\n",
+        ] {
+            let (mut session, _stream) = request(line).await;
+            assert!(!can_relay_serially(&mut session, &req));
+        }
+    }
+
+    struct Serial;
+    #[async_trait]
+    impl ProxyHttp for Serial {
+        type CTX = Vec<&'static str>;
+        fn new_ctx(&self) -> Self::CTX {
+            Vec::new()
+        }
+        fn allow_serial_h1(&self) -> bool {
+            true
+        }
+        async fn upstream_peer(&self, _: &mut Session, _: &mut Self::CTX) -> Result<Box<HttpPeer>> {
+            unreachable!("test supplies a duplex stream")
+        }
+        async fn request_body_filter(
+            &self,
+            _: &mut Session,
+            data: &mut Option<Bytes>,
+            end: bool,
+            ctx: &mut Self::CTX,
+        ) -> Result<()> {
+            assert!(end && data.is_none());
+            ctx.push("request end");
+            Ok(())
+        }
+        async fn response_filter(
+            &self,
+            _: &mut Session,
+            _: &mut ResponseHeader,
+            ctx: &mut Self::CTX,
+        ) -> Result<()> {
+            ctx.push("headers");
+            Ok(())
+        }
+        fn response_body_filter(
+            &self,
+            _: &mut Session,
+            data: &mut Option<Bytes>,
+            end: bool,
+            ctx: &mut Self::CTX,
+        ) -> Result<Option<Duration>> {
+            if end {
+                ctx.push("response end");
+                if data.as_deref() == Some(b"abc") {
+                    *data = Some(Bytes::from_static(b"xyz"));
+                }
+            }
+            Ok(None)
+        }
+    }
+
+    #[tokio::test]
+    async fn serial_relay_filters_and_requires_clean_framing() {
+        use tokio::io::AsyncReadExt;
+        let proxy = HttpProxy::new(Serial, Arc::new(ServerConf::default()));
+        for (reply, valid) in [
+            ("HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nabc", true),
+            ("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nabc", false),
+            ("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n", false),
+        ] {
+            let (mut session, mut downstream) = request("GET / HTTP/1.1\r\nHost: example.com\r\n\r\n").await;
+            let (io, mut origin) = tokio::io::duplex(4096);
+            let mut upstream = HttpSessionV1::new(Box::new(io));
+            origin.write_all(reply.as_bytes()).await.unwrap();
+            origin.shutdown().await.unwrap();
+            let mut ctx = vec![];
+            let peer = HttpPeer::new("127.0.0.1:80", false, String::new());
+            let (down, up, error) = time::timeout(Duration::from_secs(2),
+                proxy.proxy_1to1(&mut session, &mut upstream, &peer, &mut ctx)).await.unwrap();
+            assert_eq!(error.is_none(), valid, "{error:?}");
+            assert_eq!(up, valid);
+            assert_eq!(down, valid);
+            if valid {
+                assert_eq!(ctx, ["request end", "headers", "response end"]);
+                drop(session);
+                let mut wire = Vec::new();
+                downstream.read_to_end(&mut wire).await.unwrap();
+                assert!(wire.ends_with(b"xyz"));
+            }
+        }
+    }
 
     struct ResponseFilter101;
 

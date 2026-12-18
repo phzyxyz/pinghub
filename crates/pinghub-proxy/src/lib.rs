@@ -357,6 +357,14 @@ impl Hub {
 impl ProxyHttp for Hub {
     type CTX = Ctx;
 
+    // Compression and caching are handled by Hub's own policy-aware filters.
+    // Do not construct a disabled Pingora compressor on every downstream request.
+    fn init_downstream_modules(&self, _modules: &mut pingora::modules::http::HttpModules) {}
+
+    fn allow_serial_h1(&self) -> bool {
+        true
+    }
+
     fn new_ctx(&self) -> Self::CTX {
         let snapshot = self.snapshot.load();
         let limit = pinghub_config::TrafficLimit::resolve(

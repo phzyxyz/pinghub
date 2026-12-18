@@ -25,3 +25,11 @@ library's unit tests run as part of the workspace. The notice generator
 checks that Pingora resolves all three patches at the expected paths.
 The proxy uses a bounded, single-sender pipe within each joined exchange.
 The independent injection and custom channels keep their original behavior.
+
+Pinghub also opts in to a single response relay for fully received,
+unframed GET and HEAD requests to HTTP/1 origins. The relay uses the same
+validated request, body hooks, response filters and downstream writer as
+the duplex path. Uploads, upgrades, retries with buffered data, custom
+sessions and native Pingora cache exchanges retain duplex processing.
+The native cache lookup and duplex state are allocated on demand. Hub
+handles compression in its policy filters and omits the disabled module.

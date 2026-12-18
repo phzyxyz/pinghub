@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// Modified for Pinghub. Opt in to serial forwarding after request completion.
 use super::*;
 use pingora_cache::{
     key::HashBinary,
@@ -61,6 +62,13 @@ pub trait ProxyHttp {
         session: &mut Session,
         ctx: &mut Self::CTX,
     ) -> Result<Box<HttpPeer>>;
+
+    /// Allow completed, bodyless GET and HEAD requests to use a single relay
+    /// with an HTTP/1 upstream. All filters still run. Opt in only if response
+    /// hooks do not activate the Pingora cache or require parallel upload work.
+    fn allow_serial_h1(&self) -> bool {
+        false
+    }
 
     /// Set up downstream modules.
     ///
