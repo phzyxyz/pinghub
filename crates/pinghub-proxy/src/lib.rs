@@ -4,6 +4,12 @@
 mod admit;
 mod forward;
 mod front;
+#[cfg(target_os = "linux")]
+mod workers;
+#[cfg(target_os = "linux")]
+use workers::blocking;
+#[cfg(not(target_os = "linux"))]
+use tokio::task::spawn_blocking as blocking;
 #[cfg(any(target_os = "linux", windows))]
 mod plain;
 mod health;
@@ -60,7 +66,7 @@ fn dash_router() -> Arc<str> {
 pub use issuer::IssuerLoop;
 pub use peers::PeerTable;
 pub use tls::CertResolver;
-pub use front::{serve_http, serve_http_shared, serve_http_when_applied, serve_http_with_metrics};
+pub use front::{serve_http, serve_http_shared, serve_http_when_applied, serve_http_with_metrics, serve_http_on_workers};
 pub use inherit::ListenerShare;
 #[cfg(unix)]
 pub use inherit::close_inherited;
@@ -948,6 +954,13 @@ impl ProxyHttp for Hub {
         bound_dial(&mut peer, service.dial_timeout);
         let read = if ctx.lane.streams() { service.stream_timeout } else { service.response_timeout };
         tune_upstream(&mut peer, read, ctx.lane, slot.target.tls);
+        // Keep plain H1 sockets on their owning reactor. All groups still
+        // share one bounded Pingora pool. Never mix worker IDs into client
+        // identity keys, mTLS material or multiplexed upstream connections.
+        #[cfg(target_os = "linux")]
+        if !service.proxy_protocol && service.upstream_tls.is_none() {
+            localize_pool(&mut peer, workers::group());
+        }
         Ok(Box::new(peer))
     }
 
@@ -3014,6 +3027,14 @@ fn bound_downstream(session: &mut Session, streaming: bool) {
 fn bound_dial(peer: &mut HttpPeer, dial: Duration) {
     peer.options.connection_timeout = Some(dial);
     peer.options.total_connection_timeout = Some(dial);
+}
+
+#[cfg(target_os = "linux")]
+fn localize_pool(peer: &mut HttpPeer, group: u64) {
+    // Groups 1..=32 cannot overlap the PROXY client groups below.
+    if peer.group_key == 0 && !peer.is_tls() && peer.options.alpn == ALPN::H1 {
+        peer.group_key = group;
+    }
 }
 
 fn tune_upstream(peer: &mut HttpPeer, read: Duration, lane: Lane, tls: bool) {

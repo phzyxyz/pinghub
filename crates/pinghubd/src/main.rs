@@ -14,7 +14,7 @@ use pinghub_admin::{serve as serve_admin, Admin, BoundListener};
 use pinghub_config::{compile, load_yaml, HistoryStore};
 use pinghub_middleware::ChainEnv;
 use pinghub_observe::{serve_traces, LogHub, Metrics, TraceHub, TraceInbox};
-use pinghub_proxy::{limit_keepalive, prepare_upstream_tls, serve_http_with_metrics, serve_tunnels_shared, CertResolver, HealthLoop, Hub, IssuerLoop, KEEPALIVE_REQUESTS, ListenerShare, PeerTable};
+use pinghub_proxy::{limit_keepalive, prepare_upstream_tls, serve_http_on_workers, serve_tunnels_shared, CertResolver, HealthLoop, Hub, IssuerLoop, KEEPALIVE_REQUESTS, ListenerShare, PeerTable};
 use pinghub_host::{serve as serve_host, Host};
 use pinghub_cicd::Hub as CicdHub;
 use pinghub_supervisor::Supervisor;
@@ -343,7 +343,7 @@ mod tests {
     fn upstream_io_uses_the_platform_runtime_policy() {
         for (workers, pool) in [(1, (1, 1)), (4, (1, 4)), (32, (1, 4))] {
             let conf = super::server_conf(workers);
-            let upstream = if cfg!(windows) { None } else { Some(pool) };
+            let upstream = if cfg!(any(windows, target_os = "linux")) { None } else { Some(pool) };
             assert_eq!(conf.upstream_connect_offload_threadpool(), upstream);
             assert_eq!(conf.downstream_tls_offload_threadpool(), Some(pool));
         }
@@ -393,9 +393,9 @@ fn server_conf(workers: usize) -> pingora::server::configuration::ServerConf {
     // Pingora multiplies this by `threads`. The listener workers share one pool, so the field is the real size.
     conf.upstream_keepalive_pool_size = keepalive_pool(workers);
     // Pooled sockets stay registered with the runtime that connected them.
-    // On Windows, keep async dials on the HTTP runtime to avoid cross-runtime
-    // wakeups on subsequent reads. Downstream TLS handshakes remain isolated.
-    if !cfg!(windows) {
+    // Dial on the owning HTTP reactor on Linux and Windows. Downstream
+    // TLS handshakes retain their isolated runtime.
+    if !cfg!(any(windows, target_os = "linux")) {
         conf.upstream_connect_offload_threadpools = Some(1);
         conf.upstream_connect_offload_thread_per_pool = Some(workers.clamp(1, 4));
     }
@@ -460,7 +460,7 @@ impl Service for HttpService {
         shutdown: ShutdownWatch,
         _listeners_per_fd: usize,
     ) {
-        serve_http_with_metrics(
+        serve_http_on_workers(
             self.snapshot.clone(),
             self.proxy.clone(),
             self.resolver.clone(),
@@ -469,6 +469,7 @@ impl Service for HttpService {
             self.applied.clone(),
             shutdown,
             self.metrics.clone(),
+            self.workers,
         )
         .await;
     }
@@ -478,7 +479,9 @@ impl Service for HttpService {
     }
 
     fn threads(&self) -> Option<usize> {
-        Some(self.workers)
+        // Linux uses up to N connection reactors plus min(N, 4) listener
+        // and QUIC workers, replacing N workers plus the dial offload pool.
+        Some(if cfg!(target_os = "linux") { self.workers.min(4) } else { self.workers })
     }
 }
 

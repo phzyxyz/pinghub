@@ -56,7 +56,7 @@ pub async fn serve_http_when_applied(
     applied: watch::Receiver<u64>,
     shutdown: watch::Receiver<bool>,
 ) {
-    serve_http_capped(snapshot, proxy, resolver, publish, share, applied, shutdown, TCP_CONNECTIONS, CLIENT_CONNECTIONS, None).await;
+    serve_http_capped(snapshot, proxy, resolver, publish, share, applied, shutdown, TCP_CONNECTIONS, CLIENT_CONNECTIONS, None, 1).await;
 }
 
 pub async fn serve_http_with_metrics(
@@ -69,7 +69,22 @@ pub async fn serve_http_with_metrics(
     shutdown: watch::Receiver<bool>,
     metrics: Arc<Metrics>,
 ) {
-    serve_http_capped(snapshot, proxy, resolver, publish, share, applied, shutdown, TCP_CONNECTIONS, CLIENT_CONNECTIONS, Some(metrics)).await;
+    serve_http_on_workers(snapshot, proxy, resolver, publish, share, applied, shutdown, metrics, 1).await;
+}
+
+/// The daemon supplies its CPU budget. Embedders keep using their existing runtime.
+pub async fn serve_http_on_workers(
+    snapshot: Arc<ArcSwap<CompiledSnapshot>>,
+    proxy: Arc<HttpProxy<Hub>>,
+    resolver: Arc<CertResolver>,
+    publish: Arc<dyn Fn(Vec<(String, bool)>) + Send + Sync>,
+    share: Arc<ListenerShare>,
+    applied: watch::Receiver<u64>,
+    shutdown: watch::Receiver<bool>,
+    metrics: Arc<Metrics>,
+    workers: usize,
+) {
+    serve_http_capped(snapshot, proxy, resolver, publish, share, applied, shutdown, TCP_CONNECTIONS, CLIENT_CONNECTIONS, Some(metrics), workers).await;
 }
 
 pub async fn serve_http_shared(
@@ -81,7 +96,7 @@ pub async fn serve_http_shared(
     shutdown: watch::Receiver<bool>,
 ) {
     let (apply_tx, apply_rx) = watch::channel(0u64);
-    serve_http_capped(snapshot, proxy, resolver, publish, share, apply_rx, shutdown, TCP_CONNECTIONS, CLIENT_CONNECTIONS, None).await;
+    serve_http_capped(snapshot, proxy, resolver, publish, share, apply_rx, shutdown, TCP_CONNECTIONS, CLIENT_CONNECTIONS, None, 1).await;
     drop(apply_tx);
 }
 
@@ -96,7 +111,12 @@ async fn serve_http_capped(
     limit: u32,
     client_limit: u32,
     metrics: Option<Arc<Metrics>>,
+    workers: usize,
 ) {
+    #[cfg(target_os = "linux")]
+    let workers = crate::workers::Workers::new(workers);
+    #[cfg(not(target_os = "linux"))]
+    let _ = workers;
     let open = Arc::new(AtomicU32::new(0));
     let connections = Connections::new(snapshot.clone(), client_limit, metrics);
     let mut tls = TlsSettings::intermediate("", "").expect("tls settings");
@@ -115,7 +135,12 @@ async fn serve_http_capped(
         if *shutdown.borrow() {
             break;
         }
-        sync_listeners(&mut running, &snapshot, &proxy, &acceptor, &resolver, &shutdown, &book, &share, &open, limit, &connections);
+        sync_listeners(
+            #[cfg(target_os = "linux")]
+            &workers,
+            &mut running, &snapshot, &proxy, &acceptor, &resolver, &shutdown,
+            &book, &share, &open, limit, &connections,
+        );
         crate::http3::sync(&mut quic, &snapshot, &proxy, &resolver, &shutdown, &connections, share.clone());
         tokio::select! {
             changed = shutdown.changed() => {
@@ -193,6 +218,7 @@ impl Drop for Listed {
 }
 
 fn sync_listeners(
+    #[cfg(target_os = "linux")] workers: &crate::workers::Workers,
     running: &mut HashMap<String, Running>,
     snapshot: &Arc<ArcSwap<CompiledSnapshot>>,
     proxy: &Arc<HttpProxy<Hub>>,
@@ -227,6 +253,7 @@ fn sync_listeners(
         }
         let (stop, watch_stop) = watch::channel(false);
         let task = tokio::spawn(serve_one(
+            #[cfg(target_os = "linux")] workers.clone(),
             snapshot.clone(),
             key.clone(),
             entry.address.clone(),
@@ -452,6 +479,7 @@ async fn open_connect_tunnel(
 }
 
 async fn serve_one(
+    #[cfg(target_os = "linux")] workers: crate::workers::Workers,
     snapshot: Arc<ArcSwap<CompiledSnapshot>>,
     key: String,
     address: String,
@@ -528,7 +556,7 @@ async fn serve_one(
             _ = wait_release(release.clone()) => break,
             _ = tokio::time::sleep(Duration::from_millis(5)), if !room => {}
             accepted = listener.accept(), if room => {
-                let Ok((mut socket, peer)) = accepted else {
+                let Ok((socket, peer)) = accepted else {
                     tokio::time::sleep(Duration::from_millis(20)).await;
                     continue;
                 };
@@ -558,7 +586,7 @@ async fn serve_one(
                 let shutdown = shutdown.clone();
                 let trusted = trusted.clone();
                 let admission = admission.clone();
-                tokio::spawn(async move {
+                let serve = move |mut socket: TcpStream| async move {
                     let _slot = slot;
                     let _listener_slot = listener_slot;
                     let proxy_client = if trusted.is_empty() {
@@ -620,7 +648,11 @@ async fn serve_one(
                     while let Some(io) = reuse {
                         reuse = ServerApp::process_new(&proxy, io, &shutdown).await;
                     }
-                });
+                };
+                #[cfg(target_os = "linux")]
+                workers.dispatch(socket, serve).await;
+                #[cfg(not(target_os = "linux"))]
+                tokio::spawn(serve(socket));
             }
         }
     }
@@ -1051,6 +1083,7 @@ mod tests {
             1,
             super::CLIENT_CONNECTIONS,
             None,
+            2,
         ));
         let mut first = None;
         for _ in 0..40 {
@@ -1120,6 +1153,41 @@ mod tests {
         let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
     }
 
+    // A reactor handoff can make headers and body visible in different
+    // reads. These fixtures use a bounded header and an exact body length.
+    async fn fixture_head(stream: &mut (impl tokio::io::AsyncRead + Unpin)) -> String {
+        let mut bytes = Vec::new();
+        while !bytes.ends_with(b"\r\n\r\n") {
+            assert!(bytes.len() < 8192, "oversize test header");
+            bytes.push(stream.read_u8().await.expect("incomplete test header"));
+        }
+        String::from_utf8(bytes).unwrap()
+    }
+
+    async fn fixture_body(stream: &mut (impl tokio::io::AsyncRead + Unpin)) -> String {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let head = fixture_head(stream).await;
+            assert!(head.starts_with("HTTP/1.1 200 "), "{head}");
+            let size = head.lines().find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.eq_ignore_ascii_case("content-length").then(|| value.trim().parse::<usize>().unwrap())
+            }).expect("expected a sized reply");
+            assert!(size <= 1024);
+            let mut body = vec![0; size];
+            stream.read_exact(&mut body).await.expect("incomplete test body");
+            String::from_utf8(body).unwrap()
+        }).await.expect("timed out waiting for test reply")
+    }
+
+    #[tokio::test]
+    async fn fixture_reads_a_fragmented_identity() {
+        let (mut rx, mut tx) = tokio::io::duplex(3);
+        let data = b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\ntest";
+        let (body, sent) = tokio::join!(fixture_body(&mut rx), tx.write_all(data));
+        sent.unwrap();
+        assert_eq!(body, "test");
+    }
+
     #[tokio::test]
     async fn a_trusted_proxy_header_becomes_the_client_and_a_bare_request_is_closed() {
         let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1128,9 +1196,7 @@ mod tests {
             loop {
                 let Ok((mut socket, _)) = upstream.accept().await else { break };
                 tokio::spawn(async move {
-                    let mut buf = vec![0u8; 4096];
-                    let n = socket.read(&mut buf).await.unwrap_or(0);
-                    let text = String::from_utf8_lossy(&buf[..n]);
+                    let text = fixture_head(&mut socket).await;
                     let client = text.lines().find_map(|line| {
                         let (name, value) = line.split_once(':')?;
                         name.eq_ignore_ascii_case("x-forwarded-for").then(|| value.trim().to_string())
@@ -1176,7 +1242,12 @@ http:
         );
         let proxy = Arc::new(http_proxy(&Arc::new(ServerConf::default()), hub));
         let (stop, shutdown) = watch::channel(false);
-        let task = tokio::spawn(serve_http(snapshot, proxy, Arc::new(CertResolver::new()), Arc::new(|_| {}), shutdown));
+        let (_apply, applied) = watch::channel(0);
+        let task = tokio::spawn(super::serve_http_capped(
+            snapshot, proxy, Arc::new(CertResolver::new()), Arc::new(|_| {}),
+            Arc::new(super::ListenerShare::new()), applied, shutdown,
+            super::TCP_CONNECTIONS, super::CLIENT_CONNECTIONS, None, 2,
+        ));
 
         let mut saw = None;
         for _ in 0..30 {
@@ -1185,18 +1256,12 @@ http:
                 if socket.write_all(header).await.is_err() {
                     continue;
                 }
-                let mut buf = vec![0u8; 1024];
-                if let Ok(Ok(n)) = tokio::time::timeout(Duration::from_secs(2), socket.read(&mut buf)).await {
-                    let text = String::from_utf8_lossy(&buf[..n]).into_owned();
-                    if text.contains("203.0.113.9") {
-                        saw = Some(text);
-                        break;
-                    }
-                }
+                saw = Some(fixture_body(&mut socket).await);
+                break;
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        assert!(saw.is_some(), "v1 client address did not reach the backend");
+        assert_eq!(saw.as_deref(), Some("203.0.113.9"));
 
         let mut bare = TcpStream::connect(listen_addr).await.unwrap();
         bare.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").await.unwrap();
@@ -1215,10 +1280,7 @@ http:
         packet.extend_from_slice(&8080u16.to_be_bytes());
         packet.extend_from_slice(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
         v2.write_all(&packet).await.unwrap();
-        let mut buf = vec![0u8; 1024];
-        let n = tokio::time::timeout(Duration::from_secs(2), v2.read(&mut buf)).await.unwrap().unwrap();
-        let text = String::from_utf8_lossy(&buf[..n]);
-        assert!(text.contains("203.0.113.10"), "{text}");
+        assert_eq!(fixture_body(&mut v2).await, "203.0.113.10");
 
         let _ = stop.send(true);
         let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
@@ -1433,9 +1495,7 @@ http:
         tokio::spawn(async move {
             loop {
                 let Ok((mut socket, _)) = upstream.accept().await else { break };
-                let mut buf = vec![0u8; 4096];
-                let n = socket.read(&mut buf).await.unwrap_or(0);
-                let text = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+                let text = fixture_head(&mut socket).await.to_ascii_lowercase();
                 let value = text
                     .split("x-client-cert-sha256:")
                     .nth(1)
@@ -1487,7 +1547,12 @@ http:
         );
         let proxy = Arc::new(http_proxy(&Arc::new(ServerConf::default()), hub));
         let (stop, shutdown) = watch::channel(false);
-        let task = tokio::spawn(serve_http(snapshot, proxy, resolver, Arc::new(|_| {}), shutdown));
+        let (_apply, applied) = watch::channel(0);
+        let task = tokio::spawn(super::serve_http_capped(
+            snapshot, proxy, resolver, Arc::new(|_| {}),
+            Arc::new(super::ListenerShare::new()), applied, shutdown,
+            super::TCP_CONNECTIONS, super::CLIENT_CONNECTIONS, None, 2,
+        ));
 
         let mut server_roots = RootCertStore::empty();
         for cert in certs(&mut Cursor::new(ca_pem(&store).unwrap().as_bytes())) {
@@ -1513,14 +1578,8 @@ http:
             if let Ok(socket) = TcpStream::connect(listen_addr).await {
                 if let Ok(mut stream) = with_cert.connect(name.clone(), socket).await {
                     let _ = stream.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").await;
-                    let mut buf = vec![0u8; 2048];
-                    if let Ok(n) = stream.read(&mut buf).await {
-                        let text = String::from_utf8_lossy(&buf[..n]);
-                        if text.contains("200") {
-                            body = text.split("\r\n\r\n").nth(1).map(|item| item.trim().to_string());
-                            break;
-                        }
-                    }
+                    body = Some(fixture_body(&mut stream).await);
+                    break;
                 }
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
@@ -1534,8 +1593,7 @@ http:
             .await;
         let mut buf = [0u8; 128];
         let read = if wrote.is_ok() { rejected.read(&mut buf).await } else { Err(std::io::Error::other("closed")) };
-        let served = read.as_ref().ok().is_some_and(|n| std::str::from_utf8(&buf[..*n]).unwrap_or("").contains("200"));
-        assert!(!served, "a client without a certificate was served");
+        assert!(!matches!(read, Ok(n) if n > 0), "a client without a certificate was served");
         let _ = stop.send(true);
         let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
         let _ = std::fs::remove_dir_all(&dir);
@@ -1577,7 +1635,12 @@ http:
         );
         let proxy = Arc::new(http_proxy(&Arc::new(ServerConf::default()), hub));
         let (stop, shutdown) = watch::channel(false);
-        let mut task = tokio::spawn(serve_http(snapshot, proxy, Arc::new(CertResolver::new()), Arc::new(|_| {}), shutdown));
+        let (_apply, applied) = watch::channel(0);
+        let mut task = tokio::spawn(super::serve_http_capped(
+            snapshot, proxy, Arc::new(CertResolver::new()), Arc::new(|_| {}),
+            Arc::new(super::ListenerShare::new()), applied, shutdown,
+            super::TCP_CONNECTIONS, super::CLIENT_CONNECTIONS, None, 2,
+        ));
         let mut client = None;
         for _ in 0..40 {
             if let Ok(mut socket) = TcpStream::connect(listen_addr).await {
@@ -1605,9 +1668,7 @@ http:
         }
         assert!(closed, "shutdown kept accepting");
         release.send(true).unwrap();
-        let mut buf = vec![0u8; 1024];
-        let n = tokio::time::timeout(Duration::from_secs(3), client.read(&mut buf)).await.expect("open request").unwrap();
-        assert!(std::str::from_utf8(&buf[..n]).unwrap().contains("drained"));
+        assert_eq!(fixture_body(&mut client).await, "drained");
         tokio::time::timeout(Duration::from_secs(2), task).await.expect("drain did not finish").unwrap();
     }
 
@@ -1775,6 +1836,7 @@ http:
             8,
             1,
             None,
+            2,
         ));
         let mut first = None;
         for _ in 0..40 {
@@ -3280,9 +3342,9 @@ http:
         let proxy = Arc::new(http_proxy(&Arc::new(ServerConf::default()), hub));
         let (stop, shutdown) = watch::channel(false);
         let (_apply, applied) = watch::channel(0);
-        let task = tokio::spawn(super::serve_http_with_metrics(
+        let task = tokio::spawn(super::serve_http_on_workers(
             snapshot, proxy, Arc::new(CertResolver::new()), Arc::new(|_| {}),
-            Arc::new(super::ListenerShare::new()), applied, shutdown, Arc::clone(&metrics),
+            Arc::new(super::ListenerShare::new()), applied, shutdown, Arc::clone(&metrics), 2,
         ));
         let request = format!("CONNECT {upstream_addr} HTTP/1.1\r\nHost: {upstream_addr}\r\n\r\n");
         let mut socket = None;

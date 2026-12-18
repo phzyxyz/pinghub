@@ -80,7 +80,7 @@ pub async fn check(address: &str, request: &RequestMut, copy: &[String]) -> Resu
     let scheme = request.scheme.clone();
     let headers = request.headers.clone();
     let copy = copy.to_vec();
-    tokio::task::spawn_blocking(move || check_blocking(&address, &method, &path, &host, &scheme, &headers, &copy))
+    crate::blocking(move || check_blocking(&address, &method, &path, &host, &scheme, &headers, &copy))
         .await
         .unwrap_or(Err(502))
 }
