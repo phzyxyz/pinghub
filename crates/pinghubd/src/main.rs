@@ -331,18 +331,33 @@ mod tests {
     }
 
     #[test]
-    fn upstream_dials_move_off_the_request_workers() {
+    #[cfg(windows)]
+    fn affinity_can_only_reduce_the_worker_budget() {
+        assert_eq!(super::affinity_limit(8, 0b0011_1100), 4);
+        assert_eq!(super::affinity_limit(8, 0b1000_0001), 2);
+        assert_eq!(super::affinity_limit(2, 0xff), 2);
+        assert_eq!(super::affinity_limit(8, 0), 8);
+    }
+
+    #[test]
+    fn upstream_io_uses_the_platform_runtime_policy() {
+        for (workers, pool) in [(1, (1, 1)), (4, (1, 4)), (32, (1, 4))] {
+            let conf = super::server_conf(workers);
+            let upstream = if cfg!(windows) { None } else { Some(pool) };
+            assert_eq!(conf.upstream_connect_offload_threadpool(), upstream);
+            assert_eq!(conf.downstream_tls_offload_threadpool(), Some(pool));
+        }
+    }
+
+    #[test]
+    fn worker_and_connection_limits_stay_bounded() {
         let small = super::server_conf(1);
         assert_eq!(small.threads, 1);
         assert_eq!(small.listener_tasks_per_fd, 1);
         assert_eq!(small.upstream_keepalive_pool_size, 128);
-        assert_eq!(small.upstream_connect_offload_threadpool(), Some((1, 1)));
         let large = super::server_conf(32);
         assert_eq!(large.listener_tasks_per_fd, 32);
         assert_eq!(large.upstream_keepalive_pool_size, 2048);
-        assert_eq!(large.upstream_connect_offload_threadpool(), Some((1, 4)));
-        assert_eq!(small.downstream_tls_offload_threadpool(), Some((1, 1)));
-        assert_eq!(large.downstream_tls_offload_threadpool(), Some((1, 4)));
         assert_eq!(large.grace_period_seconds, Some(30));
         assert_eq!(large.graceful_shutdown_timeout_seconds, Some(15));
         assert_eq!(large.max_retries, 4);
@@ -377,8 +392,13 @@ fn server_conf(workers: usize) -> pingora::server::configuration::ServerConf {
     conf.work_stealing = true;
     // Pingora multiplies this by `threads`. The listener workers share one pool, so the field is the real size.
     conf.upstream_keepalive_pool_size = keepalive_pool(workers);
-    conf.upstream_connect_offload_threadpools = Some(1);
-    conf.upstream_connect_offload_thread_per_pool = Some(workers.clamp(1, 4));
+    // Pooled sockets stay registered with the runtime that connected them.
+    // On Windows, keep async dials on the HTTP runtime to avoid cross-runtime
+    // wakeups on subsequent reads. Downstream TLS handshakes remain isolated.
+    if !cfg!(windows) {
+        conf.upstream_connect_offload_threadpools = Some(1);
+        conf.upstream_connect_offload_thread_per_pool = Some(workers.clamp(1, 4));
+    }
     conf.downstream_tls_offload_threadpools = Some(1);
     conf.downstream_tls_offload_thread_per_pool = Some(workers.clamp(1, 4));
     // Stop accepting, let in-flight work finish, then force the runtimes to leave.
@@ -396,7 +416,25 @@ fn keepalive_pool(workers: usize) -> usize {
 
 fn worker_threads() -> usize {
     let cores = std::thread::available_parallelism().map(|count| count.get()).unwrap_or(1);
+    #[cfg(windows)]
+    let cores = {
+        use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessAffinityMask};
+        let (mut process, mut system) = (0, 0);
+        // SAFETY: the pseudo-handle is for this process. Both output masks
+        // are distinct pointer-sized values valid for the entire call.
+        let ok = unsafe { GetProcessAffinityMask(GetCurrentProcess(), &mut process, &mut system) };
+        if ok != 0 { affinity_limit(cores, process) } else { cores }
+    };
     worker_threads_from(cores)
+}
+
+#[cfg(windows)]
+fn affinity_limit(cores: usize, mask: usize) -> usize {
+    // A zero mask gives no usable bound on multi-group machines.
+    match mask.count_ones() {
+        0 => cores,
+        count => cores.min(count as usize),
+    }
 }
 
 fn worker_threads_from(cores: usize) -> usize {
