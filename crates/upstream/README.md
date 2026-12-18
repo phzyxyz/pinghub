@@ -1,0 +1,16 @@
+# Local Pingora changes
+
+These two Apache-2.0 components come from Cloudflare's Pingora 0.9.1
+at upstream commit `f86ffda5d3ae5c3baf5125682138b33b26c01b08`.
+The initial import contains the published src trees, Cargo manifests and
+licenses from the following verified crates.io archives.
+
+| Crate | Original archive SHA-256 |
+| --- | --- |
+| pingora-http | 3f38e9e519d53fab09eb320f7be2cd27ef9e66f755eba3bd84cc68852108d841 |
+| pingora-pool | ecda093a10bad5e887d73286f052dd0fc78ad0d6c7654235e507ed0f85b64af1 |
+
+Keep package names and versions visible to dependency review. Review both
+components for upstream security changes whenever updating Pingora, refresh
+the checksums and preserve the license files. Use the workspace tests and
+the release inventory checks before shipping any update.
