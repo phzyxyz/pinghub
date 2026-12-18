@@ -22,6 +22,21 @@ const SPARK: usize = 60;
 const HISTORY: usize = 24 * 60;
 const SHARDS: usize = 16;
 
+// Stagger writers once at thread startup. Each still visits all the latency
+// rings, even for a single worker, without sharing a per-request cursor.
+fn request_shard() -> usize {
+    static START: AtomicUsize = AtomicUsize::new(0);
+    thread_local! {
+        static NEXT: std::cell::Cell<usize> =
+            std::cell::Cell::new(START.fetch_add(1, Ordering::Relaxed) % SHARDS);
+    }
+    NEXT.with(|cursor| {
+        let index = cursor.get();
+        cursor.set((index + 1) % SHARDS);
+        index
+    })
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AccessEvent {
@@ -263,7 +278,6 @@ struct Shard {
 
 pub struct Metrics {
     shards: [Shard; SHARDS],
-    tick: AtomicUsize,
     upstreams: Mutex<HashMap<String, UpstreamStat>>,
     next_conn: AtomicU64,
     conn_shards: [Mutex<HashMap<u64, OpenConn>>; SHARDS],
@@ -560,7 +574,6 @@ impl Metrics {
     pub fn new() -> Self {
         Self {
             shards: std::array::from_fn(|_| Shard::new()),
-            tick: AtomicUsize::new(0),
             upstreams: Mutex::new(HashMap::new()),
             next_conn: AtomicU64::new(1),
             conn_shards: std::array::from_fn(|_| Mutex::new(HashMap::new())),
@@ -803,7 +816,7 @@ impl Metrics {
         protocol: RequestProtocol,
     ) {
         let now = now_secs();
-        let shard = &self.shards[self.tick.fetch_add(1, Ordering::Relaxed) % SHARDS];
+        let shard = &self.shards[request_shard()];
         let bucket = &shard.buckets[(now as usize) % WINDOW];
         match status {
             200..=299 => bucket.s2.add(now, 1),
@@ -1409,6 +1422,15 @@ mod tests {
         let added = Arc::strong_count(&name) - before;
         assert!(added > 0);
         assert!(added <= SHARDS);
+    }
+
+    #[test]
+    fn one_worker_uses_every_latency_ring() {
+        let mut counts = [0; SHARDS];
+        for _ in 0..2 * SHARDS {
+            counts[super::request_shard()] += 1;
+        }
+        assert_eq!(counts, [2; SHARDS]);
     }
 
     #[test]

@@ -854,12 +854,12 @@ impl ProxyHttp for Hub {
     }
 
     async fn upstream_peer(&self, session: &mut Session, ctx: &mut Self::CTX) -> Result<Box<HttpPeer>> {
-        let snapshot = ctx.applied.clone().unwrap_or_else(|| self.snapshot.load_full());
+        let snapshot = ctx.applied.get_or_insert_with(|| self.snapshot.load_full());
         let Some(service) = snapshot.services.get(ctx.service.as_ref()) else {
             return Err(Error::explain(ErrorType::HTTPStatus(503), "unknown service"));
         };
         let upstream_material = if service.upstream_tls.is_some() {
-            match upstream_tls::material_for(&self.upstream_tls, &snapshot, &service.name) {
+            match upstream_tls::material_for(&self.upstream_tls, snapshot, &service.name) {
                 Ok(material) => material,
                 Err(()) => return Err(Error::explain(ErrorType::HTTPStatus(503), "upstream certificate could not be read")),
             }
@@ -913,7 +913,9 @@ impl ProxyHttp for Hub {
         };
         ctx.held_peer = Some(peers::HeldPeer::new(Arc::clone(&self.peers), Arc::clone(&slot)));
         ctx.upstream_url = Arc::clone(&slot.url);
-        if ctx.retries_left > 0 {
+        // The applied service is pinned across retries. A single peer has
+        // no alternative to prefer, so never allocate its exclusion list.
+        if ctx.retries_left > 0 && service.servers.len() > 1 {
             ctx.tried.push(Arc::clone(&slot.url));
         }
         let Some(address) = self.peers.resolve_slot(&slot).await else {
