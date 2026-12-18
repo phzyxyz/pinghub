@@ -5,7 +5,12 @@ use std::cell::OnceCell;
 use std::future::Future;
 use std::io;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
+
+use pingora::apps::{HttpServerApp, HttpServerOptions, ReusedHttpStream};
+use pingora::protocols::http::{v2::server::H2Options, ServerSession};
+use pingora::proxy::HttpProxy;
+use pingora::server::ShutdownWatch;
 
 use tokio::net::TcpStream;
 use tokio::runtime::{Builder, Handle};
@@ -33,28 +38,105 @@ where
     })
 }
 
-// One HTTP/2 connection can carry hundreds of streams. Pingora spawns
-// its stream handlers on the runtime that polls the connection. Give those
-// handlers the shared service scheduler while leaving H1 on its I/O owner.
-pub(super) async fn multiplexed(future: impl Future<Output = ()> + Send + 'static) {
-    let Some(handle) = LOCAL.with(|local| local.get().map(|(_, handle)| handle.clone())) else {
-        future.await;
-        return;
-    };
+/// Runs only on a negotiated H2 connection. Pingora still owns the socket,
+/// handshake, connection task, stream limits, idle guards and graceful drain.
+/// Only an individual stream handler may leave the socket's reactor.
+pub(super) struct Multiplexed {
+    proxy: Arc<HttpProxy<crate::Hub>>,
+    slots: Weak<[Slot]>,
+}
 
-    // A dropped JoinHandle normally detaches the task. A cancelled session
-    // must also stop its driver before the worker goes away.
+impl Multiplexed {
+    pub(super) fn new(proxy: &Arc<HttpProxy<crate::Hub>>, workers: &Workers) -> Arc<Self> {
+        Arc::new(Self {
+            proxy: proxy.clone(),
+            slots: Arc::downgrade(&workers.0),
+        })
+    }
+}
+
+// Keep the first two active streams on each worker local. An idle or equally loaded sibling
+// should never cause a lone request to pay for a cross-runtime wakeup.
+// A connection task only keeps weak references to its supervisor.
+fn place(slots: &Weak<[Slot]>) -> Option<(Held, Option<Handle>)> {
+    let owner = group().checked_sub(1)? as usize;
+    let slots = slots.upgrade()?;
+    let local = slots.get(owner)?;
+    let mut selected = local;
+    let mut handle = None;
+    if local.streams.load(Ordering::Relaxed) >= 2 {
+        let mut load = local.load();
+        for (index, slot) in slots.iter().enumerate() {
+            if index == owner {
+                continue;
+            }
+            let Some(Some(reactor)) = slot.reactor.get() else {
+                continue;
+            };
+            let other = slot.load();
+            if other + 1 < load {
+                selected = slot;
+                handle = Some(reactor.handle.clone());
+                load = other;
+            }
+        }
+    }
+    selected.streams.fetch_add(1, Ordering::Relaxed);
+    Some((Held(selected.streams.clone()), handle))
+}
+
+// Dropping a JoinHandle detaches the stream. Instead the owner cancels
+// all outstanding work if Pingora drops its handler during shutdown.
+async fn on_sibling<T: Send + 'static>(
+    handle: Handle,
+    task: impl Future<Output = T> + Send + 'static,
+) -> Option<T> {
     struct Stop(tokio::task::AbortHandle);
     impl Drop for Stop {
         fn drop(&mut self) {
             self.0.abort();
         }
     }
+    let stream = handle.spawn(task);
+    let _stop = Stop(stream.abort_handle());
+    match stream.await {
+        Ok(value) => Some(value),
+        Err(error) => {
+            tracing::debug!(%error, "HTTP/2 stream worker stopped");
+            None
+        }
+    }
+}
 
-    let driver = handle.spawn(future);
-    let _stop = Stop(driver.abort_handle());
-    if let Err(error) = driver.await {
-        tracing::debug!(%error, "HTTP/2 driver stopped");
+#[async_trait::async_trait]
+impl HttpServerApp for Multiplexed {
+    fn h2_options(&self) -> Option<H2Options> {
+        self.proxy.h2_options()
+    }
+
+    fn server_options(&self) -> Option<&HttpServerOptions> {
+        self.proxy.server_options()
+    }
+
+    async fn process_new_http(
+        self: &Arc<Self>,
+        session: ServerSession,
+        shutdown: &ShutdownWatch,
+    ) -> Option<ReusedHttpStream> {
+        let placement = place(&self.slots);
+        if let Some((held, Some(handle))) = placement {
+            let proxy = self.proxy.clone();
+            let shutdown = shutdown.clone();
+            return on_sibling(handle, async move {
+                let _held = held;
+                proxy.process_new_http(session, &shutdown).await
+            })
+            .await
+            .flatten();
+        }
+        let result = self.proxy.process_new_http(session, shutdown).await;
+        drop(placement);
+        result
     }
 }
 
@@ -93,14 +175,24 @@ impl Reactor {
                 rt.shutdown_background();
             })?;
         let handle = receive.await.map_err(io::Error::other)??;
-        Ok(Self { handle, _stop: stop })
+        Ok(Self {
+            handle,
+            _stop: stop,
+        })
     }
 }
 
 #[derive(Default)]
 struct Slot {
     active: Arc<AtomicUsize>,
+    streams: Arc<AtomicUsize>,
     reactor: AsyncCell<Option<Reactor>>,
+}
+
+impl Slot {
+    fn load(&self) -> usize {
+        self.active.load(Ordering::Relaxed) + self.streams.load(Ordering::Relaxed)
+    }
 }
 
 struct Held(Arc<AtomicUsize>);
@@ -127,12 +219,7 @@ impl Workers {
     {
         // Balance once at accept, never on the request path. Favor an
         // already started worker on ties to avoid growing at low load.
-        let Some((index, slot)) = self
-            .0
-            .iter()
-            .enumerate()
-            .min_by_key(|(_, s)| s.active.load(Ordering::Relaxed))
-        else {
+        let Some((index, slot)) = self.0.iter().enumerate().min_by_key(|(_, s)| s.load()) else {
             tokio::spawn(serve(socket));
             return;
         };
@@ -212,7 +299,9 @@ mod tests {
 
     async fn sockets() -> (TcpStream, TcpStream) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let peer = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        let peer = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
         (peer, listener.accept().await.unwrap().0)
     }
 
@@ -233,25 +322,67 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn multiplexed_streams_share_the_service_and_stop_on_worker_drop() {
+    async fn busy_streams_can_move_while_the_socket_stays_local() {
         timeout(Duration::from_secs(5), async {
-            let service = Handle::current().id();
             let workers = Workers::new(2);
-            let (mut client, socket) = sockets().await;
+            let slots = Arc::downgrade(&workers.0);
+            let (ready, go) = oneshot::channel();
             let (sent, received) = oneshot::channel();
-            workers.dispatch(socket, move |socket| async move {
-                let owner = group();
-                multiplexed(async move {
-                    let stream = tokio::spawn(async { (Handle::current().id(), group()) });
-                    sent.send((owner, stream.await.unwrap())).unwrap();
+            let (mut client, socket) = sockets().await;
+            workers
+                .dispatch(socket, move |mut socket| async move {
+                    let owner = group();
+                    let first = place(&slots).unwrap();
+                    let second = place(&slots).unwrap();
+                    assert!(first.1.is_none() && second.1.is_none());
+                    assert!(place(&slots).unwrap().1.is_none());
+                    ready.send(()).unwrap();
+                    assert_eq!(socket.read_u8().await.unwrap(), 42);
+                    let (held, target) = place(&slots).unwrap();
+                    let remote = on_sibling(target.unwrap(), async move {
+                        let _held = held;
+                        group()
+                    })
+                    .await;
+                    drop((first, second));
+                    sent.send((owner, group(), remote)).unwrap();
+                })
+                .await;
+            go.await.unwrap();
+            let (_client2, socket2) = sockets().await;
+            workers
+                .dispatch(socket2, move |socket| async move {
                     std::future::pending::<()>().await;
                     drop(socket);
-                }).await;
-            }).await;
-            assert_eq!(received.await.unwrap(), (1, (service, 0)));
-            drop(workers);
-            assert_eq!(client.read(&mut [0]).await.unwrap(), 0);
-        }).await.unwrap();
+                })
+                .await;
+            client.write_u8(42).await.unwrap();
+            assert_eq!(received.await.unwrap(), (1, 1, Some(2)));
+            assert!(workers
+                .0
+                .iter()
+                .all(|s| s.streams.load(Ordering::Relaxed) == 0));
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn cancelling_a_stream_also_stops_the_delegated_work() {
+        timeout(Duration::from_secs(5), async {
+            let (ready, go) = oneshot::channel();
+            let (hold, ended) = oneshot::channel::<()>();
+            let job = tokio::spawn(on_sibling(Handle::current(), async move {
+                ready.send(()).unwrap();
+                std::future::pending::<()>().await;
+                drop(hold);
+            }));
+            go.await.unwrap();
+            job.abort();
+            assert!(ended.await.is_err());
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test]
@@ -271,7 +402,8 @@ mod tests {
                         stream.read_exact(&mut data).await.unwrap();
                         let local = tokio::spawn(async { group() }).await.unwrap();
                         let blocking = blocking(|| Handle::current().id()).await.unwrap();
-                        tx.send((local, Handle::current().id(), blocking, data)).unwrap();
+                        tx.send((local, Handle::current().id(), blocking, data))
+                            .unwrap();
                         std::future::pending::<()>().await;
                         drop(stream);
                     })

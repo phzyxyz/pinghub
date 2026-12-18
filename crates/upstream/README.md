@@ -11,7 +11,7 @@ licenses from the following verified crates.io archives.
 | pingora-pool | ecda093a10bad5e887d73286f052dd0fc78ad0d6c7654235e507ed0f85b64af1 |
 | pingora-proxy | 8e3d5670490740405ecc8c6f75c3fcbce4d24f7adaffb355ca44550e7918e358 |
 
-Keep package names and versions visible to dependency review. Review both
+Keep package names and versions visible to dependency review. Review all three
 components for upstream security changes whenever updating Pingora, refresh
 the checksums and preserve the license files. Use the workspace tests and
 the release inventory checks before shipping any update.
@@ -19,6 +19,9 @@ the release inventory checks before shipping any update.
 Local changes add a prevalidated header insertion API, clone HTTP parts
 directly and store single idle connections inline. The transport's idle
 monitoring and socket checks still come from the locked pingora-core.
-The manifests disable publishing and omit upstream benchmarks. Each
+The manifests disable publishing and omit upstream benchmarks.
+The proxy manifest targets the rustls build used by Pinghub. Each
 library's unit tests run as part of the workspace. The notice generator
-checks that pingora-core resolves both patches at the expected paths.
+checks that Pingora resolves all three patches at the expected paths.
+The proxy uses a bounded, single-sender pipe within each joined exchange.
+The independent injection and custom channels keep their original behavior.

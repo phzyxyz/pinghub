@@ -528,6 +528,8 @@ async fn serve_one(
     book.set(key.clone(), (address, tls));
     let _listed = Listed { key, book };
     tracing::info!(%listen, tls, "http listener");
+    #[cfg(target_os = "linux")]
+    let streams = tls.then(|| crate::workers::Multiplexed::new(&proxy, &workers));
     let protocol = ConnectionProtocol::HttpTcp;
     let mut previous = None;
     loop {
@@ -586,6 +588,8 @@ async fn serve_one(
                 let shutdown = shutdown.clone();
                 let trusted = trusted.clone();
                 let admission = admission.clone();
+                #[cfg(target_os = "linux")]
+                let streams = streams.clone();
                 let serve = move |mut socket: TcpStream| async move {
                     let _slot = slot;
                     let _listener_slot = listener_slot;
@@ -645,19 +649,16 @@ async fn serve_one(
                         Box::new(transport)
                     };
                     #[cfg(target_os = "linux")]
-                    let h2 = matches!(io.selected_alpn_proto(), Some(pingora::protocols::ALPN::H2));
-                    let driver = async move {
-                        let mut reuse = ServerApp::process_new(&proxy, io, &shutdown).await;
-                        while let Some(io) = reuse {
-                            reuse = ServerApp::process_new(&proxy, io, &shutdown).await;
+                    if matches!(io.selected_alpn_proto(), Some(pingora::protocols::ALPN::H2)) {
+                        if let Some(streams) = streams {
+                            let _ = ServerApp::process_new(&streams, io, &shutdown).await;
+                            return;
                         }
-                    };
-                    #[cfg(target_os = "linux")]
-                    if h2 {
-                        crate::workers::multiplexed(driver).await;
-                        return;
                     }
-                    driver.await;
+                    let mut reuse = ServerApp::process_new(&proxy, io, &shutdown).await;
+                    while let Some(io) = reuse {
+                        reuse = ServerApp::process_new(&proxy, io, &shutdown).await;
+                    }
                 };
                 #[cfg(target_os = "linux")]
                 workers.dispatch(socket, serve).await;

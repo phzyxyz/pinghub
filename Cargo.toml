@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/upstream/pingora-proxy",
     "crates/upstream/pingora-http",
     "crates/upstream/pingora-pool",
     "crates/pinghub-config",
@@ -52,7 +53,8 @@ tower-http = { version = "0.6", features = ["fs", "trace"] }
 tracing = "0.1"
 x509-parser = "0.16"
 
-# The two source patches and their original checksums are in crates/upstream.
+# The three source patches and their original checksums are in crates/upstream.
 [patch.crates-io]
 pingora-http = { path = "crates/upstream/pingora-http" }
 pingora-pool = { path = "crates/upstream/pingora-pool" }
+pingora-proxy = { path = "crates/upstream/pingora-proxy" }

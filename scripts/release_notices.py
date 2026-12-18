@@ -10,7 +10,7 @@ import tomllib
 
 ROOT = Path(__file__).resolve().parent.parent
 REGISTRY = "registry+https://github.com/rust-lang/crates.io-index"
-LOCAL_PINGORA = {"pingora-http", "pingora-pool"}
+LOCAL_PINGORA = {"pingora-http", "pingora-pool", "pingora-proxy"}
 PREFIXES = ("LICENSE", "LICENCE", "COPYING", "UNLICENSE", "NOTICE", "COPYRIGHT", "AUTHORS")
 # These packages offer Apache-2.0 but omit the text from their published crates.
 APACHE = {
@@ -101,17 +101,19 @@ def npm_notices(ui, files):
 
 
 def local_pingora_notices(packages, files):
-    # Cargo gives path dependencies a null source. Keep the two vendored
+    # Cargo gives path dependencies a null source. Keep the three vendored
     # dependencies visible and fail if a registry update bypassed a patch.
     by_id = {p["id"]: p for p in packages["packages"]}
     resolved = {n["id"]: set(n["dependencies"]) for n in packages["resolve"]["nodes"]}
     core, = (p for p in by_id.values() if p["name"] == "pingora-core")
+    pingora, = (p for p in by_id.values() if p["name"] == "pingora")
     for name in sorted(LOCAL_PINGORA):
+        parent = pingora if name == "pingora-proxy" else core
         package, = (p for p in by_id.values() if p["name"] == name)
         folder = ROOT / "crates" / "upstream" / name
         if (package["source"] is not None or package["license"] != "Apache-2.0"
                 or package["version"] != core["version"]
-                or package["id"] not in resolved[core["id"]]
+                or package["id"] not in resolved[parent["id"]]
                 or Path(package["manifest_path"]).resolve() != (folder / "Cargo.toml").resolve()):
             raise ValueError(f"Review local Pingora patch for {name}")
         path = f"licenses/{name}-{package['version']}/LICENSE"

@@ -38,7 +38,6 @@
 use async_trait::async_trait;
 use bytes::Bytes;
 use futures::future::BoxFuture;
-use futures::future::FutureExt;
 use http::{header, version::Version, Method};
 use log::{debug, error, trace, warn};
 use once_cell::sync::Lazy;
@@ -89,11 +88,13 @@ type DownstreamCustomMessageReader =
 mod proxy_cache;
 mod proxy_common;
 mod proxy_custom;
+// Modified for Pinghub. Keep exchange queues local to the joined futures.
 mod proxy_h1;
 mod proxy_h2;
 mod proxy_purge;
 mod proxy_trait;
 pub mod subrequest;
+mod task_pipe;
 
 use subrequest::{BodyMode, Ctx as SubrequestCtx};
 
