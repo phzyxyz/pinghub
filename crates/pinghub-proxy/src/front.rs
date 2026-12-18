@@ -1110,7 +1110,7 @@ mod tests {
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        let mut first = first.expect("first connection");
+        let first = first.expect("first connection");
         tokio::time::timeout(Duration::from_secs(2), held_rx)
             .await
             .expect("backend did not see the request")
@@ -1121,25 +1121,26 @@ mod tests {
                 .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
                 .await
                 .expect("the queued request was reset");
-            let mut buf = vec![0u8; 1024];
-            let n = extra.read(&mut buf).await.unwrap_or(0);
-            String::from_utf8_lossy(&buf[..n]).into_owned()
+            // TCP can deliver headers and payload in separate reads. Both
+            // test requests explicitly ask the server to close after the reply.
+            let mut buf = Vec::new();
+            extra.take(1024).read_to_end(&mut buf).await.unwrap();
+            buf
         });
         tokio::time::sleep(Duration::from_millis(150)).await;
         assert!(!queued.is_finished(), "a second connection was reset or served while the cap was full");
         release.send(true).unwrap();
-        let mut buf = vec![0u8; 1024];
-        let n = tokio::time::timeout(Duration::from_secs(3), first.read(&mut buf))
+        let mut buf = Vec::new();
+        tokio::time::timeout(Duration::from_secs(3), first.take(1024).read_to_end(&mut buf))
             .await
             .expect("the held request did not finish")
             .unwrap();
-        assert!(std::str::from_utf8(&buf[..n]).unwrap().contains("ok"));
-        drop(first);
+        assert!(buf.ends_with(b"\r\n\r\nok"));
         let queued_body = tokio::time::timeout(Duration::from_secs(3), queued)
             .await
             .expect("the queued connection was not served after a slot freed")
             .expect("queued connection task");
-        assert!(queued_body.contains("ok"), "{queued_body}");
+        assert!(queued_body.ends_with(b"\r\n\r\nok"), "{queued_body:?}");
         let mut reopened = false;
         for _ in 0..30 {
             if let Ok(mut socket) = TcpStream::connect(listen_addr).await {

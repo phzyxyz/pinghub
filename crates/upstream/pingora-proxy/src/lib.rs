@@ -1022,14 +1022,14 @@ struct H1UpgradeRequestSnapshot {
 }
 
 impl H1UpgradeRequestSnapshot {
-    fn mismatch(self) -> bool {
-        // No upstream predicate means this helper cannot prove a mismatch. The
-        // current proxy paths record it before upstream responses can be handled.
-        matches!(self.upstream, Some(upstream) if self.downstream != upstream)
+    fn rejects_switch(self) -> bool {
+        // Two ordinary requests agree, but neither authorizes a protocol
+        // switch. A local response may not have an upstream predicate.
+        !self.downstream || self.upstream == Some(false)
     }
 }
 
-/// Rejects a 101 response when the downstream and upstream H1 upgrade state differs.
+/// Rejects a 101 response unless the request permits a protocol switch.
 ///
 /// Upstream and downstream must agree that this request is an upgrade before a
 /// 101 can establish a tunnel. Otherwise one side changes protocol while the
@@ -1045,7 +1045,7 @@ fn reject_mismatched_h1_upgrade_101(
     }
 
     let status = session.h1_upgrade_request_snapshot();
-    if status.mismatch() {
+    if status.rejects_switch() {
         return Error::e_explain(
             InvalidHTTPHeader,
             format!(

@@ -1402,7 +1402,7 @@ mod tests {
             let peer = HttpPeer::new("127.0.0.1:80", false, String::new());
             let (down, up, error) = time::timeout(Duration::from_secs(2),
                 proxy.proxy_1to1(&mut session, &mut upstream, &peer, &mut ctx)).await.unwrap();
-            assert_eq!(error.is_none(), valid, "{error:?}");
+            assert_eq!(error.is_none(), valid, "{reply:?}: {error:?}");
             assert_eq!(up, valid);
             assert_eq!(down, valid);
             if valid {
