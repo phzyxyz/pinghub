@@ -712,7 +712,7 @@ impl ProxyHttp for Hub {
         };
         let mut effects = Effects::default();
         let mut index = 0;
-        loop {
+        while index < router.middlewares.len() {
             match apply_from_with_sources(&router.middlewares, index, &mut request, &self.chain, sources) {
                 ChainOutcome::Respond(reply) => {
                     use pinghub_middleware::PolicyDenial;
@@ -1060,20 +1060,27 @@ impl ProxyHttp for Hub {
         }
         let mut ip_buf = [0u8; 64];
         let client = format_ip(ctx.client_ip, &mut ip_buf);
-        let _ = upstream.insert_header("x-forwarded-for", client);
-        let _ = upstream.insert_header("x-forwarded-proto", shown_scheme(ctx));
-        let _ = upstream.insert_header("x-forwarded-host", shown_host(ctx));
-        let _ = upstream.insert_header("x-real-ip", client);
+        let scheme = shown_scheme(ctx);
+        let host = shown_host(ctx);
+        let address = http::HeaderValue::try_from(client)
+            .map_err(|_| Error::explain(ErrorType::HTTPStatus(500), "invalid client address"))?;
+        upstream.insert_header("x-forwarded-for", address.clone())?;
+        upstream.insert_header("x-real-ip", address)?;
+        match scheme {
+            "http" => upstream.insert_header("x-forwarded-proto", http::HeaderValue::from_static("http"))?,
+            "https" => upstream.insert_header("x-forwarded-proto", http::HeaderValue::from_static("https"))?,
+            other => upstream.insert_header("x-forwarded-proto", other)?,
+        }
+        let _ = upstream.insert_header("x-forwarded-host", host);
         let via = stamp_via(&upstream.headers);
-        upstream.remove_header("via");
-        let _ = upstream.insert_header("via", via.as_ref());
-        upstream.remove_header("forwarded");
+        upstream.insert_header("via", via)?;
+        // Drop any inbound value even if the replacement fails validation.
+        upstream.remove_header(&http::header::FORWARDED);
         let mut forwarded_buf = [0u8; 512];
-        if let Some(text) = write_forwarded(ctx.client_ip, shown_scheme(ctx), shown_host(ctx), &mut forwarded_buf) {
+        if let Some(text) = write_forwarded(client, scheme, host, &mut forwarded_buf) {
             let _ = upstream.insert_header("forwarded", text);
         } else {
-            let owned = forwarded_header(ctx.client_ip, shown_scheme(ctx), shown_host(ctx));
-            let _ = upstream.insert_header("forwarded", owned.as_str());
+            let _ = upstream.insert_header("forwarded", forwarded_header(ctx.client_ip, scheme, host));
         }
         if let Some(ssl) = session.as_downstream().digest().and_then(|item| item.ssl_digest.as_ref()) {
             if !ssl.cert_digest.is_empty() {
@@ -1358,19 +1365,17 @@ impl ProxyHttp for Hub {
                 }
             }
         }
-        let accepts = accepted_encoding(ctx);
-        let encoding = chosen_encoding(&accepts);
-        if let Some(encoding) = encoding {
-            if !ctx.error_replace && ctx.wants_gzip && !already && compressible(mime, ctx.lane, length) {
+        if ctx.wants_gzip && !ctx.error_replace && !already && compressible(mime, ctx.lane, length) {
+            if let Some(encoding) = chosen_encoding(accepted_encoding(ctx)) {
                 ctx.encoding = Some(encoding);
-            ctx.gzip = true;
+                ctx.gzip = true;
                 ctx.bytes_out = 0;
                 ctx.sized_out = false;
-            upstream.remove_header("content-length");
+                upstream.remove_header("content-length");
                 let _ = upstream.insert_header("content-encoding", encoding_name(encoding));
                 weaken_response_etag(upstream);
-            let _ = upstream.insert_header("vary", "accept-encoding");
-        }
+                let _ = upstream.insert_header("vary", "accept-encoding");
+            }
         }
         let _ = upstream.insert_header("x-request-id", ctx.request_id.as_str());
         if ctx.h3_port != 0 {
@@ -1391,8 +1396,7 @@ impl ProxyHttp for Hub {
         hide_origin_identity(upstream);
         add_hsts(upstream, shown_scheme(ctx), shown_host(ctx));
         let via = stamp_via(&upstream.headers);
-        upstream.remove_header("via");
-        let _ = upstream.insert_header("via", via.as_ref());
+        upstream.insert_header("via", via)?;
         Ok(())
     }
 
@@ -1853,7 +1857,9 @@ impl std::io::Write for GzipSink {
 
 enum Encoder {
     Gzip(GzEncoder<GzipSink>),
-    Brotli(brotli::CompressorWriter<GzipSink>),
+    // The Brotli writer alone is over 5 KiB on x86-64. Keep that storage
+    // out of every request until Brotli is actually selected.
+    Brotli(Box<brotli::CompressorWriter<GzipSink>>),
     Zstd(zstd::stream::write::Encoder<'static, GzipSink>),
 }
 
@@ -1881,7 +1887,8 @@ impl StreamingGzip {
     }
 
     fn brotli() -> Self {
-        Self { encoder: Some(Encoder::Brotli(brotli::CompressorWriter::new(prepared_sink(), 4096, 4, 18))) }
+        let writer = brotli::CompressorWriter::new(prepared_sink(), 4096, 4, 18);
+        Self { encoder: Some(Encoder::Brotli(Box::new(writer))) }
     }
 
     fn zstd() -> Self {
@@ -2416,9 +2423,7 @@ fn write_port(port: u16, buf: &mut [u8]) -> Option<usize> {
     Some(digits.len())
 }
 
-fn write_forwarded<'a>(ip: IpAddr, proto: &str, host: &str, buf: &'a mut [u8]) -> Option<&'a str> {
-    let mut ip_buf = [0u8; 64];
-    let rendered = format_ip(ip, &mut ip_buf);
+fn write_forwarded<'a>(rendered: &str, proto: &str, host: &str, buf: &'a mut [u8]) -> Option<&'a str> {
     if rendered.is_empty() {
         return None;
     }
@@ -2427,7 +2432,7 @@ fn write_forwarded<'a>(ip: IpAddr, proto: &str, host: &str, buf: &'a mut [u8]) -
     if !put_bytes(buf, &mut len, b"for=") {
         return None;
     }
-    if matches!(ip, IpAddr::V6(_)) {
+    if rendered.contains(':') {
         if !put_bytes(buf, &mut len, b"\"[") || !put_bytes(buf, &mut len, rendered.as_bytes()) || !put_bytes(buf, &mut len, b"]\"") {
             return None;
         }
@@ -3252,7 +3257,7 @@ fn sticky_cookie<'a>(buf: &'a mut [u8], name: &str, token: &str) -> Cow<'a, str>
     Cow::Borrowed(std::str::from_utf8(&buf[..len]).unwrap_or(""))
 }
 
-fn stamp_via(headers: &http::HeaderMap) -> std::borrow::Cow<'static, str> {
+fn stamp_via(headers: &http::HeaderMap) -> http::HeaderValue {
     let mut combined = String::new();
     for value in headers.get_all("via") {
         let Ok(text) = value.to_str() else { continue };
@@ -3268,10 +3273,10 @@ fn stamp_via(headers: &http::HeaderMap) -> std::borrow::Cow<'static, str> {
         }
     }
     if combined.is_empty() {
-        std::borrow::Cow::Borrowed("1.1 pinghub")
+        http::HeaderValue::from_static("1.1 pinghub")
     } else {
         combined.push_str(", 1.1 pinghub");
-        std::borrow::Cow::Owned(combined)
+        http::HeaderValue::try_from(combined).unwrap_or_else(|_| http::HeaderValue::from_static("1.1 pinghub"))
     }
 }
 
@@ -3397,7 +3402,7 @@ fn add_hsts(header: &mut pingora::http::ResponseHeader, scheme: &str, host: &str
     if header.headers.get("strict-transport-security").is_some() {
         return;
     }
-    let _ = header.insert_header("strict-transport-security", "max-age=15552000");
+    let _ = header.insert_header("strict-transport-security", http::HeaderValue::from_static("max-age=15552000"));
 }
 
 fn public_https_host(host: &str) -> bool {
@@ -3412,11 +3417,10 @@ fn public_https_host(host: &str) -> bool {
 }
 
 fn hide_origin_identity(header: &mut pingora::http::ResponseHeader) {
-    header.remove_header("server");
     header.remove_header("x-powered-by");
     header.remove_header("x-aspnet-version");
     header.remove_header("x-aspnetmvc-version");
-    let _ = header.insert_header("server", "pinghub");
+    let _ = header.insert_header("server", http::HeaderValue::from_static("pinghub"));
 }
 
 fn strip_response_hops(header: &mut pingora::http::ResponseHeader) {
@@ -3939,6 +3943,28 @@ mod header_tests {
     }
 
     #[test]
+    fn idle_request_context_stays_compact() {
+        let bytes = std::mem::size_of::<super::Ctx>();
+        assert!(bytes <= 2048, "request context grew to {bytes} bytes");
+    }
+
+    #[test]
+    fn replacing_identity_and_via_collapses_all_prior_values() {
+        let mut h = pingora::http::ResponseHeader::build(200, None).unwrap();
+        for value in ["first", "second"] {
+            h.append_header("Server", value).unwrap();
+            h.append_header("Via", value).unwrap();
+        }
+        super::hide_origin_identity(&mut h);
+        let via = super::stamp_via(&h.headers);
+        h.insert_header("via", via).unwrap();
+        for (name, expected) in [("server", "pinghub"), ("via", "first, second, 1.1 pinghub")] {
+            assert_eq!(h.headers.get_all(name).iter().count(), 1);
+            assert_eq!(h.headers[name], expected);
+        }
+    }
+
+    #[test]
     fn a_forwarded_header_names_the_client_without_taking_the_clients_word() {
         let v4 = std::net::IpAddr::V4(std::net::Ipv4Addr::new(203, 0, 113, 9));
         assert_eq!(
@@ -3946,10 +3972,11 @@ mod header_tests {
             "for=203.0.113.9;proto=https;host=\"app.test\""
         );
         let mut buf = [0u8; 512];
-        assert_eq!(super::write_forwarded(v4, "HTTPS", "app.test", &mut buf), Some("for=203.0.113.9;proto=https;host=\"app.test\""));
-        assert!(super::write_forwarded(v4, "HTTPS", "app.test", &mut [0u8; 8]).is_none());
+        assert_eq!(super::write_forwarded("203.0.113.9", "HTTPS", "app.test", &mut buf), Some("for=203.0.113.9;proto=https;host=\"app.test\""));
+        assert!(super::write_forwarded("203.0.113.9", "HTTPS", "app.test", &mut [0u8; 8]).is_none());
         let v6 = std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST);
         let quoted = super::forwarded_header(v6, "http", "a\"b");
+        assert_eq!(super::write_forwarded("::1", "http", "a\"b", &mut buf), Some(quoted.as_str()));
         assert!(quoted.contains("for=\"[::1]\""));
         assert!(quoted.contains("host=\"a\\\"b\""));
         assert!(!quoted.contains('\n'));
@@ -4249,7 +4276,7 @@ mod header_tests {
         assert!(super::hop_by_hop("Keep-Alive"));
         assert!(!super::hop_by_hop("X-Request-Id"));
         let fresh = super::stamp_via(&http::HeaderMap::new());
-        assert!(matches!(fresh, std::borrow::Cow::Borrowed("1.1 pinghub")));
+        assert_eq!(fresh, "1.1 pinghub");
         let mut prior = http::HeaderMap::new();
         prior.append("via", "1.1 edge".parse().unwrap());
         assert_eq!(super::stamp_via(&prior), "1.1 edge, 1.1 pinghub");
