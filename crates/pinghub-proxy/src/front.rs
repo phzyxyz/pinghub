@@ -311,31 +311,117 @@ fn dial_authority(host: &str, port: u16) -> String {
     }
 }
 
-async fn peek_connect_authority(socket: &tokio::net::TcpStream) -> Option<String> {
-    socket.readable().await.ok()?;
-    let mut buf = [0u8; 256];
-    let n = tokio::time::timeout(Duration::from_millis(5), socket.peek(&mut buf)).await.ok()?.ok()?;
-    let text = std::str::from_utf8(&buf[..n]).ok()?;
-    let line = text.split_once("\r\n")?.0;
-    let mut parts = line.split_whitespace();
-    if !parts.next()?.eq_ignore_ascii_case("CONNECT") {
+// Classify only the first plain HTTP request. Readiness does not imply that a
+// whole line is available. In particular a timed peek can miss CONNECT on Windows.
+async fn plain_transport(
+    mut socket: TcpStream, snapshot: &ArcSwap<CompiledSnapshot>, peer: IpAddr, metrics: Option<&Metrics>,
+) -> Option<Transport> {
+    const METHOD: &[u8; 8] = b"CONNECT ";
+    let mut prefix = [0; METHOD.len()];
+    let idle = Duration::from_secs(60);
+    #[cfg(unix)]
+    {
+        // Ordinary HTTP stays on the zero-copy peek path on Unix.
+        let n = tokio::time::timeout(idle, socket.peek(&mut prefix)).await.ok()?.ok()?;
+        if n == 0 {
+            return None;
+        }
+        if !prefix[..n].eq_ignore_ascii_case(&METHOD[..n]) {
+            return Some(Transport::from(socket));
+        }
+    }
+    let mut n = tokio::time::timeout(idle, socket.read(&mut prefix)).await.ok()?.ok()?;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while n > 0 {
+        if !prefix[..n].eq_ignore_ascii_case(&METHOD[..n]) {
+            let mut transport = Transport::from(socket);
+            transport.rewind(&prefix[..n]);
+            return Some(transport);
+        }
+        if n == METHOD.len() {
+            // Only a tunnel needs a header buffer and bidirectional copy state.
+            Box::pin(handle_connect(socket, prefix, deadline, snapshot, peer, metrics)).await;
+            return None;
+        }
+        let read = tokio::time::timeout_at(deadline, socket.read(&mut prefix[n..])).await.ok()?.ok()?;
+        if read == 0 {
+            break;
+        }
+        n += read;
+    }
+    None
+}
+
+fn connect_authority(head: &[u8]) -> Option<&str> {
+    let mut headers = [httparse::EMPTY_HEADER; 64];
+    let mut request = httparse::Request::new(&mut headers);
+    if request.parse(head).ok()? != httparse::Status::Complete(head.len())
+        || !request.method?.eq_ignore_ascii_case("CONNECT")
+    {
         return None;
     }
-    Some(parts.next()?.to_string())
+    let mut length = false;
+    for h in request.headers {
+        if h.name.eq_ignore_ascii_case("transfer-encoding") {
+            return None;
+        }
+        if h.name.eq_ignore_ascii_case("content-length") {
+            if length || h.value != b"0" {
+                return None;
+            }
+            length = true;
+        }
+    }
+    let authority = request.path?;
+    split_connect(authority)?;
+    Some(authority)
+}
+
+async fn handle_connect(
+    mut socket: TcpStream, prefix: [u8; 8], deadline: tokio::time::Instant,
+    snapshot: &ArcSwap<CompiledSnapshot>, peer: IpAddr, metrics: Option<&Metrics>,
+) {
+    let mut buf = [0; 1024];
+    buf[..prefix.len()].copy_from_slice(&prefix);
+    let mut filled = prefix.len();
+    while filled < buf.len() {
+        let start = filled - 3;
+        let Ok(Ok(n)) = tokio::time::timeout_at(deadline, socket.read(&mut buf[filled..])).await else { break };
+        if n == 0 {
+            break;
+        }
+        filled += n;
+        let Some(offset) = buf[start..filled].windows(4).position(|w| w == b"\r\n\r\n") else { continue };
+        let end = start + offset + 4;
+        let Some(authority) = connect_authority(&buf[..end]) else { break };
+        let Some(target) = configured_connect(&snapshot.load(), authority) else {
+            if let Some(metrics) = metrics {
+                metrics.record_connect(ConnectEvent::Rejected);
+            }
+            let _ = socket.write_all(b"HTTP/1.1 405 Method Not Allowed\r\nAllow: GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS\r\nCache-Control: no-store\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+            return;
+        };
+        // A client may coalesce the first binary payload with its request.
+        // Replay through the normal metered copy path, exactly once.
+        let mut client = Transport::from(socket);
+        client.rewind(&buf[end..filled]);
+        let _ = open_connect_tunnel(client, &target, peer, metrics).await;
+        return;
+    }
+    if let Some(metrics) = metrics {
+        metrics.record_connect(ConnectEvent::InvalidPreface);
+    }
+    let _ = socket.write_all(b"HTTP/1.1 400 Bad Request\r\nCache-Control: no-store\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
 }
 
 async fn open_connect_tunnel(
-    mut client: TcpStream, target: &str, peer: IpAddr, metrics: Option<&Metrics>,
+    mut client: Transport, target: &str, peer: IpAddr, metrics: Option<&Metrics>,
 ) -> std::io::Result<()> {
     let record = |event| {
         if let Some(metrics) = metrics {
             metrics.record_connect(event);
         }
     };
-    if !take_http_headers(&mut client).await {
-        record(ConnectEvent::InvalidPreface);
-        return Ok(());
-    }
     let mut upstream = match tokio::time::timeout(Duration::from_secs(3), TcpStream::connect(target)).await {
         Ok(Ok(stream)) => stream,
         _ => {
@@ -358,23 +444,6 @@ async fn open_connect_tunnel(
         let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
     }
     Ok(())
-}
-
-async fn take_http_headers(socket: &mut tokio::net::TcpStream) -> bool {
-    let mut buf = [0u8; 1024];
-    let mut filled = 0usize;
-    while filled < buf.len() {
-        let read = tokio::time::timeout(Duration::from_secs(2), socket.read(&mut buf[filled..])).await;
-        let Ok(Ok(n)) = read else { return false };
-        if n == 0 {
-            return false;
-        }
-        filled += n;
-        if buf[..filled].windows(4).any(|window| window == b"\r\n\r\n") {
-            return true;
-        }
-    }
-    false
 }
 
 async fn serve_one(
@@ -508,20 +577,15 @@ async fn serve_one(
                             }
                         }
                     };
-                    if !tls {
-                        if let Some(authority) = peek_connect_authority(&socket).await {
-                            if let Some(target) = configured_connect(&snapshot.load(), &authority) {
-                                let peer = proxy_client.unwrap_or(peer).ip();
-                                let _ = open_connect_tunnel(socket, &target, peer, admission.metrics()).await;
-                                return;
-                            }
-                            // Pingora rejects unsupported CONNECT before calling Hub's request filter.
-                            if let Some(metrics) = admission.metrics() {
-                                metrics.record_connect(ConnectEvent::Rejected);
-                            }
-                        }
-                    }
-                    let mut transport = Transport::from(socket);
+                    let mut transport = if tls {
+                        Transport::from(socket)
+                    } else {
+                        let ip = proxy_client.unwrap_or(peer).ip();
+                        let Some(stream) = plain_transport(socket, &snapshot, ip, admission.metrics()).await else {
+                            return;
+                        };
+                        stream
+                    };
                     transport.set_socket_digest(socket_digest(&transport, proxy_client.unwrap_or(peer), local));
                     if !trusted.is_empty() {
                         set_source_addresses(&mut transport, SourceAddresses {
@@ -3162,6 +3226,39 @@ http:
         let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
     }
 
+    #[test]
+    fn connect_rejects_ambiguous_framing() {
+        let parse = super::connect_authority;
+        assert_eq!(parse(b"CONNECT [::1]:443 HTTP/1.1\r\nHost: [::1]:443\r\n\r\n"), Some("[::1]:443"));
+        for header in ["Content-Length: 1", "Content-Length: 0\r\nContent-Length: 0", "Transfer-Encoding: chunked", "bad header"] {
+            assert!(parse(format!("CONNECT app:443 HTTP/1.1\r\n{header}\r\n\r\n").as_bytes()).is_none());
+        }
+        assert!(parse(b"CONNECT app:443 HTTP/2.0\r\n\r\n").is_none());
+        assert!(parse(b"CONNECT app:443 HTTP/1.1\r\n").is_none());
+    }
+
+    #[tokio::test]
+    async fn partial_method_is_replayed_for_ordinary_http() {
+        let listen = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listen.local_addr().unwrap();
+        let snapshot = ArcSwap::from_pointee(compiled(&config_yaml(addr, addr)));
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        let (server, peer) = listen.accept().await.unwrap();
+        let write = async {
+            client.write_all(b"CO").await.unwrap();
+            tokio::time::sleep(Duration::from_millis(15)).await;
+            client.write_all(b"PY / HTTP/1.1\r\n\r\n").await.unwrap();
+            client.shutdown().await.unwrap();
+        };
+        let read = async {
+            let mut stream = super::plain_transport(server, &snapshot, peer.ip(), None).await.unwrap();
+            let mut data = Vec::new();
+            stream.read_to_end(&mut data).await.unwrap();
+            assert_eq!(data, b"COPY / HTTP/1.1\r\n\r\n");
+        };
+        tokio::join!(write, read);
+    }
+
     #[tokio::test]
     async fn connect_to_a_configured_upstream_is_tunneled() {
         let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -3199,7 +3296,13 @@ http:
         let mut socket = None;
         for _ in 0..40 {
             if let Ok(mut client) = TcpStream::connect(listen_addr).await {
-                if client.write_all(request.as_bytes()).await.is_ok() {
+                client.write_all(b"CON").await.unwrap();
+                tokio::time::sleep(Duration::from_millis(15)).await;
+                client.write_all(&request.as_bytes()[3..11]).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(15)).await;
+                let mut tail = request.as_bytes()[11..].to_vec();
+                tail.extend_from_slice(b"\x00\xff\r\n");
+                if client.write_all(&tail).await.is_ok() {
                     socket = Some(client);
                     break;
                 }
@@ -3208,13 +3311,9 @@ http:
         }
         let mut socket = socket.expect("listener accepted");
         let mut buf = vec![0u8; 128];
-        let n = tokio::time::timeout(Duration::from_secs(2), socket.read(&mut buf)).await.unwrap().unwrap();
-        let text = String::from_utf8_lossy(&buf[..n]);
-        assert!(text.to_ascii_lowercase().contains("200"), "{text}");
-        socket.write_all(b"ping").await.unwrap();
-        let mut echoed = [0u8; 4];
-        tokio::time::timeout(Duration::from_secs(2), socket.read_exact(&mut echoed)).await.unwrap().unwrap();
-        assert_eq!(&echoed, b"ping");
+        let reply = b"HTTP/1.1 200 Connection Established\r\n\r\n\x00\xff\r\n";
+        tokio::time::timeout(Duration::from_secs(2), socket.read_exact(&mut buf[..reply.len()])).await.unwrap().unwrap();
+        assert_eq!(&buf[..reply.len()], reply);
         let (counts, rows) = metrics.connections();
         assert_eq!(counts.connect, 1);
         assert_eq!(rows.len(), 1);

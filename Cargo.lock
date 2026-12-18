@@ -2875,6 +2875,7 @@ dependencies = [
  "h3",
  "h3-quinn",
  "http",
+ "httparse",
  "ipnet",
  "pinghub-acme",
  "pinghub-config",

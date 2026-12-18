@@ -17,6 +17,7 @@ flate2.workspace = true
 h3 = "0.0.8"
 h3-quinn = "0.0.10"
 http.workspace = true
+httparse = "1"
 ipnet.workspace = true
 quinn = "0.11"
 pingora = { workspace = true, features = ["proxy", "rustls"] }
