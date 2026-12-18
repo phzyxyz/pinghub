@@ -31,5 +31,7 @@ unframed GET and HEAD requests to HTTP/1 origins. The relay uses the same
 validated request, body hooks, response filters and downstream writer as
 the duplex path. Uploads, upgrades, retries with buffered data, custom
 sessions and native Pingora cache exchanges retain duplex processing.
-The native cache lookup and duplex state are allocated on demand. Hub
-handles compression in its policy filters and omits the disabled module.
+Hub handles compression in its policy filters and omits the disabled
+module. Session and application context are constructed in the same
+future that uses them. HTTP 101 requires an upgrade request downstream
+and also upstream when a forwarded request is present.

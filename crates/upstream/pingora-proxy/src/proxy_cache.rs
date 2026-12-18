@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Modified for Pinghub. Reserve lookup state only for cache-enabled requests.
 use super::*;
 use http::header::{CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, TRANSFER_ENCODING};
 use http::{Method, StatusCode};
@@ -71,7 +70,7 @@ where
 
         // cache purge logic: PURGE short-circuits rest of request
         if self.inner.is_purge(session, ctx) {
-            return Box::pin(self.proxy_purge(session, ctx)).await;
+            return self.proxy_purge(session, ctx).await;
         }
 
         // bypass cache lookup if we predict to be uncacheable
@@ -83,18 +82,6 @@ where
             return None;
         }
 
-        Box::pin(self.lookup_enabled_cache(session, ctx)).await
-    }
-
-    async fn lookup_enabled_cache(
-        self: &Arc<Self>,
-        session: &mut Session,
-        ctx: &mut SV::CTX,
-    ) -> Option<(bool, Option<Box<Error>>)>
-    where
-        SV: ProxyHttp + Send + Sync + 'static,
-        SV::CTX: Send + Sync,
-    {
         // cache lookup logic
         let mut cache_lock_retries = 0;
         loop {

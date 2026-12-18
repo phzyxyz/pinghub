@@ -163,9 +163,7 @@ where
             };
         }
 
-        // Keep the two queues, custom streams and joined futures off the
-        // common path. No separate task is spawned and socket affinity stays put.
-        Box::pin(self.relay_duplex(session, client_session, ctx)).await
+        self.relay_duplex(session, client_session, ctx).await
     }
 
     async fn relay_response(
@@ -516,10 +514,7 @@ where
         let mut filtered = 0;
         for slot in &mut tasks {
             let mut t = std::mem::replace(slot, HttpTask::Done);
-            if session.cache.enabled()
-                && matches!(t, HttpTask::Header(..) | HttpTask::Failed(_))
-                && Box::pin(self.revalidate_or_stale(session, &mut t, ctx)).await
-            {
+            if session.cache.enabled() && self.revalidate_or_stale(session, &mut t, ctx).await {
                 serve_from_cache.enable();
                 response_state.enable_cached_response();
                 // skip downstream filtering entirely as the 304 will not be sent
@@ -1001,8 +996,9 @@ where
             // cache the original response before any downstream transformation
             // requests that bypassed cache still need to run filters to see if the response has become cacheable
             if session.cache.enabled() || session.cache.bypassing() {
-                if let Err(e) =
-                    Box::pin(self.cache_http_task(session, &task, ctx, serve_from_cache)).await
+                if let Err(e) = self
+                    .cache_http_task(session, &task, ctx, serve_from_cache)
+                    .await
                 {
                     session.cache.disable(NoCacheReason::StorageError);
                     if serve_from_cache.is_miss_body() {

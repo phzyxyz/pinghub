@@ -1142,19 +1142,55 @@ static BAD_GATEWAY: Lazy<ResponseHeader> = Lazy::new(|| {
     resp
 });
 
+// Carry only setup information across the async call boundary. Session and
+// the application context can be large and belong in the request future once.
+enum RequestSource<'a> {
+    Downstream(
+        &'a ShutdownWatch,
+        Option<Box<dyn std::any::Any + Send + Sync>>,
+    ),
+    Subrequest(Box<SubrequestCtx>),
+}
+
 impl<SV, C> HttpProxy<SV, C>
 where
     C: custom::Connector,
 {
     async fn process_request(
         self: &Arc<Self>,
-        mut session: Session,
-        mut ctx: <SV as ProxyHttp>::CTX,
+        downstream: Box<HttpSession>,
+        source: RequestSource<'_>,
     ) -> Option<ReusedHttpStream>
     where
         SV: ProxyHttp + Send + Sync + 'static,
         <SV as ProxyHttp>::CTX: Send + Sync,
     {
+        let mut session = Session::new(
+            self.handle_new_request(downstream).await?,
+            &self.downstream_modules,
+            #[cfg(feature = "upstream_modules")]
+            &self.upstream_modules,
+            self.shutdown_flag.clone(),
+        );
+        let previous = match source {
+            RequestSource::Downstream(shutdown, previous) => {
+                if *shutdown.borrow() {
+                    session.set_keepalive(None);
+                }
+                previous
+            }
+            RequestSource::Subrequest(context) => {
+                session.set_keepalive(None);
+                session.subrequest_ctx = Some(context);
+                None
+            }
+        };
+        let mut ctx = self.inner.new_ctx();
+        if let Some(previous) = previous {
+            self.inner
+                .on_connection_reuse(&mut session, &mut ctx, previous);
+        }
+
         if let Err(e) = self
             .inner
             .early_request_filter(&mut session, &mut ctx)
@@ -1440,25 +1476,8 @@ where
     ) {
         debug!("starting subrequest");
 
-        let mut session = match self.handle_new_request(session).await {
-            Some(downstream_session) => Session::new(
-                downstream_session,
-                &self.downstream_modules,
-                #[cfg(feature = "upstream_modules")]
-                &self.upstream_modules,
-                self.shutdown_flag.clone(),
-            ),
-            None => return, // bad request
-        };
-
-        // no real downstream to keepalive, but it doesn't matter what is set here because at the end
-        // of this fn the dummy connection will be dropped
-        session.set_keepalive(None);
-
-        session.subrequest_ctx.replace(sub_req_ctx);
-        trace!("processing subrequest");
-        let ctx = self.inner.new_ctx();
-        self.process_request(session, ctx).await;
+        self.process_request(session, RequestSource::Subrequest(sub_req_ctx))
+            .await;
         trace!("subrequest done");
     }
 }
@@ -1566,34 +1585,11 @@ where
         // Extract user context from the previous request before the session is moved into the Box
         let prev_user_ctx = session.take_connection_user_context();
 
-        let session = Box::new(session);
-
-        // TODO: keepalive pool, use stack
-        let mut session = match self.handle_new_request(session).await {
-            Some(downstream_session) => Session::new(
-                downstream_session,
-                &self.downstream_modules,
-                #[cfg(feature = "upstream_modules")]
-                &self.upstream_modules,
-                self.shutdown_flag.clone(),
-            ),
-            None => return None, // bad request
-        };
-
-        if *shutdown.borrow() {
-            // stop downstream from reusing if this service is shutting down soon
-            session.set_keepalive(None);
-        }
-
-        let mut ctx = self.inner.new_ctx();
-
-        // Deliver user context from the previous request on this reused connection
-        if let Some(prev_ctx) = prev_user_ctx {
-            self.inner
-                .on_connection_reuse(&mut session, &mut ctx, prev_ctx);
-        }
-
-        self.process_request(session, ctx).await
+        self.process_request(
+            Box::new(session),
+            RequestSource::Downstream(shutdown, prev_user_ctx),
+        )
+        .await
     }
 
     async fn http_cleanup(&self) {
