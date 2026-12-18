@@ -1,6 +1,8 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/upstream/pingora-http",
+    "crates/upstream/pingora-pool",
     "crates/pinghub-config",
     "crates/pinghub-match",
     "crates/pinghub-middleware",
@@ -49,3 +51,8 @@ tokio = { version = "1.53.3", features = ["rt-multi-thread", "macros", "net", "t
 tower-http = { version = "0.6", features = ["fs", "trace"] }
 tracing = "0.1"
 x509-parser = "0.16"
+
+# The two source patches and their original checksums are in crates/upstream.
+[patch.crates-io]
+pingora-http = { path = "crates/upstream/pingora-http" }
+pingora-pool = { path = "crates/upstream/pingora-pool" }

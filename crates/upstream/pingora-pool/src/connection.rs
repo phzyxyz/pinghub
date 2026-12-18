@@ -14,6 +14,8 @@
 
 //! Generic connection pooling
 
+// Modified for Pinghub. Avoid allocating a queue for a single idle connection.
+use dashmap::mapref::entry::Entry;
 use dashmap::DashMap;
 use log::{debug, warn};
 use parking_lot::Mutex;
@@ -180,13 +182,21 @@ impl<T> PoolNode<T> {
 
 type Pool<S> = PoolNode<PoolConnection<S>>;
 
+// A busy group frequently alternates between zero and one idle socket.
+// Keep that socket inline. A second socket promotes the group to Pingora's
+// concurrent queue, with its original overflow and eviction behavior.
+enum Group<S> {
+    Single(ID, PoolConnection<S>),
+    Shared(Arc<Pool<S>>),
+}
+
 /// Connection pool
 ///
 /// [ConnectionPool] holds reusable connections. A reusable connection is released to this pool to
 /// be picked up by another user/request.
 pub struct ConnectionPool<S> {
     // Concurrent per-key pool index; each value handles per-key connection storage.
-    pools: DashMap<GroupKey, Arc<Pool<S>>>,
+    pools: DashMap<GroupKey, Group<S>>,
     lru: Lru<ID, ConnectionMeta>,
 }
 
@@ -202,66 +212,44 @@ impl<S> ConnectionPool<S> {
         }
     }
 
-    /// Insert a connection under `key` while the DashMap entry guard is held.
-    ///
-    /// Holding the guard through [`PoolNode::insert`] prevents empty-node cleanup
-    /// from removing the map entry between looking it up and repopulating it.
-    fn insert_pool_connection(&self, key: GroupKey, id: ID, connection: PoolConnection<S>) {
-        let pool_node = self
-            .pools
-            .entry(key)
-            .or_insert_with(|| Arc::new(PoolNode::new()));
-        pool_node.insert(id, connection);
-    }
-
-    /// Attempt to remove an empty [`PoolNode`] entry from the pool `HashMap`.
-    ///
-    /// This prevents unbounded growth of the pool map when many unique group keys
-    /// are seen over the lifetime of the pool (e.g. connecting to many distinct
-    /// upstreams). Without this cleanup, each unique `GroupKey` leaves an
-    /// empty `PoolNode` behind even after all its connections are gone.
-    ///
-    /// The method acquires the pool write lock and re-checks emptiness to avoid
-    /// removing a node that was concurrently repopulated between the caller's
-    /// initial `is_empty()` hint and this write-lock acquisition.
-    ///
-    /// Insertions go through [`Self::insert_pool_connection`], which holds the
-    /// DashMap entry guard until the connection is in the node. That prevents
-    /// this cleanup from removing a node between an inserter's entry lookup and
-    /// its [`PoolNode::insert`] call.
     fn try_remove_empty_node(&self, key: GroupKey) {
-        if let Some(node) = self.pools.get(&key) {
-            if node.is_empty() {
-                // Release the DashMap read guard before remove_if() acquires
-                // mutable access to the same shard. Re-check emptiness in the
-                // predicate because another thread may repopulate the node in
-                // between dropping this guard and attempting removal.
-                drop(node);
-                self.pools.remove_if(&key, |_, node| node.is_empty());
-            }
-        }
+        self.pools.remove_if(&key, |_, group| {
+            matches!(group, Group::Shared(node) if node.is_empty())
+        });
     }
 
-    // only remove from the pool because lru already removed it
-    fn pop_evicted(&self, meta: &ConnectionMeta) {
-        let pool_node = match self.pools.get(&meta.key) {
-            Some(v) => v.value().clone(),
-            None => {
-                warn!("Fail to get pool node for {meta:?}");
-                return;
-            } // nothing to pop, should return error?
+    // Take a specific socket on eviction, or the next available one on reuse.
+    // Remove a singleton under the same guard that matched its ID. Never
+    // release a connection or wake a waiting task under that guard.
+    fn take(&self, key: GroupKey, wanted: Option<ID>) -> Option<(ID, PoolConnection<S>)> {
+        let node = match self.pools.entry(key) {
+            Entry::Vacant(_) => return None,
+            Entry::Occupied(entry) => match entry.get() {
+                Group::Single(id, _) => {
+                    if wanted.is_some_and(|want| want != *id) {
+                        return None;
+                    }
+                    let Group::Single(id, conn) = entry.remove() else {
+                        unreachable!("entry is exclusively held");
+                    };
+                    return Some((id, conn));
+                }
+                Group::Shared(node) => Arc::clone(node),
+            },
         };
 
-        pool_node.remove(meta.id);
-        debug!("evict fd: {} from key {}", meta.id, meta.key);
-
-        // Clean up the PoolNode entry if it is now empty, to prevent unbounded
-        // growth of the pool HashMap.
-        // The is_empty() check avoids acquiring the write lock in the common case
-        // where other connections still exist under this key.
-        if pool_node.is_empty() {
-            self.try_remove_empty_node(meta.key);
+        let result = match wanted {
+            Some(id) => node.remove(id).map(|conn| (id, conn)),
+            None => node.get_any(),
+        };
+        if node.is_empty() {
+            self.try_remove_empty_node(key);
         }
+        result
+    }
+
+    fn pop_evicted(&self, meta: &ConnectionMeta) {
+        drop(self.take(meta.key, Some(meta.id)));
     }
 
     pub fn pop_closed(&self, meta: &ConnectionMeta) {
@@ -272,25 +260,9 @@ impl<S> ConnectionPool<S> {
 
     /// Get a connection from this pool under the same group key
     pub fn get(&self, key: &GroupKey) -> Option<S> {
-        let pool_node = self.pools.get(key)?.value().clone();
-
-        if let Some((id, connection)) = pool_node.get_any() {
-            self.lru.pop(&id); // the notified is not needed
-
-            // Clean up the now-empty node. This path is important because when a
-            // connection is retrieved (not evicted), the idle_poll/idle_timeout
-            // tasks exit via the watch_use channel and never call pop_closed(),
-            // so pop_evicted's cleanup would never run for this key.
-            if pool_node.is_empty() {
-                self.try_remove_empty_node(*key);
-            }
-
-            Some(connection.release())
-        } else {
-            // The node exists but has no connections. Clean it up.
-            self.try_remove_empty_node(*key);
-            None
-        }
+        let (id, connection) = self.take(*key, None)?;
+        self.lru.pop(&id);
+        Some(connection.release())
     }
 
     /// Release a connection to this pool for reuse
@@ -302,13 +274,32 @@ impl<S> ConnectionPool<S> {
         meta: &ConnectionMeta,
         connection: S,
     ) -> (Arc<Notify>, oneshot::Receiver<bool>) {
+        let (notify_use, watch_use) = oneshot::channel();
+        let connection = PoolConnection::new(notify_use, connection);
+        // Hold one shard through publication. An eviction cannot miss an
+        // insertion between LRU registration and insertion into the index.
+        // The LRU releases its own locks before we visit any eviction victims.
+        let entry = self.pools.entry(meta.key);
         let (notify_close, evicted) = self.lru.add(meta.id, meta.clone());
+        match entry {
+            Entry::Vacant(entry) => {
+                entry.insert(Group::Single(meta.id, connection));
+            }
+            Entry::Occupied(mut entry) => match entry.get() {
+                Group::Shared(node) => node.insert(meta.id, connection),
+                Group::Single(..) => {
+                    let node = Arc::new(PoolNode::new());
+                    let Group::Single(id, first) = entry.insert(Group::Shared(Arc::clone(&node))) else {
+                        unreachable!("entry is exclusively held");
+                    };
+                    node.insert(id, first);
+                    node.insert(meta.id, connection);
+                }
+            },
+        }
         for meta in &evicted {
             self.pop_evicted(meta);
         }
-        let (notify_use, watch_use) = oneshot::channel();
-        let connection = PoolConnection::new(notify_use, connection);
-        self.insert_pool_connection(meta.key, meta.id, connection);
         (notify_close, watch_use)
     }
 
@@ -966,6 +957,30 @@ mod tests {
 
         assert!(!evicted, "notify_closed should not report eviction");
         assert!(cp.get(&meta.key).is_none());
+    }
+
+    #[test]
+    fn singleton_does_not_allocate_a_queue_or_evict_the_wrong_socket() {
+        let cp = ConnectionPool::new(8);
+        let (_, used) = cp.put(&ConnectionMeta::new(3, 7), "first");
+        assert!(matches!(*cp.pools.get(&3).unwrap(), Group::Single(7, _)));
+        cp.pop_evicted(&ConnectionMeta::new(3, 8));
+        assert_eq!(cp.get(&3), Some("first"));
+        assert!(used.blocking_recv().unwrap());
+        assert!(cp.pools.is_empty());
+    }
+
+    #[test]
+    fn promotion_keeps_identity_and_both_watchers() {
+        let cp = ConnectionPool::new(8);
+        let (_, first) = cp.put(&ConnectionMeta::new(7, 1), "a");
+        let (_, second) = cp.put(&ConnectionMeta::new(7, 2), "b");
+        assert!(matches!(*cp.pools.get(&7).unwrap(), Group::Shared(_)));
+        cp.pop_closed(&ConnectionMeta::new(7, 1));
+        assert!(first.blocking_recv().is_err());
+        assert_eq!(cp.get(&7), Some("b"));
+        assert!(second.blocking_recv().unwrap());
+        assert!(cp.pools.is_empty());
     }
 
     #[test]

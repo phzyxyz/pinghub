@@ -22,6 +22,7 @@
 
 #![allow(clippy::new_without_default)]
 
+// Modified for Pinghub. Batch fixed forwarding names and clone http 1.5 parts directly.
 use bytes::BufMut;
 use http::header::{AsHeaderName, HeaderName, HeaderValue};
 use http::request::Builder as ReqBuilder;
@@ -146,6 +147,22 @@ impl Deref for RequestHeader {
     }
 }
 
+/// A fixed lowercase field name. Construct as a constant so invalid names
+/// fail at compile time. The same literal supplies both indexes.
+pub struct StaticName {
+    key: HeaderName,
+    wire: &'static str,
+}
+
+impl StaticName {
+    pub const fn new(wire: &'static str) -> Self {
+        Self {
+            key: HeaderName::from_static(wire),
+            wire,
+        }
+    }
+}
+
 impl RequestHeader {
     fn new_no_case(size_hint: Option<usize>) -> Self {
         let mut base = ReqBuilder::new().body(()).unwrap().into_parts().0;
@@ -229,6 +246,34 @@ impl RequestHeader {
             name,
             header_value,
         )
+    }
+
+    /// Replace a fixed set of fields. Values must already be validated.
+    /// Duplicate names are replaced in both maps, just as with insert_header.
+    pub fn insert_static_fields<const N: usize>(
+        &mut self,
+        fields: [(StaticName, HeaderValue); N],
+    ) -> Result<()> {
+        let values = &mut self.base.headers;
+        // Tiny H1 requests commonly outgrow both cloned maps in one filter.
+        // Leave large or replacement-heavy maps to the normal growth policy.
+        if values.keys_len() <= 4 && N <= 8 {
+            values.try_reserve(N).or_err(InvalidHTTPHeader, "header capacity")?;
+            if let Some(names) = &mut self.header_name_map {
+                names.try_reserve(N).or_err(InvalidHTTPHeader, "case capacity")?;
+            }
+        }
+        for (name, value) in fields {
+            if let Some(names) = &mut self.header_name_map {
+                names
+                    .try_insert(name.key.clone(), name.wire.into_case_header_name())
+                    .or_err(InvalidHTTPHeader, "header name map size overflows MAX_SIZE")?;
+            }
+            values
+                .try_insert(name.key, value)
+                .or_err(InvalidHTTPHeader, "header value map size overflows MAX_SIZE")?;
+        }
+        Ok(())
     }
 
     /// Remove all headers under the name
@@ -398,7 +443,7 @@ impl RequestHeader {
     /// rebuilding a [RequestHeader] from the result serializes the URI's origin-form path
     /// instead of the original bytes. [Clone] keeps it; [Self::set_raw_path()] restores it.
     pub fn as_owned_parts(&self) -> ReqParts {
-        clone_req_parts(&self.base)
+        self.base.clone()
     }
 }
 
@@ -681,7 +726,7 @@ impl ResponseHeader {
 
     /// Clone `self` into [http::response::Parts].
     pub fn as_owned_parts(&self) -> RespParts {
-        clone_resp_parts(&self.base)
+        self.base.clone()
     }
 
     /// Helper function to set the HTTP content length on the response header.
@@ -793,33 +838,6 @@ fn parse_request_target(target: &[u8]) -> Result<ParsedRequestTarget> {
             Cow::Owned(_) => RawTarget::Lossy(target.into()),
         },
     })
-}
-
-fn clone_req_parts(me: &ReqParts) -> ReqParts {
-    let mut parts = ReqBuilder::new()
-        .method(me.method.clone())
-        .uri(me.uri.clone())
-        .version(me.version)
-        .body(())
-        .unwrap()
-        .into_parts()
-        .0;
-    parts.headers = me.headers.clone();
-    parts.extensions = me.extensions.clone();
-    parts
-}
-
-fn clone_resp_parts(me: &RespParts) -> RespParts {
-    let mut parts = RespBuilder::new()
-        .status(me.status)
-        .version(me.version)
-        .body(())
-        .unwrap()
-        .into_parts()
-        .0;
-    parts.headers = me.headers.clone();
-    parts.extensions = me.extensions.clone();
-    parts
 }
 
 // This function returns an upper bound on the size of the header map used inside the http crate.
@@ -1054,6 +1072,35 @@ fn case_header_iter<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn static_fields_replace_duplicate_values_without_losing_wire_case_or_raw_target() {
+        const ID: StaticName = StaticName::new("x-request-id");
+        const VIA: StaticName = StaticName::new("via");
+        for build in [RequestHeader::build, RequestHeader::build_no_case] {
+            let mut req = build("GET", b"/a?b=c" as &[u8], Some(3)).unwrap();
+            req.append_header("X-Request-ID", "forged").unwrap();
+            req.append_header("x-request-ID", "forged-again").unwrap();
+            req.append_header("X-Other", "one").unwrap();
+            req.append_header("x-other", "two").unwrap();
+            req.extensions_mut().insert(37u32);
+            let mut ordinary = req.clone();
+            ordinary.insert_header("x-request-id", "real").unwrap();
+            ordinary.insert_header("via", "proxy").unwrap();
+            req.insert_static_fields([
+                (ID, HeaderValue::from_static("real")),
+                (VIA, HeaderValue::from_static("proxy")),
+            ]).unwrap();
+            assert_eq!(req.headers, ordinary.headers);
+            assert_eq!(req.headers.get_all("x-request-id").iter().count(), 1);
+            assert_eq!(req.raw_path(), b"/a?b=c");
+            assert_eq!(ordinary.extensions.get::<u32>(), Some(&37));
+            let (mut a, mut b) = (Vec::new(), Vec::new());
+            req.header_to_h1_wire(&mut a);
+            ordinary.header_to_h1_wire(&mut b);
+            assert_eq!(a, b);
+        }
+    }
 
     #[test]
     fn header_map_upper_bound() {

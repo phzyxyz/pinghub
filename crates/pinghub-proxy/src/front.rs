@@ -644,10 +644,20 @@ async fn serve_one(
                         }
                         Box::new(transport)
                     };
-                    let mut reuse = ServerApp::process_new(&proxy, io, &shutdown).await;
-                    while let Some(io) = reuse {
-                        reuse = ServerApp::process_new(&proxy, io, &shutdown).await;
+                    #[cfg(target_os = "linux")]
+                    let h2 = matches!(io.selected_alpn_proto(), Some(pingora::protocols::ALPN::H2));
+                    let driver = async move {
+                        let mut reuse = ServerApp::process_new(&proxy, io, &shutdown).await;
+                        while let Some(io) = reuse {
+                            reuse = ServerApp::process_new(&proxy, io, &shutdown).await;
+                        }
+                    };
+                    #[cfg(target_os = "linux")]
+                    if h2 {
+                        crate::workers::multiplexed(driver).await;
+                        return;
                     }
+                    driver.await;
                 };
                 #[cfg(target_os = "linux")]
                 workers.dispatch(socket, serve).await;

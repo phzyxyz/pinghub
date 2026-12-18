@@ -33,6 +33,31 @@ where
     })
 }
 
+// One HTTP/2 connection can carry hundreds of streams. Pingora spawns
+// its stream handlers on the runtime that polls the connection. Give those
+// handlers the shared service scheduler while leaving H1 on its I/O owner.
+pub(super) async fn multiplexed(future: impl Future<Output = ()> + Send + 'static) {
+    let Some(handle) = LOCAL.with(|local| local.get().map(|(_, handle)| handle.clone())) else {
+        future.await;
+        return;
+    };
+
+    // A dropped JoinHandle normally detaches the task. A cancelled session
+    // must also stop its driver before the worker goes away.
+    struct Stop(tokio::task::AbortHandle);
+    impl Drop for Stop {
+        fn drop(&mut self) {
+            self.0.abort();
+        }
+    }
+
+    let driver = handle.spawn(future);
+    let _stop = Stop(driver.abort_handle());
+    if let Err(error) = driver.await {
+        tracing::debug!(%error, "HTTP/2 driver stopped");
+    }
+}
+
 struct Reactor {
     handle: Handle,
     // The listener supervisor owns this sender through graceful drain.
@@ -205,6 +230,28 @@ mod tests {
             })
             .await;
         assert_eq!(rx.await.unwrap(), (0, service));
+    }
+
+    #[tokio::test]
+    async fn multiplexed_streams_share_the_service_and_stop_on_worker_drop() {
+        timeout(Duration::from_secs(5), async {
+            let service = Handle::current().id();
+            let workers = Workers::new(2);
+            let (mut client, socket) = sockets().await;
+            let (sent, received) = oneshot::channel();
+            workers.dispatch(socket, move |socket| async move {
+                let owner = group();
+                multiplexed(async move {
+                    let stream = tokio::spawn(async { (Handle::current().id(), group()) });
+                    sent.send((owner, stream.await.unwrap())).unwrap();
+                    std::future::pending::<()>().await;
+                    drop(socket);
+                }).await;
+            }).await;
+            assert_eq!(received.await.unwrap(), (1, (service, 0)));
+            drop(workers);
+            assert_eq!(client.read(&mut [0]).await.unwrap(), 0);
+        }).await.unwrap();
     }
 
     #[tokio::test]

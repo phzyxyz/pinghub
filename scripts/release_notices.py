@@ -10,6 +10,7 @@ import tomllib
 
 ROOT = Path(__file__).resolve().parent.parent
 REGISTRY = "registry+https://github.com/rust-lang/crates.io-index"
+LOCAL_PINGORA = {"pingora-http", "pingora-pool"}
 PREFIXES = ("LICENSE", "LICENCE", "COPYING", "UNLICENSE", "NOTICE", "COPYRIGHT", "AUTHORS")
 # These packages offer Apache-2.0 but omit the text from their published crates.
 APACHE = {
@@ -99,6 +100,26 @@ def npm_notices(ui, files):
         yield row
 
 
+def local_pingora_notices(packages, files):
+    # Cargo gives path dependencies a null source. Keep the two vendored
+    # dependencies visible and fail if a registry update bypassed a patch.
+    by_id = {p["id"]: p for p in packages["packages"]}
+    resolved = {n["id"]: set(n["dependencies"]) for n in packages["resolve"]["nodes"]}
+    core, = (p for p in by_id.values() if p["name"] == "pingora-core")
+    for name in sorted(LOCAL_PINGORA):
+        package, = (p for p in by_id.values() if p["name"] == name)
+        folder = ROOT / "crates" / "upstream" / name
+        if (package["source"] is not None or package["license"] != "Apache-2.0"
+                or package["version"] != core["version"]
+                or package["id"] not in resolved[core["id"]]
+                or Path(package["manifest_path"]).resolve() != (folder / "Cargo.toml").resolve()):
+            raise ValueError(f"Review local Pingora patch for {name}")
+        path = f"licenses/{name}-{package['version']}/LICENSE"
+        files[path] = checked_bytes(folder / "LICENSE")
+        yield dict(ecosystem="cargo", name=name, version=package["version"],
+                   license=package["license"], notices=[path], modified=True)
+
+
 def collect():
     files = {p: checked_bytes(ROOT / p) for p in
              ("LICENSE", "NOTICE", "TRADEMARKS.md", "THIRD_PARTY.md", "licenses/MPL-2.0.txt")}
@@ -109,6 +130,7 @@ def collect():
                      if p.get("source") == REGISTRY}
     packages = [cargo_notices(p, checksums[p["name"], p["version"]], files)
                 for p in cargo["packages"] if p["source"]]
+    packages.extend(local_pingora_notices(cargo, files))
     packages.extend(npm_notices(ROOT / "ui", files))
     files["dependencies.json"] = json.dumps(packages, sort_keys=True, indent=2).encode()
     rust = Path(subprocess.check_output(["rustc", "--print", "sysroot"], text=True).strip()) / "share/doc/rust"

@@ -14,3 +14,10 @@ Keep package names and versions visible to dependency review. Review both
 components for upstream security changes whenever updating Pingora, refresh
 the checksums and preserve the license files. Use the workspace tests and
 the release inventory checks before shipping any update.
+
+Local changes add a prevalidated header insertion API, clone HTTP parts
+directly and store single idle connections inline. The transport's idle
+monitoring and socket checks still come from the locked pingora-core.
+The manifests disable publishing and omit upstream benchmarks. Each
+library's unit tests run as part of the workspace. The notice generator
+checks that pingora-core resolves both patches at the expected paths.

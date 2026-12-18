@@ -1089,18 +1089,23 @@ impl ProxyHttp for Hub {
         };
         let [id, address, public_host, forwarded] =
             identity_headers(ctx.request_id.as_str(), client, host, forwarded)?;
-        upstream.insert_header("x-request-id", id)?;
-        upstream.insert_header("x-forwarded-for", address.clone())?;
-        upstream.insert_header("x-real-ip", address)?;
-        match scheme {
-            "http" => upstream.insert_header("x-forwarded-proto", http::HeaderValue::from_static("http"))?,
-            "https" => upstream.insert_header("x-forwarded-proto", http::HeaderValue::from_static("https"))?,
-            other => upstream.insert_header("x-forwarded-proto", other)?,
-        }
-        upstream.insert_header("x-forwarded-host", public_host)?;
+        use pingora::http::StaticName;
+        let proto = match scheme {
+            "http" => http::HeaderValue::from_static("http"),
+            "https" => http::HeaderValue::from_static("https"),
+            other => http::HeaderValue::from_str(other)
+                .map_err(|_| Error::explain(ErrorType::HTTPStatus(400), "invalid forwarding scheme"))?,
+        };
         let via = stamp_via(&upstream.headers);
-        upstream.insert_header("via", via)?;
-        upstream.insert_header("forwarded", forwarded)?;
+        upstream.insert_static_fields([
+            (const { StaticName::new("x-request-id") }, id),
+            (const { StaticName::new("x-forwarded-for") }, address.clone()),
+            (const { StaticName::new("x-real-ip") }, address),
+            (const { StaticName::new("x-forwarded-proto") }, proto),
+            (const { StaticName::new("x-forwarded-host") }, public_host),
+            (const { StaticName::new("via") }, via),
+            (const { StaticName::new("forwarded") }, forwarded),
+        ])?;
         if let Some(ssl) = session.as_downstream().digest().and_then(|item| item.ssl_digest.as_ref()) {
             if !ssl.cert_digest.is_empty() {
                 let mut hex = [0u8; 64];
