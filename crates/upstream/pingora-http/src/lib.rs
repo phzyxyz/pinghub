@@ -1199,7 +1199,8 @@ mod tests {
             if response.has_case() {
                 assert_eq!(wire, b"server: new\r\nConnection: close\r\n");
             } else {
-                assert_eq!(wire, b"server: new\r\nconnection: close\r\n");
+                // Without a case map, the serializer titles known names.
+                assert_eq!(wire, b"Server: new\r\nConnection: close\r\n");
             }
         }
     }
