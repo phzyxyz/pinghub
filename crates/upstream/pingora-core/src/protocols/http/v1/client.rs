@@ -60,6 +60,7 @@ pub struct HttpSession {
     body_recv: usize,
     // Tracks whether upgrade handshake was successfully completed
     upgraded: bool,
+    upgrade_timer: UpgradeTimer,
     // Tracks whether downstream request body started sending upgraded bytes
     received_upgrade_req_body: bool,
     // Tracks whether the response read was ever close-delimited
@@ -98,6 +99,7 @@ impl HttpSession {
             bytes_sent: 0,
             body_recv: 0,
             upgraded: false,
+            upgrade_timer: UpgradeTimer::default(),
             received_upgrade_req_body: false,
             close_delimited_resp: false,
             allow_h1_response_invalid_content_length: false,
@@ -502,6 +504,12 @@ impl HttpSession {
             return Ok(Some(body.get(&self.buf)));
         }
         let result = match self.read_timeout {
+            Some(t) if self.upgraded => {
+                self.init_body_reader();
+                self.upgrade_timer
+                    .read(t, self.body_reader.read_body(&mut self.underlying_stream))
+                    .await
+            }
             Some(t) => match timeout(t, self.do_read_body()).await {
                 Ok(res) => res,
                 Err(_) => Error::e_explain(ReadTimedout, format!("reading body, timeout: {t:?}")),

@@ -24,6 +24,55 @@ use std::time::Duration;
 use super::body::BodyWriter;
 use crate::utils::KVRef;
 
+// Pinghub: an upgraded stream may switch between reads and writes many
+// times per second. Keep the timer allocation with the stream, but keep the
+// deadline with the individual read, just as for an ordinary timeout.
+#[derive(Default)]
+pub(super) struct UpgradeTimer(Option<std::pin::Pin<Box<tokio::time::Sleep>>>);
+
+impl UpgradeTimer {
+    pub(super) async fn read<T>(
+        &mut self,
+        duration: Duration,
+        read: impl std::future::Future<Output = Result<T>>,
+    ) -> Result<T> {
+        use std::future::{poll_fn, Future};
+        use std::task::{ready, Poll};
+        use tokio::time::{sleep_until, Instant};
+
+        tokio::pin!(read);
+        let mut deadline = None;
+        poll_fn(|cx| {
+            // Match the normal read-first behaviour, including immediate EOF.
+            if let Poll::Ready(result) = read.as_mut().poll(cx) {
+                return Poll::Ready(result);
+            }
+            let due = *deadline.get_or_insert_with(|| {
+                let now = Instant::now();
+                now.checked_add(duration).unwrap_or(now)
+            });
+            let sleep = self.0.get_or_insert_with(|| Box::pin(sleep_until(due)));
+            // Shorter timeouts must take effect immediately. An existing
+            // earlier wake can be shared until it fires, even after select!
+            // cancelled the previous read. A wake never extends this deadline.
+            if sleep.deadline() > due {
+                sleep.as_mut().reset(due);
+            }
+            loop {
+                ready!(sleep.as_mut().poll(cx));
+                if sleep.deadline() >= due || Instant::now() >= due {
+                    return Poll::Ready(Error::e_explain(
+                        ReadTimedout,
+                        format!("reading body, timeout: {duration:?}"),
+                    ));
+                }
+                sleep.as_mut().reset(due);
+            }
+        })
+        .await
+    }
+}
+
 pub(super) const MAX_HEADERS: usize = 256;
 
 pub(super) const INIT_HEADER_BUF_SIZE: usize = 4096;

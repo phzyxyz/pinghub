@@ -114,6 +114,7 @@ pub struct HttpSession {
     /// Whether this session is an upgraded session. This flag is calculated when sending the
     /// response header to the client.
     upgraded: bool,
+    upgrade_timer: UpgradeTimer,
     /// Digest to track underlying connection metrics
     digest: Box<Digest>,
     /// Minimum send rate to the client
@@ -193,6 +194,7 @@ impl HttpSession {
             body_bytes_read: 0,
             retry_buffer: None,
             upgraded: false,
+            upgrade_timer: UpgradeTimer::default(),
             digest,
             min_send_rate: None,
             ignore_info_resp: false,
@@ -617,6 +619,12 @@ impl HttpSession {
     /// Read the body into the internal buffer
     async fn read_body(&mut self) -> Result<Option<BufRef>> {
         match self.read_timeout {
+            Some(t) if self.upgraded => {
+                self.init_body_reader();
+                self.upgrade_timer
+                    .read(t, self.body_reader.read_body(&mut self.underlying_stream))
+                    .await
+            }
             Some(t) => match timeout(t, self.do_read_body()).await {
                 Ok(res) => res,
                 Err(_) => Error::e_explain(ReadTimedout, format!("reading body, timeout: {t:?}")),
@@ -890,6 +898,9 @@ impl HttpSession {
                     // a peer discards any further data received.
                     // https://www.rfc-editor.org/rfc/rfc6455#section-1.4
                     self.upgraded = true;
+                    // A 101 commits this stream to the current origin. Never
+                    // retain tunnel bytes as a retryable HTTP request body.
+                    self.retry_buffer = None;
                     // Now that the upgrade was successful, we need to change
                     // how we interpret the rest of the body as pass-through.
                     if self.body_reader.need_init() {
@@ -1165,13 +1176,15 @@ impl HttpSession {
     }
 
     pub fn retry_buffer_truncated(&self) -> bool {
-        self.retry_buffer
-            .as_ref()
-            .map_or_else(|| false, |r| r.is_truncated())
+        self.upgraded
+            || self
+                .retry_buffer
+                .as_ref()
+                .map_or_else(|| false, |r| r.is_truncated())
     }
 
     pub fn enable_retry_buffering(&mut self) {
-        if self.retry_buffer.is_none() {
+        if !self.upgraded && self.retry_buffer.is_none() {
             self.retry_buffer = Some(FixedBuffer::new(BODY_BUF_LIMIT))
         }
     }

@@ -1313,6 +1313,55 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn upgraded_reads_cancel_rearm_and_never_replay() {
+        use pingora_error::ErrorType::ReadTimedout;
+        let (mut downstream, mut peer) = request(
+            "GET / HTTP/1.1\r\nHost: example.com\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n",
+        ).await;
+        downstream.enable_retry_buffering();
+        let (io, mut origin) = tokio::io::duplex(4096);
+        let mut upstream = HttpSessionV1::new(Box::new(io));
+        upstream
+            .write_request_header(Box::new(downstream.req_header().clone()))
+            .await
+            .unwrap();
+        origin.write_all(b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n").await.unwrap();
+        upstream.read_response().await.unwrap();
+        downstream
+            .write_response_header(Box::new(upstream.resp_header().unwrap().clone()), false)
+            .await
+            .unwrap();
+        assert!(downstream.was_upgraded() && upstream.was_upgraded());
+
+        upstream.read_timeout = Some(Duration::from_secs(3600));
+        assert!(futures::poll!(Box::pin(upstream.read_body_bytes())).is_pending());
+        upstream.read_timeout = Some(Duration::from_millis(20));
+        let err = time::timeout(Duration::from_secs(2), upstream.read_body_bytes())
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(err.etype(), &ReadTimedout);
+
+        // An earlier cancelled timer cannot expire a new, longer read.
+        downstream.set_read_timeout(Some(Duration::from_millis(5)));
+        assert!(futures::poll!(Box::pin(downstream.read_request_body())).is_pending());
+        downstream.set_read_timeout(Some(Duration::from_secs(2)));
+        let (body, ()) = tokio::join!(downstream.read_request_body(), async {
+            time::sleep(Duration::from_millis(30)).await;
+            peer.write_all(b"after").await.unwrap();
+        });
+        assert_eq!(&body.unwrap().unwrap()[..], b"after");
+        assert!(downstream.retry_buffer_truncated());
+        assert!(downstream.get_retry_buffer().is_none());
+        downstream.set_read_timeout(Some(Duration::from_millis(15)));
+        let err = time::timeout(Duration::from_secs(2), downstream.read_request_body())
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(err.etype(), &ReadTimedout);
+    }
+
+    #[tokio::test]
     async fn h1_header_limits_apply_to_both_sides_of_the_proxy() {
         for count in [256, 257] {
             let fields = "X: v\r\n".repeat(count - 1);
