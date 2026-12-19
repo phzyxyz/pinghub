@@ -269,7 +269,11 @@ impl RequestHeader {
     #[doc(hidden)]
     pub fn clone_for_forwarding(&self, extra: usize) -> Self {
         let n = self.base.headers.len();
-        if extra == 0 || extra > 8 || n > 4 || n != self.base.headers.keys_len() {
+        if extra == 0
+            || extra > 8
+            || n + extra > case_map::SHORT
+            || n != self.base.headers.keys_len()
+        {
             return self.clone();
         }
         let mut copy = Self::new_no_case(Some(n + extra));
@@ -301,9 +305,9 @@ impl RequestHeader {
         fields: [(StaticName, HeaderValue); N],
     ) -> Result<()> {
         let values = &mut self.base.headers;
-        // Tiny H1 requests commonly outgrow both cloned maps in one filter.
-        // Leave large or replacement-heavy maps to the normal growth policy.
-        if values.keys_len() <= 4 && N <= 8 {
+        // Keep typical browser requests within the compact case table.
+        // Larger and replacement-heavy maps retain ordinary growth.
+        if N <= 8 && values.keys_len() + N <= case_map::SHORT {
             values
                 .try_reserve(N)
                 .or_err(InvalidHTTPHeader, "header capacity")?;
@@ -1269,9 +1273,9 @@ mod tests {
 
     #[test]
     fn compact_batch_replaces_in_place_across_the_index_boundary() {
-        for count in [0, 5, 10, 11, 12, 13] {
+        for count in [0, 5, 10, 11, 12, 13, 18, 19, 20, 21] {
             let mut small = RequestHeader::build("GET", b"/", Some(1)).unwrap();
-            let mut indexed = RequestHeader::build("GET", b"/", Some(16)).unwrap();
+            let mut indexed = RequestHeader::build("GET", b"/", Some(32)).unwrap();
             for req in [&mut small, &mut indexed] {
                 for i in 0..count {
                     req.append_header(format!("X-{i}"), "test").unwrap();
@@ -1300,7 +1304,7 @@ mod tests {
     #[test]
     fn compact_response_preserves_duplicate_cookies_and_falls_back_at_threshold() {
         let mut response = ResponseHeader::build(200, Some(1)).unwrap();
-        for i in 0..13 {
+        for i in 0..=case_map::SHORT {
             response.append_header(format!("Key-{i}"), "ok").unwrap();
         }
         assert!(matches!(
@@ -1313,7 +1317,7 @@ mod tests {
         let mut wire = Vec::new();
         response.header_to_h1_wire(&mut wire);
         assert!(wire.ends_with(b"Set-Cookie: a=1\r\nset-COOKIE: b=2\r\n"));
-        assert_eq!(response.case_header_iter().count(), 14);
+        assert_eq!(response.case_header_iter().count(), case_map::SHORT + 2);
     }
 
     #[test]

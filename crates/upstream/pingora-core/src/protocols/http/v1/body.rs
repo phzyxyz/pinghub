@@ -313,6 +313,22 @@ impl BodyReader {
         buf_ref.get(self.body_buf.as_ref().unwrap())
     }
 
+    // Modified for Pinghub. Pass on the last allocation when the payload
+    // fills it. Keep small fragments, framed chunks and excess bytes separate.
+    pub(super) fn owned_chunk(&mut self, range: &BufRef) -> bytes::Bytes {
+        if self.body_complete()
+            && range.0 == 0
+            && range.len() >= 1024
+            && !self.has_bytes_overread()
+            && self.body_buf.as_ref().is_some_and(|buf| {
+                buf.len() == range.len() && buf.capacity() <= range.len().saturating_add(1024)
+            })
+        {
+            return self.body_buf.take().expect("checked body buffer").freeze();
+        }
+        bytes::Bytes::copy_from_slice(self.get_body(range))
+    }
+
     #[allow(dead_code)]
     pub fn get_body_overread(&self) -> Option<&[u8]> {
         self.body_buf_overread.as_deref()
@@ -410,7 +426,12 @@ impl BodyReader {
         // downstream should not discard remaining data if peer sent more, so cap the read at what
         // is left of this body and leave anything past it on the stream
         let read_size = match self.body_state {
-            PS::Partial(_, remaining) if !self.upstream => remaining.min(self.body_buf_size),
+            // A single byte past the advertised upstream boundary still
+            // poisons reuse. Never reserve the peer's unbounded length.
+            PS::Partial(_, remaining) if self.upstream => {
+                remaining.saturating_add(1).min(self.body_buf_size)
+            }
+            PS::Partial(_, remaining) => remaining.min(self.body_buf_size),
             _ => self.body_buf_size,
         };
         if n == 0 {

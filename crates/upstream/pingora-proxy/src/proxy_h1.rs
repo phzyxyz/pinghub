@@ -1239,7 +1239,10 @@ pub(crate) async fn send_body_to1(
         match task {
             HttpTask::Body(data, end) => {
                 body_done = end;
-                if let Some(d) = data {
+                // A final empty DATA frame is an end marker, not a second
+                // body write. finish_body below still validates short writes
+                // and emits the sole chunk terminator for chunked upstreams.
+                if let Some(d) = data.filter(|bytes| !bytes.is_empty()) {
                     let m = client_session.write_body(&d).await;
                     match m {
                         Ok(m) => match m {
@@ -1563,6 +1566,116 @@ mod tests {
             let (mut session, _stream) = request(line).await;
             assert!(!can_relay_serially(&mut session, &req));
         }
+    }
+
+    #[tokio::test]
+    async fn shop_fragmented_fixed_replies_count_bytes_and_poison_overread() {
+        for (suffix, valid) in [(b"".as_slice(), true), (b"extra".as_slice(), false)] {
+            let (io, mut sender) = tokio::io::duplex(32768);
+            let mut client = HttpSessionV1::new(Box::new(io));
+            sender
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 8195\r\n\r\nabc")
+                .await
+                .unwrap();
+            client.read_serial_response_task().await.unwrap();
+            let first = client.read_body_bytes().await.unwrap().unwrap();
+            assert_eq!(&first[..], b"abc");
+            assert_eq!(client.body_bytes_received(), 3);
+            assert!(!client.is_body_done());
+            assert!(client.read_body_bytes().now_or_never().is_none());
+            let mut data = vec![43u8; 8192];
+            data.extend_from_slice(suffix);
+            sender.write_all(&data).await.unwrap();
+            let last = client.read_body_bytes().await.unwrap().unwrap();
+            assert_eq!(&last[..], &data[..8192]);
+            assert!(client.read_body_bytes().await.unwrap().is_none());
+            assert_eq!(client.body_bytes_received(), 8195);
+            client.respect_keepalive();
+            assert_eq!(client.reuse().await.is_some(), valid);
+            assert_eq!(&first[..], b"abc");
+        }
+    }
+
+    #[tokio::test]
+    async fn shop_fixed_prefix_survives_cancel_and_truncated_followup() {
+        for prefix in ["", "short"] {
+            let (io, mut sender) = tokio::io::duplex(4096);
+            let mut client = HttpSessionV1::new(Box::new(io));
+            sender
+                .write_all(
+                    format!("HTTP/1.1 200 OK\r\nContent-Length: 4097\r\n\r\n{prefix}").as_bytes(),
+                )
+                .await
+                .unwrap();
+            client.read_serial_response_task().await.unwrap();
+            if !prefix.is_empty() {
+                assert_eq!(
+                    client.read_body_ref().await.unwrap().unwrap(),
+                    prefix.as_bytes()
+                );
+            }
+            assert!(client.read_body_bytes().now_or_never().is_none());
+            sender.shutdown().await.unwrap();
+            assert!(client.read_body_bytes().await.is_err());
+            assert_eq!(client.body_bytes_received(), prefix.len());
+            client.respect_keepalive();
+            assert!(client.reuse().await.is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn shop_empty_end_is_one_terminator_and_never_completes_short_data() {
+        use tokio::io::AsyncReadExt;
+        for (field, value, valid) in [
+            ("Transfer-Encoding", "chunked", true),
+            ("Content-Length", "3", true),
+            ("Content-Length", "4", false),
+        ] {
+            let (io, mut server) = tokio::io::duplex(4096);
+            let mut client = HttpSessionV1::new(Box::new(io));
+            let mut req = RequestHeader::build("POST", b"/api/v2/cart/items", None).unwrap();
+            req.insert_header("Host", "example.org").unwrap();
+            req.insert_header(field, value).unwrap();
+            client.write_request_header(Box::new(req)).await.unwrap();
+            send_body_to1(
+                &mut client,
+                Some(HttpTask::Body(Some(Bytes::from_static(b"abc")), false)),
+            )
+            .await
+            .unwrap();
+            let end =
+                send_body_to1(&mut client, Some(HttpTask::Body(Some(Bytes::new()), true))).await;
+            assert_eq!(end.is_ok(), valid);
+            assert_eq!(client.body_bytes_sent(), 3);
+            drop(client);
+            let mut wire = String::new();
+            server.read_to_string(&mut wire).await.unwrap();
+            assert_eq!(
+                wire.split_once("\r\n\r\n").unwrap().1,
+                if value == "chunked" {
+                    "3\r\nabc\r\n0\r\n\r\n"
+                } else {
+                    "abc"
+                }
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn shop_upload_keeps_retry_bytes_after_taking_the_last_buffer() {
+        use pingora_core::protocols::http::v1::server::HttpSession as Server;
+        let (io, mut source) = tokio::io::duplex(32768);
+        let mut server = Server::new(Box::new(io));
+        source.write_all(b"PUT /api/v2/account/drafts/1 HTTP/1.1\r\nHost: example.org\r\nContent-Length: 8192\r\n\r\n").await.unwrap();
+        server.read_request().await.unwrap();
+        server.enable_retry_buffering();
+        let data = vec![51; 8192];
+        source.write_all(&data).await.unwrap();
+        let payload = server.read_body_bytes().await.unwrap().unwrap();
+        assert_eq!(payload.as_ref(), data);
+        assert_eq!(server.body_bytes_read(), data.len());
+        assert_eq!(server.get_retry_buffer().unwrap(), payload);
+        assert!(server.read_body_bytes().await.unwrap().is_none());
     }
 
     struct Serial;

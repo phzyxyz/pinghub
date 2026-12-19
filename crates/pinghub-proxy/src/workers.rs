@@ -7,6 +7,8 @@ use std::io;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 
+use nix::sched::{sched_getaffinity, sched_setaffinity, CpuSet};
+use nix::unistd::{sysconf, Pid, SysconfVar};
 use pingora::apps::{HttpServerApp, HttpServerOptions, ReusedHttpStream};
 use pingora::protocols::http::{v2::server::H2Options, ServerSession};
 use pingora::proxy::HttpProxy;
@@ -134,14 +136,51 @@ struct Reactor {
     _stop: oneshot::Sender<()>,
 }
 
+// Preserve the scheduler's default on unrestricted machines and quota-only
+// containers. When the service already has a restricted CPU set with one CPU
+// per reactor, give each reactor a distinct member of that set. Never widen
+// affinity or change process priority. Startup is the only placement point.
+fn worker_cpu(mask: &CpuSet, online: usize, count: usize, index: usize) -> Option<usize> {
+    if count < 2 || online <= count || index >= count {
+        return None;
+    }
+    let mut seen = 0;
+    let mut selected = None;
+    for cpu in 0..CpuSet::count() {
+        if mask.is_set(cpu).ok()? {
+            if seen == index {
+                selected = Some(cpu);
+            }
+            seen += 1;
+            if seen > count {
+                return None;
+            }
+        }
+    }
+    selected.filter(|_| seen == count)
+}
+
+fn place_reactor(index: usize, count: usize) -> Option<()> {
+    let current = Pid::from_raw(0);
+    let online = usize::try_from(sysconf(SysconfVar::_NPROCESSORS_ONLN).ok()??).ok()?;
+    let allowed = sched_getaffinity(current).ok()?;
+    let cpu = worker_cpu(&allowed, online, count, index)?;
+    let mut target = CpuSet::new();
+    target.set(cpu).ok()?;
+    sched_setaffinity(current, &target).ok()
+}
+
 impl Reactor {
-    async fn start(group: u64) -> io::Result<Self> {
+    async fn start(index: usize, count: usize) -> io::Result<Self> {
+        let group = index as u64 + 1;
         let service = Handle::current();
         let (ready, receive) = oneshot::channel();
         let (stop, stopped) = oneshot::channel();
         std::thread::Builder::new()
             .name(format!("http-io-{group}"))
             .spawn(move || {
+                // A system that disallows affinity changes keeps normal scheduling.
+                let _ = place_reactor(index, count);
                 let rt = match Builder::new_current_thread()
                     .enable_all()
                     .max_blocking_threads(1)
@@ -215,7 +254,7 @@ impl Workers {
         let reactor = slot
             .reactor
             .get_or_init(|| async {
-                match Reactor::start(index as u64 + 1).await {
+                match Reactor::start(index, self.0.len()).await {
                     Ok(reactor) => Some(reactor),
                     Err(error) => {
                         tracing::warn!(%error, "HTTP worker unavailable, using service runtime");
@@ -257,6 +296,20 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
     use tokio::time::{timeout, Duration};
+
+    #[test]
+    fn restricted_worker_placement_never_widens_or_overbooks_a_mask() {
+        let mut mask = CpuSet::new();
+        for cpu in [1, 3, 5, 7] {
+            mask.set(cpu).unwrap();
+        }
+        for (index, cpu) in [1, 3, 5, 7].into_iter().enumerate() {
+            assert_eq!(worker_cpu(&mask, 8, 4, index), Some(cpu));
+        }
+        for (online, count, index) in [(8, 2, 0), (8, 6, 0), (8, 4, 4), (4, 4, 1), (8, 1, 0)] {
+            assert_eq!(worker_cpu(&mask, online, count, index), None);
+        }
+    }
 
     #[test]
     fn only_plain_unidentified_h1_uses_worker_groups() {

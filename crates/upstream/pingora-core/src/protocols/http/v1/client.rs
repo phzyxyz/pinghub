@@ -485,21 +485,25 @@ impl HttpSession {
             .await
     }
 
-    // Only a validated, nonempty, fixed-length response can reach this
-    // state with no body buffer. Do not consume informational headers,
-    // partial bodies, protocol switches, or bytes beyond the exact end.
-    fn has_complete_preread(&self) -> bool {
-        matches!(self.body_reader.body_state, ParseState::Partial(0, len)
-            if len != 0 && self.body_reader.body_buf.is_none()
-                && self.preread_body.as_ref().is_some_and(|b| b.len() == len))
+    // Modified for Pinghub. A fixed-length prefix still belongs to the
+    // header allocation until first consumption. Only this state has no
+    // body buffer. Overreads use the normal reader and disallow reuse.
+    fn fixed_prefix(&self) -> Option<(usize, usize)> {
+        let ParseState::Partial(0, remaining) = self.body_reader.body_state else {
+            return None;
+        };
+        let len = self.preread_body.as_ref()?.len();
+        (len != 0 && len <= remaining && self.body_reader.body_buf.is_none())
+            .then_some((len, remaining))
     }
 
-    fn take_complete_preread(&mut self) -> Option<BufRef> {
-        if !self.has_complete_preread() {
-            return None;
-        }
-        let len = self.preread_body.as_ref()?.len();
-        self.body_reader.body_state = ParseState::Complete(len);
+    fn take_fixed_prefix(&mut self) -> Option<BufRef> {
+        let (len, remaining) = self.fixed_prefix()?;
+        self.body_reader.body_state = if len == remaining {
+            ParseState::Complete(len)
+        } else {
+            ParseState::Partial(len, remaining - len)
+        };
         self.body_recv = self.body_recv.saturating_add(len);
         self.preread_body.take()
     }
@@ -508,9 +512,14 @@ impl HttpSession {
     /// Return `Ok(Some(ref)) after a successful read.
     /// Return `Ok(None)` if there is no more body to read.
     pub async fn read_body_ref(&mut self) -> Result<Option<&[u8]>> {
-        if let Some(body) = self.take_complete_preread() {
+        if let Some(body) = self.take_fixed_prefix() {
             return Ok(Some(body.get(&self.buf)));
         }
+        let chunk = self.read_body_chunk().await?;
+        Ok(chunk.map(|chunk| self.body_reader.get_body(&chunk)))
+    }
+
+    async fn read_body_chunk(&mut self) -> Result<Option<BufRef>> {
         let result = match self.read_timeout {
             Some(t) if self.upgraded => {
                 self.init_body_reader();
@@ -525,18 +534,15 @@ impl HttpSession {
             None => self.do_read_body().await,
         };
 
-        result.map(|maybe_body| {
-            maybe_body.map(|body_ref| {
-                let slice = self.body_reader.get_body(&body_ref);
-                self.body_recv = self.body_recv.saturating_add(slice.len());
-                slice
-            })
-        })
+        if let Ok(Some(chunk)) = &result {
+            self.body_recv = self.body_recv.saturating_add(chunk.len());
+        }
+        result
     }
 
     /// Similar to [`Self::read_body_ref`] but return `Bytes` instead of a slice reference.
     pub async fn read_body_bytes(&mut self) -> Result<Option<Bytes>> {
-        if let Some(body) = self.take_complete_preread() {
+        if let Some(body) = self.take_fixed_prefix() {
             // A filter can retain the result. Avoid pinning a large header
             // allocation behind a small payload.
             return Ok(Some(if self.buf.len() <= INIT_HEADER_BUF_SIZE {
@@ -545,8 +551,8 @@ impl HttpSession {
                 Bytes::copy_from_slice(body.get(&self.buf))
             }));
         }
-        let read = self.read_body_ref().await?;
-        Ok(read.map(Bytes::copy_from_slice))
+        let chunk = self.read_body_chunk().await?;
+        Ok(chunk.map(|chunk| self.body_reader.owned_chunk(&chunk)))
     }
 
     /// Upstream response body bytes received (payload only; excludes headers/framing).
@@ -766,9 +772,9 @@ impl HttpSession {
                 // if chunked encoding, content-length should be ignored
                 self.body_reader.init_chunked(preread_body);
             } else if let Some(cl) = self.get_content_length().unwrap_or(None) {
-                if cl != 0 && cl == preread_body.len() {
-                    // Keep the framing state incomplete until the caller actually
-                    // consumes the payload. No socket read or scratch buffer needed.
+                if cl != 0 && preread_body.len() <= cl {
+                    // Delay allocating the scratch buffer until we need socket I/O.
+                    // The first read can borrow a prefix, or the entire payload.
                     self.body_reader.body_state = ParseState::Partial(0, cl);
                 } else {
                     // Includes overread. The ordinary reader tracks excess bytes
@@ -895,7 +901,10 @@ impl HttpSession {
                     .get_status()
                     .is_some_and(|status| !status.is_informational())
                 && !self.body_reader.has_bytes_overread()
-                && (self.body_reader.body_complete() || self.has_complete_preread())
+                && (self.body_reader.body_complete()
+                    || self
+                        .fixed_prefix()
+                        .is_some_and(|(n, remaining)| n == remaining))
             {
                 // Parsing and framing are complete. Evaluate the untouched
                 // request and response before any downstream rewrites.

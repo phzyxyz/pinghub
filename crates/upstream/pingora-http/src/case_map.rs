@@ -17,7 +17,10 @@
 use super::{CaseHeaderName, HMap, HeaderName};
 use http::header::{AsHeaderName, MaxSizeReached};
 
-const SHORT: usize = 12;
+// A browser request plus seven forwarding fields fits in this bound.
+// Capacity is still based on the observed field count, never preallocated
+// at the upper limit. Repeated keys promote regardless of count.
+pub(super) const SHORT: usize = 20;
 
 #[derive(Clone, Debug)]
 pub(super) enum CaseMap {

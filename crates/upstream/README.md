@@ -88,3 +88,14 @@ After a confirmed upgrade the per-direction read window starts at 4 KiB
 and grows on full reads up to the original limit. The joined HTTP/1 pipe
 rechecks only notified readers on its optional second turn. Real executor
 wakes always poll both unfinished halves.
+
+HTTP/1 fixed-length prefixes may share the validated response buffer.
+Remaining reads are capped at the normal window and allow one extra
+upstream byte to detect overreads. Final buffers can transfer ownership
+when their capacity closely matches their contents. Extra bytes, retry
+state, short-body errors and filter decisions remain independent. An
+empty end marker finishes framing without writing a second empty chunk.
+
+The compact case table now accommodates up to 20 unique field names,
+including typical browser headers plus forwarding metadata. Duplicate
+appends still promote to the indexed representation.

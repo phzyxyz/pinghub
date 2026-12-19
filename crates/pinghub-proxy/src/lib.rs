@@ -1623,7 +1623,7 @@ impl ProxyHttp for Hub {
         // for another upstream read or hold back a streaming response.
         #[cfg(any(target_os = "linux", windows))]
         if _end_of_stream && ctx.lane == Lane::Http && !ctx.websocket
-            && ctx.sized_out && (1..=1024).contains(&ctx.bytes_out)
+            && ctx.sized_out && (1..=65536).contains(&ctx.bytes_out)
             && body.as_ref().is_some_and(|b| b.len() as u64 == ctx.bytes_out)
             && _session.as_downstream().response_written().is_none()
             && _session.as_downstream_mut().is_body_done()
@@ -2768,35 +2768,35 @@ fn scan_request<'a>(header: &'a pingora::http::RequestHeader, byte_limit: usize)
     for (name, value) in header.headers.iter() {
         scan.count += 1;
         scan.bytes = scan.bytes.saturating_add(name.as_str().len() + value.len());
-        let name = name.as_str();
-        if name.eq_ignore_ascii_case("content-length") {
-            scan.lengths = scan.lengths.saturating_add(1);
-            if scan.lengths == 1 {
-                scan.length = value.to_str().ok().and_then(|text| text.parse().ok());
+        // HeaderMap already normalized field names. Only inspect text for
+        // fields we consume. Every field counts toward both limits above.
+        match name.as_str() {
+            "content-length" => {
+                scan.lengths = scan.lengths.saturating_add(1);
+                if scan.lengths == 1 {
+                    scan.length = value.to_str().ok().and_then(|text| text.parse().ok());
+                }
             }
-        } else if name.eq_ignore_ascii_case("transfer-encoding") {
-            scan.transfer = true;
-        } else if let Ok(text) = value.to_str() {
-            if scan.host.is_none() && name.eq_ignore_ascii_case("host") {
-                scan.host = Some(text);
-            } else if !saw_upgrade && name.eq_ignore_ascii_case("upgrade") {
-                saw_upgrade = true;
-                scan.websocket = text.eq_ignore_ascii_case("websocket");
-            } else if scan.request_id.is_none() && name.eq_ignore_ascii_case("x-request-id") {
-                scan.request_id = Some(text);
-            } else if scan.traceparent.is_none() && name.eq_ignore_ascii_case("traceparent") {
-                scan.traceparent = Some(text);
-            } else if scan.forwarded_for.is_none() && name.eq_ignore_ascii_case("x-forwarded-for") {
-                scan.forwarded_for = Some(text);
-            } else if scan.content_type.is_none() && name.eq_ignore_ascii_case("content-type") {
-                scan.content_type = Some(text);
-            } else if scan.accept.is_none() && name.eq_ignore_ascii_case("accept") {
-                scan.accept = Some(text);
-            } else if name.eq_ignore_ascii_case("last-event-id") {
-                scan.last_event = true;
-            } else if name.eq_ignore_ascii_case("via") {
-                scan.via += text.split(',').filter(|part| !part.trim().is_empty()).count();
+            "transfer-encoding" => scan.transfer = true,
+            "host" if scan.host.is_none() => scan.host = value.to_str().ok(),
+            "upgrade" if !saw_upgrade => {
+                if let Ok(text) = value.to_str() {
+                    saw_upgrade = true;
+                    scan.websocket = text.eq_ignore_ascii_case("websocket");
+                }
             }
+            "x-request-id" if scan.request_id.is_none() => scan.request_id = value.to_str().ok(),
+            "traceparent" if scan.traceparent.is_none() => scan.traceparent = value.to_str().ok(),
+            "x-forwarded-for" if scan.forwarded_for.is_none() => scan.forwarded_for = value.to_str().ok(),
+            "content-type" if scan.content_type.is_none() => scan.content_type = value.to_str().ok(),
+            "accept" if scan.accept.is_none() => scan.accept = value.to_str().ok(),
+            "last-event-id" => scan.last_event |= value.to_str().is_ok(),
+            "via" => {
+                if let Ok(text) = value.to_str() {
+                    scan.via += text.split(',').filter(|part| !part.trim().is_empty()).count();
+                }
+            }
+            _ => {}
         }
         if scan.bytes > byte_limit || scan.count > HEADER_COUNT {
             break;
@@ -3039,20 +3039,20 @@ fn scan_response(header: &pingora::http::ResponseHeader, byte_limit: usize) -> R
         scan.count += 1;
         scan.bytes = scan.bytes.saturating_add(name.as_str().len() + value.len());
         let name = name.as_str();
-        if name.eq_ignore_ascii_case("content-length") {
+        if name == "content-length" {
             scan.lengths = scan.lengths.saturating_add(1);
             if scan.lengths == 1 {
                 scan.length = value.to_str().ok().and_then(|text| text.parse().ok());
             } else {
                 scan.length = None;
             }
-        } else if name.eq_ignore_ascii_case("transfer-encoding") {
+        } else if name == "transfer-encoding" {
             scan.transfer = true;
-        } else if name.eq_ignore_ascii_case("content-encoding") {
+        } else if name == "content-encoding" {
             scan.encoding = true;
-        } else if name.eq_ignore_ascii_case("set-cookie") {
+        } else if name == "set-cookie" {
             scan.set_cookie = true;
-        } else if scan.content_type_state == 0 && name.eq_ignore_ascii_case("content-type") {
+        } else if scan.content_type_state == 0 && name == "content-type" {
             if let Ok(text) = value.to_str() {
                 if text.len() <= scan.content_type.len() {
                     scan.content_type[..text.len()].copy_from_slice(text.as_bytes());
@@ -4254,6 +4254,25 @@ mod header_tests {
         assert!(!scan.smuggled());
         assert_eq!(scan.via, 2);
         assert_eq!(super::lane_from_parts(false, "", scan.accept.unwrap_or(""), false), super::Lane::Sse);
+    }
+
+    #[test]
+    fn shop_browser_fields_keep_framing_limits_and_the_first_valid_value() {
+        let mut req = pingora::http::RequestHeader::build("GET", b"/api/v2/orders", None).unwrap();
+        let opaque = http::HeaderValue::from_bytes(&[0x80]).unwrap();
+        req.append_header("X-Request-ID", opaque.clone()).unwrap();
+        req.append_header("X-Request-ID", "first").unwrap();
+        req.append_header("X-Request-ID", "second").unwrap();
+        req.append_header("Cookie", opaque).unwrap();
+        req.append_header("Content-Length", "12").unwrap();
+        req.append_header("Transfer-Encoding", "chunked").unwrap();
+        let scan = super::scan_request(&req, 4096);
+        assert_eq!(scan.count, 6);
+        assert_eq!(scan.request_id, Some("first"));
+        assert!(scan.smuggled());
+        let wire_size: usize = req.headers.iter().map(|(k, v)| k.as_str().len() + v.len()).sum();
+        assert_eq!(scan.bytes, wire_size);
+        assert!(super::scan_request(&req, wire_size - 1).bytes > wire_size - 1);
     }
 
     #[test]

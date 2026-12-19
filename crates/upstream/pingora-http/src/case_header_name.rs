@@ -49,6 +49,16 @@ impl CaseHeaderName {
             CONTENT_TYPE => b"Content-Type", CONTENT_TYPE => b"content-type",
             DATE => b"Date", DATE => b"date",
             SERVER => b"Server", SERVER => b"server",
+            ACCEPT_LANGUAGE => b"Accept-Language", ACCEPT_LANGUAGE => b"accept-language",
+            AUTHORIZATION => b"Authorization", AUTHORIZATION => b"authorization",
+            COOKIE => b"Cookie", COOKIE => b"cookie",
+            REFERER => b"Referer", REFERER => b"referer",
+            CACHE_CONTROL => b"Cache-Control", CACHE_CONTROL => b"cache-control",
+            VARY => b"Vary", VARY => b"vary",
+            ETAG => b"ETag", ETAG => b"etag",
+            IF_NONE_MATCH => b"If-None-Match", IF_NONE_MATCH => b"if-none-match",
+            RANGE => b"Range", RANGE => b"range",
+            CONTENT_RANGE => b"Content-Range", CONTENT_RANGE => b"content-range",
         }
     }
 
