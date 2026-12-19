@@ -3415,10 +3415,20 @@ http:
         let reply = b"HTTP/1.1 200 Connection Established\r\n\r\n\x00\xff\r\n";
         tokio::time::timeout(Duration::from_secs(2), socket.read_exact(&mut buf[..reply.len()])).await.unwrap().unwrap();
         assert_eq!(&buf[..reply.len()], reply);
-        let (counts, rows) = metrics.connections();
-        assert_eq!(counts.connect, 1);
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].lane, "connect");
+        // MeteredStream increments the counter after the OS accepts a write.
+        // The loopback reader on another worker can wake up in that interval.
+        let rows = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let (counts, rows) = metrics.connections();
+                assert_eq!(counts.connect, 1);
+                assert_eq!(rows.len(), 1);
+                assert_eq!(rows[0].lane, "connect");
+                if rows[0].bytes_out >= 4 {
+                    break rows;
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        }).await.expect("CONNECT echo counted while the tunnel is open");
         assert_eq!((rows[0].bytes_in, rows[0].bytes_out), (4, 4));
         socket.shutdown().await.unwrap();
         tokio::time::timeout(Duration::from_secs(2), async {
