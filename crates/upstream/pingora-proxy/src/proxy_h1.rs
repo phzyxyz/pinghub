@@ -27,6 +27,26 @@ use pingora_core::protocols::http::{
     v1::common::is_upgrade_req as is_h1_upgrade_req,
 };
 
+// Modified for Pinghub. Tokio counts I/O operations, so a hot socket
+// moving large bodies may otherwise monopolize its reactor for megabytes.
+// Give other ready sockets a turn after one body window. No timer, extra
+// task or yielding on the final chunk, small messages or upgraded data.
+#[derive(Default)]
+struct BulkTurn(usize);
+
+impl BulkTurn {
+    const WINDOW: usize = 64 * 1024;
+
+    #[inline]
+    fn due(&mut self, total: usize) -> bool {
+        if total.saturating_sub(self.0) < Self::WINDOW {
+            return false;
+        }
+        self.0 = total;
+        true
+    }
+}
+
 // Check both sides of the request filters. A method rewrite or removal of
 // framing headers must never turn an upload or a tunnel into a serial exchange.
 fn simple_request(req: &RequestHeader) -> bool {
@@ -193,6 +213,7 @@ where
         let mut cache = ServeFromCache::new();
         let mut range = RangeBodyFilter::new();
         let mut state = ResponseStateMachine::new();
+        let mut download = BulkTurn::default();
         loop {
             // Keep the normal close/reset and pipelining checks while the
             // upstream is pending. Neither branch reads through a raw socket.
@@ -230,6 +251,9 @@ where
             // recycle a connection unless its own parser reached a clean end.
             if done == Some(true) || end {
                 return Ok((session.as_mut().finish_body().await.is_ok(), reusable));
+            }
+            if download.due(client.body_bytes_received()) {
+                tokio::task::yield_now().await;
             }
         }
     }
@@ -384,6 +408,7 @@ where
         let mut send_error = None;
         let mut upgraded = false;
 
+        let mut upload = BulkTurn::default();
         /* duplex mode, wait for either to complete */
         while !request_done || !response_done {
             tokio::select! {
@@ -449,6 +474,11 @@ where
                     match send_body_to1(client_session, body).await {
                         Ok(send_done) => {
                             request_done = send_done;
+                            if !request_done && !client_session.was_upgraded()
+                                && upload.due(client_session.body_bytes_sent())
+                            {
+                                tokio::task::yield_now().await;
+                            }
                             // An upgraded request is terminated when either side is done
                             if request_done && client_session.was_upgraded() {
                                 response_done = true;
@@ -1329,6 +1359,64 @@ mod tests {
         let mut session = Session::new_h1(Box::new(server) as pingora_core::protocols::Stream);
         assert!(session.read_request().await.unwrap());
         (session, client)
+    }
+
+    #[test]
+    fn bulk_turns_count_only_fresh_progress() {
+        let mut turn = BulkTurn::default();
+        assert!(!turn.due(0));
+        assert!(!turn.due(65535));
+        assert!(turn.due(65537));
+        assert!(!turn.due(65537));
+        assert!(!turn.due(131072));
+        assert!(turn.due(131073));
+        assert!(turn.due(usize::MAX));
+        assert!(!turn.due(usize::MAX));
+    }
+
+    #[tokio::test]
+    async fn request_scratch_does_not_leak_into_fragmented_responses() {
+        use tokio::io::AsyncReadExt;
+        for n in [8, 512, 4096, 8192] {
+            let (io, mut origin) = tokio::io::duplex(16384);
+            let mut upstream = HttpSessionV1::new(Box::new(io));
+            let mut req = RequestHeader::build("GET", b"/orders", None).unwrap();
+            let credential = "q".repeat(n);
+            req.insert_header("Authorization", credential.as_str())
+                .unwrap();
+            let size = upstream.write_request_header(Box::new(req)).await.unwrap();
+            let mut got = vec![0; size];
+            origin.read_exact(&mut got).await.unwrap();
+            assert!(got.ends_with(b"\r\n\r\n"));
+            assert!(std::str::from_utf8(&got).unwrap().contains(&credential));
+            origin
+                .write_all(b"HTTP/1.1 103 Early Hints\r\n\r\nHTTP/1.1 200")
+                .await
+                .unwrap();
+            assert!(matches!(
+                upstream.read_response_task().await.unwrap(),
+                HttpTask::Header(_, false)
+            ));
+            assert!(upstream.read_response_task().now_or_never().is_none());
+            origin
+                .write_all(b" OK\r\nContent-Length: 3\r\n\r\nabc")
+                .await
+                .unwrap();
+            let HttpTask::Header(header, false) = upstream.read_response_task().await.unwrap()
+            else {
+                panic!("expected final header");
+            };
+            assert_eq!(header.status, 200);
+            assert_eq!(
+                upstream.get_headers_raw_bytes(),
+                b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\n".as_slice()
+            );
+            assert_eq!(
+                upstream.read_body_bytes().await.unwrap().unwrap(),
+                b"abc".as_slice()
+            );
+            assert!(upstream.is_body_done());
+        }
     }
 
     #[tokio::test]

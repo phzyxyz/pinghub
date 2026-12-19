@@ -18,7 +18,7 @@ use bytes::{BufMut, Bytes, BytesMut};
 use http::{header, header::AsHeaderName, HeaderValue, StatusCode, Version};
 use log::{debug, trace};
 use pingora_error::{Error, ErrorType::*, OrErr, Result, RetryType};
-use pingora_http::{HMap, IntoCaseHeaderName, RequestHeader, ResponseHeader};
+use pingora_http::{HMap, RequestHeader, ResponseHeader};
 use pingora_timeout::timeout;
 use std::io::ErrorKind;
 use std::str;
@@ -130,7 +130,9 @@ impl HttpSession {
         // init body writer
         self.init_req_body_writer(&req);
 
-        let to_wire = http_req_header_to_wire(&req).ok_or_else(|| {
+        // Use one session-local allocation for the serialized request
+        // and the first upstream read. No pool or cross-request storage.
+        let mut to_wire = encode_request(&req, INIT_HEADER_BUF_SIZE).ok_or_else(|| {
             Error::explain(
                 InvalidHTTPHeader,
                 "request-line contains forbidden delimiter bytes or unsupported HTTP version",
@@ -160,7 +162,16 @@ impl HttpSession {
 
         // write was successful
         self.request_written = Some(req);
-        Ok(to_wire.len())
+        let written = to_wire.len();
+        // Never inherit a large header allocation, clobber preread data,
+        // or store a partially written header on cancellation or failure.
+        if to_wire.capacity() == INIT_HEADER_BUF_SIZE
+            && self.response_header_read_buf.capacity() == 0
+        {
+            to_wire.clear();
+            self.response_header_read_buf = to_wire;
+        }
+        Ok(written)
     }
 
     async fn do_write_body(&mut self, buf: &[u8]) -> Result<Option<usize>> {
@@ -296,9 +307,10 @@ impl HttpSession {
 
                         let mut response_header = match ResponseHeader::build(
                             resp.code.unwrap(),
-                            // Account for the outgoing identity, date and
-                            // connection fields without growing both small maps.
-                            Some(resp.headers.len().max(8)),
+                            // Common identity and connection fields used to
+                            // grow the 8-slot spelling vector to 16. Ten slots
+                            // fit in the same value-map bucket as eight.
+                            Some(resp.headers.len().max(10)),
                         ) {
                             Ok(header) => Box::new(header),
                             Err(e) => return self.fail_response_header_read(e),
@@ -320,12 +332,10 @@ impl HttpSession {
                         let buf = std::mem::take(&mut self.response_header_read_buf).freeze();
 
                         for header in &header_refs {
-                            let header_name = header.get_name_bytes(&buf);
-                            let header_name = header_name.into_case_header_name();
                             let value_bytes = header.get_value_bytes(&buf);
                             let header_value = pingora_http::header_value_from_raw(value_bytes);
                             if let Err(e) = response_header
-                                .append_header(header_name, header_value)
+                                .append_h1_field(&buf, header.name_range(), header_value)
                                 .or_err(InvalidHTTPHeader, "while parsing request header")
                             {
                                 return self.fail_response_header_read(e);
@@ -1026,7 +1036,12 @@ pub(crate) fn request_target_has_forbidden_byte(path: &[u8]) -> bool {
 // TODO: change it to to_buf
 #[inline]
 pub fn http_req_header_to_wire(req: &RequestHeader) -> Option<BytesMut> {
-    let mut buf = BytesMut::with_capacity(512);
+    encode_request(req, 512)
+}
+
+#[inline]
+fn encode_request(req: &RequestHeader, capacity: usize) -> Option<BytesMut> {
+    let mut buf = BytesMut::with_capacity(capacity);
 
     // Request-Line
     let method = req.method.as_str().as_bytes();

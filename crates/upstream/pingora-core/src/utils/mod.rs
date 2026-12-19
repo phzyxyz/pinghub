@@ -70,6 +70,12 @@ pub struct KVRef {
 }
 
 impl KVRef {
+    // Modified for Pinghub. Avoid constructing a temporary Bytes for
+    // standard names while the parser already has validated offsets.
+    pub(crate) fn name_range(&self) -> std::ops::Range<usize> {
+        self.name.0..self.name.1
+    }
+
     /// Like [BufRef::get] for the name.
     pub fn get_name<'a>(&self, buf: &'a [u8]) -> &'a [u8] {
         self.name.get(buf)

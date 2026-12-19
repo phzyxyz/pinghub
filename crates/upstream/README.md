@@ -110,3 +110,16 @@ relay may hand off the original header after selecting a fixed body
 reader on the first response. Connection reuse still requires a complete
 body with no excess. Full upstream body windows can transfer ownership
 without retaining a second copy.
+
+The HTTP/1 parsers borrow standard field names before taking a shared
+slice. Extension names still pass through the HTTP validator. Distinct
+forwarded names copy in insertion order. Repeated fields stay indexed.
+An ordinary upstream request reuses its cleared serialization allocation
+for the first response read only after a successful flush. Oversized
+buffers are discarded. No scratch is shared across users or sessions.
+
+For ordinary serial downloads and duplex uploads, a nonfinal 64 KiB of
+progress gives other ready tasks a turn. This leaves the upgraded pipe
+and its timeout and cancellation handling unchanged. On Linux the
+HTTP/2 placement estimate charges both the stream handler and its socket
+owner for concurrent work. It never moves an established socket.

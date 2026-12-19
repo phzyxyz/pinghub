@@ -24,7 +24,7 @@ use log::{debug, trace, warn};
 use once_cell::sync::Lazy;
 use percent_encoding::{percent_encode, AsciiSet, CONTROLS};
 use pingora_error::{Error, ErrorType::*, OrErr, Result};
-use pingora_http::{IntoCaseHeaderName, RequestHeader, ResponseHeader};
+use pingora_http::{RequestHeader, ResponseHeader};
 use pingora_timeout::timeout;
 use regex::bytes::Regex;
 use std::any::Any;
@@ -412,8 +412,6 @@ impl HttpSession {
                         request_header.set_version(version);
 
                         for header in &header_refs {
-                            let header_name = header.get_name_bytes(&buf);
-                            let header_name = header_name.into_case_header_name();
                             let value_bytes = header.get_value_bytes(&buf);
                             // safe because this is from what we parsed
                             let header_value = unsafe {
@@ -421,7 +419,7 @@ impl HttpSession {
                             };
 
                             request_header
-                                .append_header(header_name, header_value)
+                                .append_h1_field(&buf, header.name_range(), header_value)
                                 .or_err(InvalidHTTPHeader, "while parsing request header")?;
                         }
 

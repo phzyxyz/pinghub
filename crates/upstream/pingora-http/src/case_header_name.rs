@@ -31,11 +31,35 @@ impl CaseHeaderName {
     pub(super) fn parsed(
         self,
     ) -> std::result::Result<(HeaderName, Self), header::InvalidHeaderName> {
+        if let Some(pair) = Self::known(self.as_slice()) {
+            return Ok(pair);
+        }
+        Ok((HeaderName::from_bytes(self.as_slice())?, self))
+    }
+
+    // Modified for Pinghub. Match the parser's borrowed spelling first.
+    // A static key never needs a temporary reference to the receive buffer.
+    #[inline]
+    pub(super) fn from_wire(
+        source: &Bytes,
+        range: std::ops::Range<usize>,
+    ) -> Result<(HeaderName, Self)> {
+        let raw = source.get(range.clone()).ok_or_else(|| {
+            pingora_error::Error::explain(InvalidHTTPHeader, "invalid header name range")
+        })?;
+        if let Some(pair) = Self::known(raw) {
+            return Ok(pair);
+        }
+        let name = HeaderName::from_bytes(raw).or_err(InvalidHTTPHeader, "invalid header name")?;
+        Ok((name, Self(source.slice(range))))
+    }
+
+    fn known(raw: &[u8]) -> Option<(HeaderName, Self)> {
         macro_rules! common {
             ($($key:ident => $wire:literal),* $(,)?) => {
-                match self.as_slice() {
-                    $($wire => Ok((header::$key, Self(Bytes::from_static($wire))))),*,
-                    _ => Ok((HeaderName::from_bytes(self.as_slice())?, self)),
+                match raw {
+                    $($wire => Some((header::$key, Self(Bytes::from_static($wire))))),*,
+                    _ => None,
                 }
             };
         }

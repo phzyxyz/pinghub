@@ -222,6 +222,25 @@ impl RequestHeader {
         Ok(req)
     }
 
+    /// Modified for Pinghub. Parse a field from a validated HTTP/1 head
+    /// while retaining the original spelling, order and duplicate values.
+    #[doc(hidden)]
+    pub fn append_h1_field(
+        &mut self,
+        source: &bytes::Bytes,
+        range: std::ops::Range<usize>,
+        value: HeaderValue,
+    ) -> Result<bool> {
+        let (name, wire) = CaseHeaderName::from_wire(source, range)?;
+        append_parsed(
+            self.header_name_map.as_mut(),
+            &mut self.base.headers,
+            name,
+            wire,
+            value,
+        )
+    }
+
     /// Append the header name and value to `self`.
     ///
     /// If there are already some headers under the same name, a new value will be added without
@@ -286,15 +305,19 @@ impl RequestHeader {
         for (name, value) in &self.base.headers {
             copy.base.headers.insert(name.clone(), value.clone());
         }
-        if let Some(original) = &self.header_name_map {
-            let mut names = CaseMap::with_capacity(n + extra);
-            for (name, value) in original.iter() {
-                names
-                    .try_insert(name.clone(), value.clone())
-                    .expect("bounded header copy");
+        copy.header_name_map = self.header_name_map.as_ref().map(|original| {
+            match original {
+                // Short has no duplicate keys. Its order is already the
+                // exact insertion order above. Avoid a quadratic rescan.
+                CaseMap::Short(items) => {
+                    let mut names = Vec::with_capacity(n + extra);
+                    names.extend_from_slice(items);
+                    CaseMap::Short(names)
+                }
+                // A formerly repeated field may have since been removed.
+                CaseMap::Indexed(_) => original.clone(),
             }
-            copy.header_name_map = Some(names);
-        }
+        });
         copy
     }
 
@@ -646,6 +669,25 @@ impl ResponseHeader {
         Ok(resp)
     }
 
+    /// Modified for Pinghub. Parse a field from a validated HTTP/1 head
+    /// while retaining the original spelling, order and duplicate values.
+    #[doc(hidden)]
+    pub fn append_h1_field(
+        &mut self,
+        source: &bytes::Bytes,
+        range: std::ops::Range<usize>,
+        value: HeaderValue,
+    ) -> Result<bool> {
+        let (name, wire) = CaseHeaderName::from_wire(source, range)?;
+        append_parsed(
+            self.header_name_map.as_mut(),
+            &mut self.base.headers,
+            name,
+            wire,
+            value,
+        )
+    }
+
     /// Append the header name and value to `self`.
     ///
     /// If there are already some headers under the same name, a new value will be added without
@@ -962,6 +1004,17 @@ fn append_header_value<T>(
         .into_case_header_name()
         .parsed()
         .or_err(InvalidHTTPHeader, "invalid header name")?;
+    append_parsed(name_map, value_map, header_name, spelling, value)
+}
+
+#[inline]
+fn append_parsed<T>(
+    name_map: Option<&mut CaseMap>,
+    value_map: &mut HMap<T>,
+    header_name: HeaderName,
+    spelling: CaseHeaderName,
+    value: T,
+) -> Result<bool> {
     if let Some(name_map) = name_map {
         return name_map
             .append_field(value_map, header_name, spelling, value)
@@ -1158,6 +1211,52 @@ fn case_header_iter<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn borrowed_wire_fields_preserve_case_order_and_validation() {
+        let mut req = RequestHeader::build("GET", b"/", None).unwrap();
+        let mut resp = ResponseHeader::build(200, None).unwrap();
+        let mut expected = RequestHeader::build("GET", b"/", None).unwrap();
+        for (name, value) in [
+            ("Host", "example.com"),
+            ("X-Custom", "a"),
+            ("User-Agent", "test"),
+            ("x-cUstom", "b"),
+            ("ETag", "v1"),
+        ] {
+            let source = bytes::Bytes::from(format!("..{name}: "));
+            let range = 2..2 + name.len();
+            let v = HeaderValue::from_static(value);
+            let duplicate = expected.append_header(name, v.clone()).unwrap();
+            assert_eq!(
+                req.append_h1_field(&source, range.clone(), v.clone())
+                    .unwrap(),
+                duplicate
+            );
+            assert_eq!(resp.append_h1_field(&source, range, v).unwrap(), duplicate);
+        }
+        let mut wire = Vec::new();
+        expected.header_to_h1_wire(&mut wire);
+        let mut req_wire = Vec::new();
+        req.header_to_h1_wire(&mut req_wire);
+        let mut resp_wire = Vec::new();
+        resp.header_to_h1_wire(&mut resp_wire);
+        assert_eq!(req_wire, wire);
+        assert_eq!(resp_wire, wire);
+        let bad = bytes::Bytes::from_static(b"Host: bad");
+        for range in [0..5, 0..0, 0..100, 3..8] {
+            assert!(req
+                .append_h1_field(&bad, range.clone(), HeaderValue::from_static("v"))
+                .is_err());
+            assert!(resp
+                .append_h1_field(&bad, range, HeaderValue::from_static("v"))
+                .is_err());
+        }
+        req.insert_header("x-custom", "replacement").unwrap();
+        let copy = req.clone_for_forwarding(7);
+        assert_eq!(copy.headers.get_all("x-custom").iter().count(), 1);
+        assert_eq!(copy.headers["x-custom"], "replacement");
+    }
 
     #[test]
     fn shared_targets_preserve_validation_and_wire_bytes() {

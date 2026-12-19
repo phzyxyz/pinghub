@@ -57,16 +57,42 @@ impl Multiplexed {
     }
 }
 
-// Keep the first two active streams on each worker local. An idle or equally loaded sibling
-// should never cause a lone request to pay for a cross-runtime wakeup.
-// A connection task only keeps weak references to its supervisor.
-fn place(slots: &Weak<[Slot]>) -> Option<(Held, Option<Handle>)> {
+// Moving a handler does not move TLS, HTTP/2 framing or flow control.
+// Charge one share to the socket owner and two to the executing worker.
+// Use the existing counters and no request-local allocations. These are
+// placement hints only. Stream and connection limits are independent.
+const DRIVER: usize = 1;
+const HANDLER: usize = 2;
+const LOCAL_STREAM: usize = HANDLER + DRIVER;
+
+struct StreamWork {
+    _handler: Held,
+    _driver: Option<Held>,
+}
+
+fn account(owner: &Slot, handler: &Slot) -> StreamWork {
+    if std::ptr::eq(owner, handler) {
+        StreamWork {
+            _handler: Held::take(&owner.streams, LOCAL_STREAM),
+            _driver: None,
+        }
+    } else {
+        StreamWork {
+            _handler: Held::take(&handler.streams, HANDLER),
+            _driver: Some(Held::take(&owner.streams, DRIVER)),
+        }
+    }
+}
+
+// Preserve locality for the first two streams at light load. Never
+// wake a cold reactor or retain a supervisor from a connection task.
+fn place(slots: &Weak<[Slot]>) -> Option<(StreamWork, Option<Handle>)> {
     let owner = group().checked_sub(1)? as usize;
     let slots = slots.upgrade()?;
     let local = slots.get(owner)?;
     let mut selected = local;
     let mut handle = None;
-    if local.streams.load(Ordering::Relaxed) >= 2 {
+    if local.streams.load(Ordering::Relaxed) >= 2 * LOCAL_STREAM {
         let mut load = local.load();
         for (index, slot) in slots.iter().enumerate() {
             if index == owner {
@@ -76,15 +102,17 @@ fn place(slots: &Weak<[Slot]>) -> Option<(Held, Option<Handle>)> {
                 continue;
             };
             let other = slot.load();
-            if other + 1 < load {
+            // Charge the cross-reactor margin only when leaving the
+            // owner. Between remote workers choose the lightest one.
+            let margin = if handle.is_none() { HANDLER } else { 0 };
+            if other + margin < load {
                 selected = slot;
                 handle = Some(reactor.handle.clone());
                 load = other;
             }
         }
     }
-    selected.streams.fetch_add(1, Ordering::Relaxed);
-    Some((Held(selected.streams.clone()), handle))
+    Some((account(local, selected), handle))
 }
 
 // One stream, one task. The task owns both the placement count and
@@ -217,14 +245,21 @@ struct Slot {
 
 impl Slot {
     fn load(&self) -> usize {
-        self.active.load(Ordering::Relaxed) + self.streams.load(Ordering::Relaxed)
+        self.active.load(Ordering::Relaxed) * HANDLER + self.streams.load(Ordering::Relaxed)
     }
 }
 
-struct Held(Arc<AtomicUsize>);
+struct Held(Arc<AtomicUsize>, usize);
+
+impl Held {
+    fn take(counter: &Arc<AtomicUsize>, units: usize) -> Self {
+        counter.fetch_add(units, Ordering::Relaxed);
+        Self(Arc::clone(counter), units)
+    }
+}
 impl Drop for Held {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::Relaxed);
+        self.0.fetch_sub(self.1, Ordering::Relaxed);
     }
 }
 
@@ -249,8 +284,7 @@ impl Workers {
             tokio::spawn(serve(socket));
             return;
         };
-        slot.active.fetch_add(1, Ordering::Relaxed);
-        let held = Held(slot.active.clone());
+        let held = Held::take(&slot.active, 1);
         let reactor = slot
             .reactor
             .get_or_init(|| async {
@@ -359,6 +393,21 @@ mod tests {
             })
             .await;
         assert_eq!(rx.await.unwrap(), (0, service));
+    }
+
+    #[test]
+    fn multiplexed_work_follows_both_reactors_until_drop() {
+        let owner = Slot::default();
+        let remote = Slot::default();
+        let conn = Held::take(&owner.active, 1);
+        let local = account(&owner, &owner);
+        let moved = account(&owner, &remote);
+        assert_eq!(owner.load(), HANDLER + LOCAL_STREAM + DRIVER);
+        assert_eq!(remote.load(), HANDLER);
+        drop((local, conn));
+        assert_eq!(owner.load(), DRIVER);
+        drop(moved);
+        assert_eq!((owner.load(), remote.load()), (0, 0));
     }
 
     #[tokio::test]
