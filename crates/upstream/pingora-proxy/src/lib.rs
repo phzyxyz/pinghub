@@ -909,6 +909,9 @@ impl Session {
                 .await?;
         }
         self.downstream_task_seen_upgraded = seen_upgraded;
+        if let HttpSession::H2(s) = &mut *self.downstream_session {
+            return s.response_duplex_slice(tasks.tasks()).await;
+        }
         match (&mut *self.downstream_session, tasks) {
             (HttpSession::H1(s), task_pipe::Batch::One(task)) => s.response_duplex(task).await,
             // The first bytes are ready and filtered. Let HTTP/1 validate

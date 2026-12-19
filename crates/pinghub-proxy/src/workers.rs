@@ -58,11 +58,13 @@ impl Multiplexed {
 }
 
 // Moving a handler does not move TLS, HTTP/2 framing or flow control.
-// Charge one share to the socket owner and two to the executing worker.
+// Reserve a smaller share on the socket owner. A driver charged a third
+// of each stream on a four-worker service eventually dispatches almost
+// every handler remotely, even when local processing would be cheaper.
 // Use the existing counters and no request-local allocations. These are
 // placement hints only. Stream and connection limits are independent.
 const DRIVER: usize = 1;
-const HANDLER: usize = 2;
+const HANDLER: usize = 8;
 const LOCAL_STREAM: usize = HANDLER + DRIVER;
 
 struct StreamWork {
@@ -93,7 +95,9 @@ fn place(slots: &Weak<[Slot]>) -> Option<(StreamWork, Option<Handle>)> {
     let mut selected = local;
     let mut handle = None;
     if local.streams.load(Ordering::Relaxed) >= 2 * LOCAL_STREAM {
-        let mut load = local.load();
+        // A remote handler has to wake the owner for data and flow control.
+        // Require more than two handlers of spare capacity before moving.
+        let mut load = local.load().saturating_sub(2 * HANDLER);
         for (index, slot) in slots.iter().enumerate() {
             if index == owner {
                 continue;
@@ -102,17 +106,17 @@ fn place(slots: &Weak<[Slot]>) -> Option<(StreamWork, Option<Handle>)> {
                 continue;
             };
             let other = slot.load();
-            // Charge the cross-reactor margin only when leaving the
-            // owner. Between remote workers choose the lightest one.
-            let margin = if handle.is_none() { HANDLER } else { 0 };
-            if other + margin < load {
+            if other < load {
                 selected = slot;
-                handle = Some(reactor.handle.clone());
+                handle = Some(&reactor.handle);
                 load = other;
+                if load == 0 {
+                    break;
+                }
             }
         }
     }
-    Some((account(local, selected), handle))
+    Some((account(local, selected), handle.cloned()))
 }
 
 // One stream, one task. The task owns both the placement count and

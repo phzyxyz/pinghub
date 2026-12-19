@@ -1494,18 +1494,25 @@ impl ProxyHttp for Hub {
                 let _ = upstream.insert_header("alt-svc", value);
             }
         }
-        if let Some(slot) = &ctx.slot {
-            if let Some(location) = upstream.headers.get("location").and_then(|value| value.to_str().ok()) {
+        // Examine the final field names, including middleware and cached
+        // replacements. Never infer that the incoming scan is still current.
+        let ordinary = ordinary_response_fields(&upstream.headers);
+        if let Some(slot) = ctx.slot.as_ref().filter(|_| !ordinary) {
+            if let Some(location) = upstream.headers.get(http::header::LOCATION).and_then(|value| value.to_str().ok()) {
                 if let Some(rewritten) = rewrite_location(location, &slot.target.host, slot.target.port, shown_scheme(ctx), shown_host(ctx)) {
                     let _ = upstream.insert_header("location", rewritten);
                 }
             }
             rewrite_cookie_domains(upstream, &slot.target.host, shown_host(ctx), shown_scheme(ctx).eq_ignore_ascii_case("https"));
         }
-        strip_response_hops(upstream);
-        hide_origin_identity(upstream);
+        if ordinary {
+            stamp_server(upstream);
+        } else {
+            strip_response_hops(upstream);
+            hide_origin_identity(upstream);
+        }
         add_hsts(upstream, shown_scheme(ctx), shown_host(ctx));
-        let via = stamp_via(&upstream.headers);
+        let via = if ordinary { http::HeaderValue::from_static("1.1 pinghub") } else { stamp_via(&upstream.headers) };
         upstream.insert_static(const { pingora::http::StaticName::new("via") }, via)?;
         Ok(())
     }
@@ -3525,10 +3532,10 @@ fn add_hsts(header: &mut pingora::http::ResponseHeader, scheme: &str, host: &str
     if !scheme.eq_ignore_ascii_case("https") || !public_https_host(host) {
         return;
     }
-    if header.headers.get("strict-transport-security").is_some() {
+    if header.headers.contains_key(http::header::STRICT_TRANSPORT_SECURITY) {
         return;
     }
-    let _ = header.insert_header("strict-transport-security", http::HeaderValue::from_static("max-age=15552000"));
+    let _ = header.insert_static(const { pingora::http::StaticName::new("strict-transport-security") }, http::HeaderValue::from_static("max-age=15552000"));
 }
 
 fn public_https_host(host: &str) -> bool {
@@ -3542,15 +3549,27 @@ fn public_https_host(host: &str) -> bool {
         && !host.ends_with(".internal")
 }
 
+const ORIGIN_IDENTITY: [&str; 3] = ["x-powered-by", "x-aspnet-version", "x-aspnetmvc-version"];
+const RESPONSE_HOPS: [&str; 5] = ["keep-alive", "proxy-connection", "te", "proxy-authenticate", "proxy-authorization"];
+
+fn ordinary_response_fields(headers: &http::HeaderMap) -> bool {
+    // Connection can nominate arbitrary fields, even fields added locally.
+    headers.keys().all(|key| {
+        let name = key.as_str();
+        !matches!(name, "connection" | "location" | "set-cookie" | "via")
+            && !RESPONSE_HOPS.contains(&name)
+            && !ORIGIN_IDENTITY.contains(&name)
+    })
+}
+
 fn hide_origin_identity(header: &mut pingora::http::ResponseHeader) {
-    const HIDDEN: [http::HeaderName; 3] = [
-        http::HeaderName::from_static("x-powered-by"),
-        http::HeaderName::from_static("x-aspnet-version"),
-        http::HeaderName::from_static("x-aspnetmvc-version"),
-    ];
-    for name in &HIDDEN {
+    for name in ORIGIN_IDENTITY {
         header.remove_header(name);
     }
+    stamp_server(header);
+}
+
+fn stamp_server(header: &mut pingora::http::ResponseHeader) {
     let _ = header.insert_static(const { pingora::http::StaticName::new("server") }, http::HeaderValue::from_static("pinghub"));
 }
 
@@ -3558,11 +3577,8 @@ fn strip_response_hops(header: &mut pingora::http::ResponseHeader) {
     if header.status.as_u16() == 101 {
         return;
     }
-    const ALWAYS_STRIP: [&str; 5] = [
-        "keep-alive", "proxy-connection", "te", "proxy-authenticate", "proxy-authorization",
-    ];
-    if header.headers.keys().any(|name| ALWAYS_STRIP.contains(&name.as_str())) {
-        for name in ALWAYS_STRIP {
+    if header.headers.keys().any(|name| RESPONSE_HOPS.contains(&name.as_str())) {
+        for name in RESPONSE_HOPS {
             header.remove_header(name);
         }
     }
@@ -4083,6 +4099,28 @@ mod header_tests {
     fn idle_request_context_stays_compact() {
         let bytes = std::mem::size_of::<super::Ctx>();
         assert!(bytes <= 2048, "request context grew to {bytes} bytes");
+    }
+
+    #[test]
+    fn ordinary_response_checks_final_names_before_skipping_rewrites() {
+        let mut h = pingora::http::ResponseHeader::build(200, None).unwrap();
+        h.insert_header("Server", "untrusted").unwrap();
+        h.insert_header("Content-Type", "text/plain").unwrap();
+        assert!(super::ordinary_response_fields(&h.headers));
+        super::stamp_server(&mut h);
+        assert_eq!(h.headers["server"], "pinghub");
+        for name in super::RESPONSE_HOPS.into_iter().chain(super::ORIGIN_IDENTITY)
+            .chain(["Connection", "Via", "Location", "Set-Cookie"]) {
+            h.append_header(name, "one").unwrap();
+            h.append_header(name, "two").unwrap();
+            assert!(!super::ordinary_response_fields(&h.headers), "{name}");
+            h.remove_header(name);
+        }
+        h.insert_header("connection", "x-added").unwrap();
+        h.insert_header("x-added", "secret").unwrap();
+        assert!(!super::ordinary_response_fields(&h.headers));
+        super::strip_response_hops(&mut h);
+        assert!(!h.headers.contains_key("x-added"));
     }
 
     #[test]

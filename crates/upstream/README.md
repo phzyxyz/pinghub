@@ -123,3 +123,13 @@ progress gives other ready tasks a turn. This leaves the upgraded pipe
 and its timeout and cancellation handling unchanged. On Linux the
 HTTP/2 placement estimate charges both the stream handler and its socket
 owner for concurrent work. It never moves an established socket.
+
+The HTTP/1 relay uses two vectored slices with a cursor for short writes.
+For an already parsed fixed body up to 16 KiB that filled the initial 4 KiB
+read, it can poll the upstream once to join the next ready bytes. The
+initial body fragment must fit in half the payload. A pending read leaves
+that fragment immediately available. The ordinary body parser checks the
+combined data, including one byte beyond the declared length. Larger,
+chunked and upgraded streams retain their usual read paths. HTTP/2 consumes
+inline response batches through the same flow-control and finish logic
+as vector batches. Neither transport bypasses response filters.

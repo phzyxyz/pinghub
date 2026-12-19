@@ -730,7 +730,6 @@ impl HttpSession {
         end: bool,
     ) -> Result<bool> {
         use super::body::BodyMode;
-        use bytes::Buf;
         if self.upgraded || header.status.is_informational() {
             return Error::e_explain(WriteError, "expected a final HTTP response");
         }
@@ -750,11 +749,9 @@ impl HttpSession {
                 self.response_written = Some(header);
                 let deadline = self.write_timeout(len);
                 let write = async {
-                    // The chain tracks a short write on either side of the
-                    // boundary. Commit before I/O so errors cannot replay it.
-                    let mut frame = Buf::chain(head, body);
-                    self.underlying_stream
-                        .write_all_buf(&mut frame)
+                    // There are always two slices. Avoid setting up Tokio's
+                    // general 64-element vector on each poll and short write.
+                    write_head_and_body(&mut self.underlying_stream, &head, &body)
                         .await
                         .or_err(WriteError, "writing response prefix")?;
                     self.body_writer.body_mode = BodyMode::ContentLength(total, len);
@@ -1924,6 +1921,39 @@ fn parse_req_result(result: httparse::Result<usize>) -> HeaderParseState {
         httparse::Status::Complete(s) => HeaderParseState::Complete(s),
         _ => HeaderParseState::Partial,
     }
+}
+
+// Keep only a cursor across Pending. Stack-local slices are rebuilt at the
+// unconsumed suffix so no completed bytes can be replayed under backpressure.
+async fn write_head_and_body<W: tokio::io::AsyncWrite + Unpin>(
+    writer: &mut W,
+    head: &[u8],
+    body: &[u8],
+) -> std::io::Result<()> {
+    use std::{
+        future::poll_fn,
+        io::{Error, ErrorKind, IoSlice},
+        pin::Pin,
+        task::{ready, Poll},
+    };
+    let mut sent = 0;
+    poll_fn(|cx| {
+        while sent < head.len() + body.len() {
+            let mut w = Pin::new(&mut *writer);
+            let n = if sent < head.len() {
+                let parts = [IoSlice::new(&head[sent..]), IoSlice::new(body)];
+                ready!(w.as_mut().poll_write_vectored(cx, &parts))?
+            } else {
+                ready!(w.as_mut().poll_write(cx, &body[sent - head.len()..]))?
+            };
+            if n == 0 {
+                return Poll::Ready(Err(Error::from(ErrorKind::WriteZero)));
+            }
+            sent += n;
+        }
+        Poll::Ready(Ok(()))
+    })
+    .await
 }
 
 #[inline]

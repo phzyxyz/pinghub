@@ -518,6 +518,17 @@ impl HttpSession {
         self.preread_body.take()
     }
 
+    fn take_prefix_bytes(&mut self) -> Option<Bytes> {
+        let body = self.take_fixed_prefix()?;
+        // A filter can retain the result. Avoid pinning a large header
+        // allocation behind a small payload.
+        Some(if self.buf.len() <= INIT_HEADER_BUF_SIZE {
+            body.get_bytes(&self.buf)
+        } else {
+            Bytes::copy_from_slice(body.get(&self.buf))
+        })
+    }
+
     /// Read the response body into the internal buffer.
     /// Return `Ok(Some(ref)) after a successful read.
     /// Return `Ok(None)` if there is no more body to read.
@@ -552,14 +563,8 @@ impl HttpSession {
 
     /// Similar to [`Self::read_body_ref`] but return `Bytes` instead of a slice reference.
     pub async fn read_body_bytes(&mut self) -> Result<Option<Bytes>> {
-        if let Some(body) = self.take_fixed_prefix() {
-            // A filter can retain the result. Avoid pinning a large header
-            // allocation behind a small payload.
-            return Ok(Some(if self.buf.len() <= INIT_HEADER_BUF_SIZE {
-                body.get_bytes(&self.buf)
-            } else {
-                Bytes::copy_from_slice(body.get(&self.buf))
-            }));
+        if let Some(body) = self.take_prefix_bytes() {
+            return Ok(Some(body));
         }
         let chunk = self.read_body_chunk().await?;
         Ok(chunk.map(|chunk| self.body_reader.owned_chunk(&chunk)))
@@ -899,6 +904,48 @@ impl HttpSession {
     #[doc(hidden)]
     pub async fn read_serial_response_task(&mut self) -> Result<HttpTask> {
         self.next_task::<true>().await
+    }
+
+    /// Modified for Pinghub. When a fixed body outgrows the initial read,
+    /// try one more read before dispatching the first body task. Never wait
+    /// for more bytes. A slow origin must not delay the response header.
+    #[doc(hidden)]
+    pub fn ready_serial_body(&mut self) -> Option<Result<HttpTask>> {
+        use futures::FutureExt;
+
+        if let Some((prefix, total)) = self.fixed_prefix() {
+            if prefix == total {
+                return Some(Ok(HttpTask::Body(self.take_prefix_bytes(), true)));
+            }
+            if self.serial_header_taken
+                && self.buf.len() == INIT_HEADER_BUF_SIZE
+                && total <= 16 * 1024
+                && prefix <= total / 2
+            {
+                // Bound storage independently of an untrusted Content-Length.
+                // Keep the same extra byte as BodyReader to detect overrun.
+                let mut joined = BytesMut::with_capacity(total + 1);
+                joined.extend_from_slice(self.preread_body.as_ref()?.get(&self.buf));
+                let read = (&mut self.underlying_stream)
+                    .take((total + 1 - prefix) as u64)
+                    .read_buf(&mut joined)
+                    .now_or_never();
+                match read {
+                    Some(Ok(0)) | None => {} // dispatch the original prefix
+                    Some(Err(e)) => {
+                        self.set_keepalive(None);
+                        return Some(Err(Error::because(ReadError, "reading response prefix", e)));
+                    }
+                    Some(Ok(_)) => {
+                        self.preread_body = None;
+                        // Let the regular parser account for every byte, including
+                        // short reads and excess data which prohibit unsafe reuse.
+                        self.body_reader.init_content_length_owned(total, joined);
+                    }
+                }
+            }
+        }
+        self.read_response_task().now_or_never()
     }
 
     async fn next_task<const SERIAL: bool>(&mut self) -> Result<HttpTask> {

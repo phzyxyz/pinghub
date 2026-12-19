@@ -750,10 +750,17 @@ impl HttpSession {
         Ok(())
     }
 
-    pub async fn response_duplex_vec(&mut self, tasks: Vec<HttpTask>) -> Result<bool> {
+    pub async fn response_duplex_vec(&mut self, mut tasks: Vec<HttpTask>) -> Result<bool> {
+        self.response_duplex_slice(&mut tasks).await
+    }
+
+    /// Modified for Pinghub. Consume inline response tasks without allocating
+    /// a Vec for each frame. Retain the same flow control and trailer handling.
+    #[doc(hidden)]
+    pub async fn response_duplex_slice(&mut self, tasks: &mut [HttpTask]) -> Result<bool> {
         let mut end_stream = false;
-        for task in tasks.into_iter() {
-            end_stream = match task {
+        for task in tasks {
+            end_stream = match std::mem::replace(task, HttpTask::Done) {
                 HttpTask::Header(header, end) => {
                     self.write_response_header(header, end)
                         .map_err(|e| e.into_down())?;

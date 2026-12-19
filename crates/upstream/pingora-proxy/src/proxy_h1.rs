@@ -15,7 +15,9 @@
 // Modified for Pinghub. Use borrowed bounded task pipes and one response batch.
 use crate::task_pipe::{self, Batch};
 use futures::future::OptionFuture;
-use futures::{FutureExt, StreamExt};
+#[cfg(test)]
+use futures::FutureExt;
+use futures::StreamExt;
 
 use super::*;
 use crate::proxy_cache::{range_filter::RangeBodyFilter, ServeFromCache};
@@ -230,7 +232,7 @@ where
             let pair = matches!(&first, HttpTask::Header(h, false)
                 if !h.status.is_informational() && h.headers.contains_key(header::CONTENT_LENGTH));
             let second = if pair {
-                client.read_response_task().now_or_never()
+                client.ready_serial_body()
             } else {
                 None
             };
@@ -1372,6 +1374,72 @@ mod tests {
         assert!(turn.due(131073));
         assert!(turn.due(usize::MAX));
         assert!(!turn.due(usize::MAX));
+    }
+
+    #[tokio::test]
+    async fn ready_body_obeys_boundaries_without_waiting_for_fragments() {
+        const SIZE: usize = 11220;
+        let header = format!("HTTP/1.1 200 OK\r\nContent-Length: {SIZE}\r\n\r\n");
+        let body = (0..SIZE).map(|i| (i % 251) as u8).collect::<Vec<_>>();
+        for available in [4096 - header.len(), 5000, SIZE, SIZE + 1] {
+            let (io, mut sender) = tokio::io::duplex(SIZE * 2);
+            let mut upstream = HttpSessionV1::new(Box::new(io));
+            sender.write_all(header.as_bytes()).await.unwrap();
+            sender
+                .write_all(&body[..available.min(SIZE)])
+                .await
+                .unwrap();
+            if available > SIZE {
+                sender.write_all(b"!").await.unwrap();
+            }
+            upstream.read_serial_response_task().await.unwrap();
+            let HttpTask::Body(Some(data), end) = upstream.ready_serial_body().unwrap().unwrap()
+            else {
+                panic!("missing fixed prefix")
+            };
+            assert_eq!(data.as_ref(), &body[..available.min(SIZE)]);
+            assert_eq!(end, available >= SIZE);
+            assert_eq!(upstream.body_bytes_received(), data.len());
+            if !end {
+                assert!(upstream.read_body_bytes().now_or_never().is_none());
+                sender.write_all(&body[available..]).await.unwrap();
+                let tail = upstream.read_body_bytes().await.unwrap().unwrap();
+                assert_eq!(tail.as_ref(), &body[available..]);
+            }
+            assert!(upstream.is_body_done());
+            assert_eq!(upstream.body_bytes_received(), SIZE);
+            upstream.respect_keepalive();
+            assert_eq!(upstream.reuse().await.is_some(), available <= SIZE);
+        }
+    }
+
+    #[tokio::test]
+    async fn ready_body_keeps_large_and_truncated_responses_streaming() {
+        for size in [11220, 65536] {
+            let (io, mut sender) = tokio::io::duplex(8192);
+            let mut upstream = HttpSessionV1::new(Box::new(io));
+            let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {size}\r\n\r\n");
+            sender.write_all(head.as_bytes()).await.unwrap();
+            sender.write_all(&[1; 5000]).await.unwrap();
+            sender.shutdown().await.unwrap();
+            upstream.read_serial_response_task().await.unwrap();
+            let HttpTask::Body(Some(data), false) = upstream.ready_serial_body().unwrap().unwrap()
+            else {
+                panic!("missing prefix")
+            };
+            if size > 16384 {
+                assert_eq!(data.len(), 4096 - head.len());
+                assert_eq!(
+                    upstream.read_body_bytes().await.unwrap().unwrap().len(),
+                    5000 - data.len()
+                );
+            } else {
+                assert_eq!(data.len(), 5000);
+            }
+            assert!(upstream.read_body_bytes().await.is_err());
+            assert_eq!(upstream.body_bytes_received(), 5000);
+            assert!(upstream.reuse().await.is_none());
+        }
     }
 
     #[tokio::test]

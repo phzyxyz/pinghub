@@ -36,6 +36,30 @@ type Plain = Transport;
 const TCP_CONNECTIONS: u32 = 16384;
 const CLIENT_CONNECTIONS: u32 = 64;
 
+// A connection rejected before TLS should not impose a sleep on the next
+// peer. Drain short bursts, but bound accept-and-close work during sustained
+// pressure. A successful accept must not reset an attacker's budget.
+#[derive(Default)]
+struct RefusalBudget {
+    window: Option<tokio::time::Instant>,
+    rejected: u8,
+}
+
+impl RefusalBudget {
+    const BURST: u8 = 8;
+    const PERIOD: Duration = Duration::from_millis(5);
+
+    fn record(&mut self, now: tokio::time::Instant) -> Option<tokio::time::Instant> {
+        let start = *self.window.get_or_insert(now);
+        if now.duration_since(start) >= Self::PERIOD {
+            self.window = Some(now);
+            self.rejected = 0;
+        }
+        self.rejected = self.rejected.saturating_add(1);
+        (self.rejected >= Self::BURST).then(|| self.window.unwrap() + Self::PERIOD)
+    }
+}
+
 pub async fn serve_http(
     snapshot: Arc<ArcSwap<CompiledSnapshot>>,
     proxy: Arc<HttpProxy<Hub>>,
@@ -532,6 +556,7 @@ async fn serve_one(
     let streams = tls.then(|| crate::workers::Multiplexed::new(&proxy, &workers));
     let protocol = ConnectionProtocol::HttpTcp;
     let mut previous = None;
+    let mut refusals = RefusalBudget::default();
     loop {
         if released(&release) {
             break;
@@ -562,7 +587,6 @@ async fn serve_one(
                     tokio::time::sleep(Duration::from_millis(20)).await;
                     continue;
                 };
-                prepare_socket(&socket);
                 let Some((slot, listener_slot, policy)) = admission.claim_tcp(&open, protocol, limit, &mut stop, &release).await else {
                     break;
                 };
@@ -574,13 +598,16 @@ async fn serve_one(
                             drop(socket);
                             drop(slot);
                             drop(listener_slot);
-                            tokio::time::sleep(Duration::from_millis(5)).await;
+                            if let Some(deadline) = refusals.record(tokio::time::Instant::now()) {
+                                tokio::time::sleep_until(deadline).await;
+                            }
                             continue;
                         }
                     }
                 } else {
                     None
                 };
+                prepare_socket(&socket);
                 let local = socket.local_addr().unwrap_or(listen);
                 let snapshot = snapshot.clone();
                 let acceptor = acceptor.clone();
@@ -850,6 +877,19 @@ mod tests {
     fn compiled(yaml: &str) -> pinghub_config::CompiledSnapshot {
         let config = pinghub_config::load_yaml(yaml).unwrap_or_else(|errors| panic!("{errors:?}"));
         pinghub_config::compile(&config, 1)
+    }
+
+    #[test]
+    fn refused_connections_share_a_bounded_pause() {
+        let mut b = super::RefusalBudget::default();
+        let start = tokio::time::Instant::now();
+        let deadline = start + super::RefusalBudget::PERIOD;
+        for _ in 1..super::RefusalBudget::BURST {
+            assert_eq!(b.record(start), None);
+        }
+        assert_eq!(b.record(start + std::time::Duration::from_millis(4)), Some(deadline));
+        assert_eq!(b.record(start + std::time::Duration::from_millis(4)), Some(deadline));
+        assert_eq!(b.record(deadline), None);
     }
 
     #[cfg(any(target_os = "linux", windows))]
