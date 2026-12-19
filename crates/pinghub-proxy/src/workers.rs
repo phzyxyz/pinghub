@@ -309,12 +309,50 @@ impl Workers {
             return;
         };
 
+        Self::handoff(reactor, held, socket, serve);
+    }
+
+    // Database connections can otherwise queue behind every other TLS
+    // tunnel on the background service's single thread. Only reuse running
+    // reactors. Never start threads for a database listener or register a
+    // worker against the tunnel supervisor's blocking pool.
+    pub(super) fn dispatch_tunnel<F, Fut>(&self, socket: TcpStream, serve: F)
+    where
+        F: FnOnce(TcpStream) -> Fut + Send + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        let mut ready = self.0.iter().filter_map(|slot| {
+            let reactor = slot.reactor.get()?.as_ref()?;
+            Some((slot, reactor))
+        });
+        // Leave a lone HTTP worker dedicated to HTTP.
+        let Some(first) = ready.next() else {
+            tokio::spawn(serve(socket));
+            return;
+        };
+        let Some(next) = ready.next() else {
+            tokio::spawn(serve(socket));
+            return;
+        };
+        let (slot, reactor) = [first, next]
+            .into_iter()
+            .chain(ready)
+            .min_by_key(|(s, _)| s.load())
+            .expect("two ready workers");
+        Self::handoff(reactor, Held::take(&slot.active, 1), socket, serve);
+    }
+
+    fn handoff<F, Fut>(reactor: &Reactor, held: Held, socket: TcpStream, serve: F)
+    where
+        F: FnOnce(TcpStream) -> Fut + Send + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
         // Moving a Tokio stream alone would leave epoll on the acceptor.
         // Transfer the nonblocking descriptor before any protocol reads.
         let socket = match socket.into_std() {
             Ok(socket) => socket,
             Err(error) => {
-                tracing::debug!(%error, "HTTP socket deregistration failed");
+                tracing::debug!(%error, "socket deregistration failed");
                 return;
             }
         };
@@ -322,7 +360,7 @@ impl Workers {
             let _held = held;
             match TcpStream::from_std(socket) {
                 Ok(socket) => serve(socket).await,
-                Err(error) => tracing::debug!(%error, "HTTP socket registration failed"),
+                Err(error) => tracing::debug!(%error, "socket registration failed"),
             }
         });
     }
@@ -483,6 +521,39 @@ mod tests {
                 .0
                 .iter()
                 .all(|s| s.streams.load(Ordering::Relaxed) == 0));
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn tunnels_share_only_running_workers_and_retain_early_bytes() {
+        timeout(Duration::from_secs(5), async {
+            let workers = Workers::new(4);
+            let mut held = Vec::new();
+            for (tunnel, expected) in [(true, 0), (false, 1), (true, 0), (false, 2), (true, 1), (true, 2)] {
+                let (mut peer, socket) = sockets().await;
+                peer.write_all(b"db").await.unwrap();
+                let (tx, rx) = oneshot::channel();
+                let serve = move |mut socket: TcpStream| async move {
+                    let mut buf = [0; 2];
+                    socket.read_exact(&mut buf).await.unwrap();
+                    tx.send((group(), buf)).unwrap();
+                    let _ = socket.read_u8().await;
+                };
+                if tunnel {
+                    workers.dispatch_tunnel(socket, serve);
+                } else {
+                    workers.dispatch(socket, serve).await;
+                }
+                assert_eq!(rx.await.unwrap(), (expected, *b"db"));
+                held.push(peer);
+            }
+            assert_eq!(workers.0.iter().filter(|s| s.reactor.get().is_some()).count(), 2);
+            drop(held);
+            while workers.0.iter().any(|s| s.load() != 0) {
+                tokio::task::yield_now().await;
+            }
         })
         .await
         .unwrap();

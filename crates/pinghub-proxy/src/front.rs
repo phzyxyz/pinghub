@@ -132,7 +132,7 @@ async fn serve_http_capped(
     workers: usize,
 ) {
     #[cfg(target_os = "linux")]
-    let workers = crate::workers::Workers::new(workers);
+    let workers = share.workers.get_or_init(|| crate::workers::Workers::new(workers)).clone();
     #[cfg(not(target_os = "linux"))]
     let _ = workers;
     let open = Arc::new(AtomicU32::new(0));
