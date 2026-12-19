@@ -473,9 +473,13 @@ where
                 },
 
                 body = rx.recv(), if !request_done => {
+                    // A fast 101 can win the select before we consume the
+                    // HTTP end marker. Finish and validate the HTTP writer,
+                    // but only upgraded EOF or a dropped sender ends the tunnel.
+                    let before_upgrade = upgraded && matches!(&body, Some(HttpTask::Body(_, _)));
                     match send_body_to1(client_session, body).await {
                         Ok(send_done) => {
-                            request_done = send_done;
+                            request_done = send_done && !before_upgrade;
                             if !request_done && !client_session.was_upgraded()
                                 && upload.due(client_session.body_bytes_sent())
                             {
@@ -1549,6 +1553,43 @@ mod tests {
         assert_eq!(&lengths[..6], &[4096, 8192, 16384, 32768, 65536, 65536]);
         assert_eq!(upstream.body_bytes_received(), expected.len());
         assert!(upstream.reuse().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn early_101_keeps_the_pipe_open_past_the_http_end_marker() {
+        let proxy = HttpProxy::new(Serial, Arc::new(ServerConf::default()));
+        let (io, mut origin) = tokio::io::duplex(4096);
+        let mut upstream = HttpSessionV1::new(Box::new(io));
+        let mut req = RequestHeader::build("GET", b"/socket", None).unwrap();
+        req.insert_header("Upgrade", "websocket").unwrap();
+        req.insert_header("Connection", "Upgrade").unwrap();
+        upstream.write_request_header(Box::new(req)).await.unwrap();
+        let handoff = task_pipe::Handoff::default();
+        let (mut replies, mut requests) = handoff.pipes();
+        let (tx, mut response) = replies.split();
+        let (body, rx) = requests.split();
+        let state = AtomicU8::new(PipeState::Active as u8);
+        let relay = proxy.proxy_handle_upstream(&mut upstream, tx, rx, &state);
+        tokio::pin!(relay);
+
+        // Force the ordering that a fast origin can produce. The client has
+        // finished its HTTP GET, but hasn't sent any upgraded bytes yet.
+        origin.write_all(b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n").await.unwrap();
+        assert!(futures::poll!(&mut relay).is_pending());
+        assert!(matches!(
+            response.recv().now_or_never(),
+            Some(Some(HttpTask::Header(_, false)))
+        ));
+        body.send(HttpTask::Body(None, true)).await.unwrap();
+        assert!(futures::poll!(&mut relay).is_pending());
+        origin.write_all(b"first").await.unwrap();
+        assert!(futures::poll!(&mut relay).is_pending());
+        assert!(matches!(
+            response.recv().now_or_never(),
+            Some(Some(HttpTask::UpgradedBody(Some(data), false))) if data == "first"
+        ));
+        body.send(HttpTask::UpgradedBody(None, true)).await.unwrap();
+        assert!(matches!(futures::poll!(&mut relay), std::task::Poll::Ready(Ok(_))));
     }
 
     #[tokio::test]

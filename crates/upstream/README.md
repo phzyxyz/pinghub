@@ -133,3 +133,8 @@ combined data, including one byte beyond the declared length. Larger,
 chunked and upgraded streams retain their usual read paths. HTTP/2 consumes
 inline response batches through the same flow-control and finish logic
 as vector batches. Neither transport bypasses response filters.
+
+When the upstream switches protocols before the relay consumes the HTTP
+request's end marker, the relay still finishes and validates HTTP framing.
+That marker leaves the upgraded stream open. An upgraded end marker or a
+closed sender still terminates it.
