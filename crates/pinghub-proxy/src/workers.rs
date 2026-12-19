@@ -142,11 +142,7 @@ impl Reactor {
         std::thread::Builder::new()
             .name(format!("http-io-{group}"))
             .spawn(move || {
-                // Recheck the reactor after a short burst of runnable work.
-                // Keep newly readable sockets from waiting behind an entire
-                // busy queue. This only affects the dedicated I/O threads.
                 let rt = match Builder::new_current_thread()
-                    .event_interval(16)
                     .enable_all()
                     .max_blocking_threads(1)
                     .build()
