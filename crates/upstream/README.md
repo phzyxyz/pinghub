@@ -99,3 +99,14 @@ empty end marker finishes framing without writing a second empty chunk.
 The compact case table now accommodates up to 20 unique field names,
 including typical browser headers plus forwarding metadata. Duplicate
 appends still promote to the indexed representation.
+
+For a filtered HTTP/1 header and an already available fixed-length body
+prefix, the writer rechecks final framing and offers both buffers to
+vectored transports, including rustls. No timer or extra read is used
+to accumulate data. Short writes advance through the two buffers under
+the body deadline. An interrupted write leaves the response committed.
+Informational and upgrade responses retain their own paths. The serial
+relay may hand off the original header after selecting a fixed body
+reader on the first response. Connection reuse still requires a complete
+body with no excess. Full upstream body windows can transfer ownership
+without retaining a second copy.

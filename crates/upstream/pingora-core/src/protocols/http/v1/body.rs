@@ -316,7 +316,13 @@ impl BodyReader {
     // Modified for Pinghub. Pass on the last allocation when the payload
     // fills it. Keep small fragments, framed chunks and excess bytes separate.
     pub(super) fn owned_chunk(&mut self, range: &BufRef) -> bytes::Bytes {
-        if self.body_complete()
+        // A full fixed-length upstream window has no unread tail or
+        // parser state in its allocation. The next read acquires a fresh
+        // buffer lazily. Keep short reads and chunk framing in the reader.
+        let full_window = self.upstream
+            && matches!(self.body_state, PS::Partial(_, _))
+            && range.len() == self.body_buf_size;
+        if (self.body_complete() || full_window)
             && range.0 == 0
             && range.len() >= 1024
             && !self.has_bytes_overread()

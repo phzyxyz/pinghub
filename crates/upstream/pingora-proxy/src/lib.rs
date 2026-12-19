@@ -911,18 +911,17 @@ impl Session {
         self.downstream_task_seen_upgraded = seen_upgraded;
         match (&mut *self.downstream_session, tasks) {
             (HttpSession::H1(s), task_pipe::Batch::One(task)) => s.response_duplex(task).await,
-            // Both filters have already run. Only a final, ordinary body
-            // can be written directly without coalescing multiple chunks.
+            // The first bytes are ready and filtered. Let HTTP/1 validate
+            // final framing before offering both buffers to the transport.
             (
                 HttpSession::H1(s),
                 task_pipe::Batch::Pair(
-                    [HttpTask::Header(header, false), body @ HttpTask::Body(Some(_), true)],
+                    [HttpTask::Header(header, false), HttpTask::Body(Some(body), end)],
                 ),
-            ) if !header.status.is_informational() => {
-                let finished = s.response_duplex(HttpTask::Header(header, false)).await?;
-                s.response_duplex(if finished { HttpTask::Done } else { body })
-                    .await
-            }
+            ) if !header.status.is_informational() && !s.was_upgraded() => s
+                .write_response_prefix(header, body, end)
+                .await
+                .map_err(|e| e.into_down()),
             (session, batch) => session.response_duplex_vec(batch.into_vec()).await,
         }
     }

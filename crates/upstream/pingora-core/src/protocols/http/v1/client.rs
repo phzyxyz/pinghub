@@ -893,6 +893,9 @@ impl HttpSession {
 
     async fn next_task<const SERIAL: bool>(&mut self) -> Result<HttpTask> {
         if self.should_read_resp_header() {
+            // A chain of informational responses may still rely on the
+            // retained header. Only extend handoff for a direct final reply.
+            let first = self.response_header.is_none();
             self.read_response().await?;
             let end_of_body = self.is_body_done();
             let resp_header = if SERIAL
@@ -904,10 +907,12 @@ impl HttpSession {
                 && (self.body_reader.body_complete()
                     || self
                         .fixed_prefix()
-                        .is_some_and(|(n, remaining)| n == remaining))
+                        .is_some_and(|(n, remaining)| first || n == remaining))
             {
-                // Parsing and framing are complete. Evaluate the untouched
-                // request and response before any downstream rewrites.
+                // The parser selected the framing. Even for a partial
+                // fixed-length prefix it no longer needs the headers.
+                // Save the original policy before downstream rewrites.
+                // reuse() still requires the entire body and no excess.
                 self.respect_keepalive();
                 self.serial_header_taken = true;
                 self.response_header.take().expect("parsed response")

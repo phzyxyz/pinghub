@@ -140,6 +140,22 @@ impl AsyncWrite for Plain {
         result
     }
 
+    fn is_write_vectored(&self) -> bool {
+        self.socket.is_write_vectored()
+    }
+
+    fn poll_write_vectored(mut self: Pin<&mut Self>, cx: &mut Context<'_>, bufs: &[IoSlice<'_>]) -> Poll<io::Result<usize>> {
+        // Finish any scalar header first. Never reorder buffered bytes.
+        if self.end != 0 {
+            let first = bufs.iter().find(|buf| !buf.is_empty()).map_or(&[][..], |buf| &buf[..]);
+            return self.poll_write(cx, first);
+        }
+        self.arm(false);
+        let result = Pin::new(&mut self.socket).poll_write_vectored(cx, bufs);
+        self.write.update(result.is_pending() || matches!(result, Poll::Ready(Ok(n)) if n < bufs.iter().map(|b| b.len()).sum::<usize>()));
+        result
+    }
+
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
         this.arm(false);
@@ -229,6 +245,32 @@ mod tests {
         end = 20;
         assert_eq!(consume(&mut pos, &mut end, 29).unwrap(), Some(9));
         assert_eq!((pos, end), (0, 0));
+    }
+
+    #[tokio::test]
+    async fn vectored_writes_preserve_pending_header_order() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut reader = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        let mut out = Plain::from(listener.accept().await.unwrap().0);
+        let head = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n";
+        for pending in [false, true] {
+            out.arm(true);
+            if pending {
+                out.write_all(head).await.unwrap();
+            }
+            let mut pair = [IoSlice::new(if pending { &[] } else { head }), IoSlice::new(b"ok")];
+            let mut remaining = &mut pair[..];
+            while !remaining.is_empty() {
+                let n = out.write_vectored(remaining).await.unwrap();
+                assert!(n > 0);
+                IoSlice::advance_slices(&mut remaining, n);
+            }
+            assert!(!out.armed());
+            assert_eq!(out.end, 0);
+            let mut wire = vec![0; head.len() + 2];
+            reader.read_exact(&mut wire).await.unwrap();
+            assert_eq!(wire, [head.as_slice(), b"ok"].concat());
+        }
     }
 
     #[tokio::test]

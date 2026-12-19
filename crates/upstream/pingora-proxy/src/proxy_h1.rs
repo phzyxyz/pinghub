@@ -1577,7 +1577,12 @@ mod tests {
                 .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 8195\r\n\r\nabc")
                 .await
                 .unwrap();
-            client.read_serial_response_task().await.unwrap();
+            let HttpTask::Header(mut h, false) = client.read_serial_response_task().await.unwrap()
+            else {
+                panic!("missing response header");
+            };
+            assert!(client.resp_header().is_none());
+            h.insert_header("Connection", "close").unwrap();
             let first = client.read_body_bytes().await.unwrap().unwrap();
             assert_eq!(&first[..], b"abc");
             assert_eq!(client.body_bytes_received(), 3);
@@ -1724,6 +1729,100 @@ mod tests {
                 }
             }
             Ok(None)
+        }
+    }
+
+    #[tokio::test]
+    async fn response_prefix_preserves_framing_and_accounting() {
+        use tokio::io::AsyncReadExt;
+        for (method, status, declared, expected) in [
+            ("GET", 200, "3", "abc"),
+            ("GET", 200, "2", "ab"),
+            ("GET", 200, "0", ""),
+            ("HEAD", 200, "3", ""),
+            ("GET", 204, "3", ""),
+            ("GET", 304, "3", ""),
+            ("GET", 200, "chunked", "3\r\nabc\r\n0\r\n\r\n"),
+        ] {
+            let line = format!("{method} / HTTP/1.1\r\nHost: example.com\r\n\r\n");
+            let (mut session, mut reader) = request(&line).await;
+            let mut h = ResponseHeader::build(status, None).unwrap();
+            let key = if declared == "chunked" {
+                "Transfer-Encoding"
+            } else {
+                "Content-Length"
+            };
+            h.insert_header(key, declared).unwrap();
+            let pair = Batch::Pair([
+                HttpTask::Header(Box::new(h), false),
+                HttpTask::Body(Some(Bytes::from_static(b"abc")), true),
+            ]);
+            assert!(session.write_response_batch(pair).await.unwrap());
+            assert_eq!(
+                session.as_downstream().body_bytes_sent(),
+                expected.len().min(3)
+            );
+            drop(session);
+            let mut wire = String::new();
+            reader.read_to_string(&mut wire).await.unwrap();
+            assert_eq!(wire.split_once("\r\n\r\n").unwrap().1, expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn response_prefix_timeout_never_restarts_a_partial_reply() {
+        let (mut session, _blocked) = request("GET / HTTP/1.1\r\nHost: example.com\r\n\r\n").await;
+        session
+            .as_downstream_mut()
+            .set_write_timeout(Some(Duration::from_millis(50)));
+        let mut h = ResponseHeader::build(200, None).unwrap();
+        h.insert_header("Content-Length", "16384").unwrap();
+        let pair = Batch::Pair([
+            HttpTask::Header(Box::new(h), false),
+            HttpTask::Body(Some(Bytes::from(vec![b'x'; 16384])), true),
+        ]);
+        let e = time::timeout(Duration::from_secs(3), session.write_response_batch(pair))
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(e.etype(), &pingora_error::ErrorType::WriteTimedout);
+        assert!(session.as_downstream().response_written().is_some());
+        assert_eq!(session.as_downstream().body_bytes_sent(), 0);
+    }
+
+    #[tokio::test]
+    async fn response_prefix_short_writes_and_truncation() {
+        use tokio::io::AsyncReadExt;
+        for truncate in [true, false] {
+            let (mut session, mut reader) =
+                request("GET / HTTP/1.1\r\nHost: example.com\r\n\r\n").await;
+            let mut h = ResponseHeader::build(200, None).unwrap();
+            h.insert_header("Content-Length", "16385").unwrap();
+            let pair = Batch::Pair([
+                HttpTask::Header(Box::new(h), false),
+                HttpTask::Body(Some(Bytes::from(vec![b'x'; 16384])), false),
+            ]);
+            let receiver = async {
+                let mut wire = Vec::new();
+                reader.read_to_end(&mut wire).await.unwrap();
+                wire
+            };
+            let sender = async move {
+                assert!(!session.write_response_batch(pair).await.unwrap());
+                assert_eq!(session.as_downstream().body_bytes_sent(), 16384);
+                let tail = (!truncate).then(|| Bytes::from_static(b"!"));
+                let result = session
+                    .write_response_batch(Batch::One(HttpTask::Body(tail, true)))
+                    .await;
+                assert_eq!(result.is_err(), truncate);
+            };
+            let (wire, ()) = tokio::join!(receiver, sender);
+            let mut expected = vec![b'x'; 16384];
+            if !truncate {
+                expected.push(b'!');
+            }
+            let split = wire.windows(4).position(|b| b == b"\r\n\r\n").unwrap() + 4;
+            assert_eq!(&wire[split..], expected.as_slice());
         }
     }
 

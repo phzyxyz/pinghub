@@ -696,6 +696,15 @@ impl HttpSession {
             return Ok(());
         };
 
+        self.send_prepared_header(header, write_buf, flush).await
+    }
+
+    async fn send_prepared_header(
+        &mut self,
+        header: Box<ResponseHeader>,
+        write_buf: Bytes,
+        flush: bool,
+    ) -> Result<()> {
         match self.underlying_stream.write_all(&write_buf).await {
             Ok(()) => {
                 // flush the stream if 1xx header or there is no response body
@@ -710,6 +719,69 @@ impl HttpSession {
             }
             Err(e) => Error::e_because(WriteError, "writing response header", e),
         }
+    }
+
+    /// Modified for Pinghub. Both tasks have already passed all filters.
+    /// Offer an immediately available body prefix and its header together to
+    /// vectored transports. Never wait for the next chunk to fill a record.
+    #[doc(hidden)]
+    pub async fn write_response_prefix(
+        &mut self,
+        mut header: Box<ResponseHeader>,
+        body: Bytes,
+        end: bool,
+    ) -> Result<bool> {
+        use super::body::BodyMode;
+        use bytes::Buf;
+        if self.upgraded || header.status.is_informational() {
+            return Error::e_explain(WriteError, "expected a final HTTP response");
+        }
+        let Some((head, flush)) = self.prepare_response_header(&mut header)? else {
+            return Error::e_explain(WriteError, "response already committed");
+        };
+        let len = body.len();
+        if let BodyMode::ContentLength(total, 0) = self.body_writer.body_mode {
+            // Check the writer's actual framing, including HEAD, 204 and
+            // 304 suppression. A rewritten length takes the regular path.
+            if !flush
+                && len != 0
+                && len <= total
+                && end == (len == total)
+                && self.underlying_stream.is_write_vectored()
+            {
+                self.response_written = Some(header);
+                let deadline = self.write_timeout(len);
+                let write = async {
+                    // The chain tracks a short write on either side of the
+                    // boundary. Commit before I/O so errors cannot replay it.
+                    let mut frame = Buf::chain(head, body);
+                    self.underlying_stream
+                        .write_all_buf(&mut frame)
+                        .await
+                        .or_err(WriteError, "writing response prefix")?;
+                    self.body_writer.body_mode = BodyMode::ContentLength(total, len);
+                    self.body_bytes_sent += len;
+                    if end {
+                        self.finish_body().await?;
+                    }
+                    Ok(end)
+                };
+                return match deadline {
+                    Some(t) => timeout(t, write).await.unwrap_or_else(|_| {
+                        Error::e_explain(WriteTimedout, "writing response prefix timed out")
+                    }),
+                    None => write.await,
+                };
+            }
+        }
+        self.send_prepared_header(header, head, flush).await?;
+        if !self.body_writer.finished() && !body.is_empty() {
+            self.write_body(&body).await?;
+        }
+        if end {
+            self.finish_body().await?;
+        }
+        Ok(end || self.body_writer.finished())
     }
 
     /// Return the response header if it is already sent.
