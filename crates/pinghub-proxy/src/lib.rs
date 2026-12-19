@@ -2,6 +2,8 @@
 //! handshakes read a published map and never talk to the ACME client.
 
 mod admit;
+#[cfg(target_os = "linux")]
+mod fairness;
 mod forward;
 mod front;
 #[cfg(target_os = "linux")]
@@ -53,6 +55,29 @@ use pingora::{Error, ErrorSource, ErrorType, Result};
 use pingora_rustls::ResolvesServerCert;
 
 pub use health::HealthLoop;
+
+// The request and middleware own mutable strings. Reuse the small
+// allocations only after logging has finished. Never retain a request,
+// query, value slice or connection. One pair per thread at most.
+thread_local! {
+    static ROUTE_TEXT: std::cell::Cell<(String, String)> =
+        const { std::cell::Cell::new((String::new(), String::new())) };
+}
+
+fn route_text(host: &str, path: &str) -> (String, String) {
+    let (mut h, mut p) = ROUTE_TEXT.try_with(std::cell::Cell::take).unwrap_or_default();
+    h.push_str(host);
+    p.push_str(path);
+    (h, p)
+}
+
+fn return_route_text(mut host: String, mut path: String) {
+    if host.capacity() <= 256 && path.capacity() <= 256 && !path.is_empty() {
+        host.clear();
+        path.clear();
+        let _ = ROUTE_TEXT.try_with(|slot| slot.set((host, path)));
+    }
+}
 
 fn shared_name() -> Arc<str> {
     static EMPTY: std::sync::OnceLock<Arc<str>> = std::sync::OnceLock::new();
@@ -148,6 +173,8 @@ pub struct Hub {
     pub logs: Arc<LogHub>,
     pub traces: Arc<TraceHub>,
     admission: Arc<Admission>,
+    #[cfg(target_os = "linux")]
+    fairness: Option<fairness::Fairness>,
     upstream_tls: Arc<arc_swap::ArcSwap<upstream_tls::Book>>,
 }
 
@@ -207,6 +234,12 @@ pub struct Ctx {
     lane: Lane,
     conn_id: u64,
     live: Option<LiveConn>,
+    #[cfg(target_os = "linux")]
+    turn: Option<tokio::sync::OwnedSemaphorePermit>,
+    #[cfg(target_os = "linux")]
+    interactive: bool,
+    #[cfg(target_os = "linux")]
+    stream_started: bool,
     sized_in: bool,
     sized_out: bool,
     #[cfg(any(target_os = "linux", windows))]
@@ -289,6 +322,9 @@ impl Hub {
             logs,
             traces,
             admission: Admission::new(),
+            #[cfg(target_os = "linux")]
+            fairness: std::thread::available_parallelism().is_ok_and(|n| n.get() == 1)
+                .then(fairness::Fairness::new),
             upstream_tls: Arc::new(upstream_tls::book()),
         }
     }
@@ -349,6 +385,8 @@ impl Hub {
     }
 
     fn release_peer(&self, ctx: &mut Ctx) {
+        #[cfg(target_os = "linux")]
+        ctx.turn.take();
         ctx.held_peer.take();
     }
 }
@@ -539,17 +577,19 @@ impl Hub {
             if scan.bytes.saturating_add(target_len) > HEADER_BUDGET || scan.count > HEADER_COUNT {
                 None
             } else {
+                let host = if downstream.version == http::Version::HTTP_2 {
+                    downstream.uri.authority().map(|authority| authority.as_str()).or(scan.host)
+                } else {
+                    scan.host
+                };
+                let (host, path) = route_text(host.unwrap_or_default(), downstream.uri.path());
                 Some((
-                downstream.uri.path().to_string(),
+                    path,
                     downstream.uri.query().map(str::to_string).unwrap_or_default(),
                     static_method(downstream.method.as_str()),
                     scan.smuggled(),
                     scan.content_length(),
-                    if downstream.version == http::Version::HTTP_2 {
-                        downstream.uri.authority().map(|authority| authority.as_str()).or(scan.host)
-                    } else {
-                        scan.host
-                    }.unwrap_or("").to_string(),
+                    host,
                     scan.websocket,
                     scan.request_id
                         .filter(|value| !value.is_empty() && value.len() <= 80 && value.bytes().all(|byte| byte.is_ascii_graphic()))
@@ -795,6 +835,24 @@ impl Hub {
             bytes_in: ctx.bytes_in,
             bytes_out: ctx.bytes_out,
         });
+        // Only pace admitted, bounded HTTP/1 exchanges before choosing a
+        // peer. Never hold up upgrades, streaming uploads or 100 Continue.
+        #[cfg(target_os = "linux")]
+        if let Some(fairness) = &self.fairness {
+            if fairness.busy(ctx.started) && ctx.lane == Lane::Http
+                && matches!(ctx.protocol.http, Some(HttpVersion::Http10 | HttpVersion::Http11))
+                && ctx.bytes_in <= 8192
+            {
+                let req = session.as_downstream().req_header();
+                if req.method != http::Method::CONNECT
+                    && !req.headers.contains_key(http::header::EXPECT)
+                    && !req.headers.contains_key(http::header::UPGRADE)
+                    && !req.headers.contains_key(http::header::TRANSFER_ENCODING)
+                {
+                    ctx.turn = Box::pin(fairness.turn(ctx.started)).await;
+                }
+            }
+        }
         if expects_continue(session.as_downstream().req_header()) {
             session.as_downstream_mut().write_continue_response().await?;
         }
@@ -1036,6 +1094,12 @@ impl ProxyHttp for Hub {
             lane: Lane::Http,
             conn_id: 0,
             live: None,
+            #[cfg(target_os = "linux")]
+            turn: None,
+            #[cfg(target_os = "linux")]
+            interactive: false,
+            #[cfg(target_os = "linux")]
+            stream_started: false,
             sized_in: false,
             sized_out: false,
             #[cfg(any(target_os = "linux", windows))]
@@ -1222,6 +1286,10 @@ impl ProxyHttp for Hub {
         ctx: &mut Self::CTX,
     ) -> Result<()> {
         let status = upstream.status.as_u16();
+        #[cfg(target_os = "linux")]
+        if status == 101 || status >= 200 {
+            ctx.turn.take();
+        }
         match upstream_status_action(status, can_retry_status(ctx), &ctx.retry_statuses) {
             StatusAction::Recover => {
                 if let Some(slot) = &ctx.slot {
@@ -1430,6 +1498,12 @@ impl ProxyHttp for Hub {
             }
         }
         let mime = media_type(kind);
+        #[cfg(target_os = "linux")]
+        {
+            ctx.interactive = (ctx.websocket && status == 101)
+                || (status == 200 && (is_native_grpc(mime)
+                    || mime.eq_ignore_ascii_case("text/event-stream")));
+        }
         if is_native_grpc(mime) {
             ctx.protocol.grpc = Some(grpc_outcome(&upstream.headers));
         }
@@ -1643,6 +1717,15 @@ impl ProxyHttp for Hub {
             .and_then(|live| live.meter.as_ref()).zip(body.as_ref())
         {
             meter.add_outbound(chunk.len() as u64);
+            #[cfg(target_os = "linux")]
+            if ctx.interactive && !chunk.is_empty() {
+                if ctx.stream_started {
+                    if let Some(fairness) = &self.fairness {
+                        fairness.progress(Instant::now());
+                    }
+                }
+                ctx.stream_started = true;
+            }
         }
         Ok(None)
     }
@@ -1739,6 +1822,11 @@ impl ProxyHttp for Hub {
             bytes_in: ctx.bytes_in,
             bytes_out: ctx.bytes_out,
         });
+        } else {
+            return_route_text(
+                std::mem::take(&mut ctx.request.host),
+                std::mem::take(&mut ctx.request.path),
+            );
         }
     }
 
@@ -3990,6 +4078,19 @@ mod header_tests {
         assert_eq!(session.get_read_timeout(), Some(Duration::from_secs(3600)));
         assert_eq!(session.get_write_timeout(), Some(Duration::from_secs(3600)));
         drop(client);
+    }
+
+    #[test]
+    fn route_text_keeps_only_two_small_empty_allocations() {
+        let (a, b) = super::route_text("previous.example", "/private");
+        super::return_route_text(a, b);
+        let (a, b) = super::route_text("", "/a");
+        assert!(a.is_empty());
+        assert_eq!(b, "/a");
+        super::return_route_text(a, "x".repeat(257));
+        assert_eq!(super::ROUTE_TEXT.take().1.capacity(), 0);
+        let (a, b) = super::route_text("other.test", "/b");
+        assert_eq!((a.as_str(), b.as_str()), ("other.test", "/b"));
     }
 
     #[test]
