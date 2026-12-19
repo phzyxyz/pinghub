@@ -25,7 +25,8 @@ use std::str;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-use super::body::{BodyReader, BodyWriter};
+// Modified for Pinghub. Deliver an exact, fully preread body from the header buffer.
+use super::body::{BodyReader, BodyWriter, ParseState};
 use super::common::*;
 use crate::protocols::http::HttpTask;
 use crate::protocols::{Digest, SocketAddr, Stream, UniqueID, UniqueIDType};
@@ -271,9 +272,11 @@ impl HttpSession {
 
         loop {
             if parse_existing_buffer {
-                let mut headers = [httparse::EMPTY_HEADER; MAX_HEADERS];
-                let mut resp = httparse::Response::new(&mut headers);
-                let parsed = parse_resp_buffer(&mut resp, &self.response_header_read_buf);
+                // httparse exposes only the entries it has initialized.
+                let mut headers = [std::mem::MaybeUninit::uninit(); MAX_HEADERS];
+                let mut resp = httparse::Response::new(&mut []);
+                let parsed =
+                    parse_resp_buffer(&mut resp, &self.response_header_read_buf, &mut headers);
                 match parsed {
                     HeaderParseState::Complete(s) => {
                         let total_read = self.response_header_read_buf.len();
@@ -473,10 +476,31 @@ impl HttpSession {
             .await
     }
 
+    // Only a validated, nonempty, fixed-length response can reach this
+    // state with no body buffer. Do not consume informational headers,
+    // partial bodies, protocol switches, or bytes beyond the exact end.
+    fn take_complete_preread(&mut self) -> Option<BufRef> {
+        let ParseState::Partial(0, len) = self.body_reader.body_state else {
+            return None;
+        };
+        if self.body_reader.body_buf.is_some()
+            || len == 0
+            || self.preread_body.as_ref()?.len() != len
+        {
+            return None;
+        }
+        self.body_reader.body_state = ParseState::Complete(len);
+        self.body_recv = self.body_recv.saturating_add(len);
+        self.preread_body.take()
+    }
+
     /// Read the response body into the internal buffer.
     /// Return `Ok(Some(ref)) after a successful read.
     /// Return `Ok(None)` if there is no more body to read.
     pub async fn read_body_ref(&mut self) -> Result<Option<&[u8]>> {
+        if let Some(body) = self.take_complete_preread() {
+            return Ok(Some(body.get(&self.buf)));
+        }
         let result = match self.read_timeout {
             Some(t) => match timeout(t, self.do_read_body()).await {
                 Ok(res) => res,
@@ -496,6 +520,15 @@ impl HttpSession {
 
     /// Similar to [`Self::read_body_ref`] but return `Bytes` instead of a slice reference.
     pub async fn read_body_bytes(&mut self) -> Result<Option<Bytes>> {
+        if let Some(body) = self.take_complete_preread() {
+            // A filter can retain the result. Avoid pinning a large header
+            // allocation behind a small payload.
+            return Ok(Some(if self.buf.len() <= INIT_HEADER_BUF_SIZE {
+                body.get_bytes(&self.buf)
+            } else {
+                Bytes::copy_from_slice(body.get(&self.buf))
+            }));
+        }
         let read = self.read_body_ref().await?;
         Ok(read.map(Bytes::copy_from_slice))
     }
@@ -711,7 +744,15 @@ impl HttpSession {
                 // if chunked encoding, content-length should be ignored
                 self.body_reader.init_chunked(preread_body);
             } else if let Some(cl) = self.get_content_length().unwrap_or(None) {
-                self.body_reader.init_content_length(cl, preread_body);
+                if cl != 0 && cl == preread_body.len() {
+                    // Keep the framing state incomplete until the caller actually
+                    // consumes the payload. No socket read or scratch buffer needed.
+                    self.body_reader.body_state = ParseState::Partial(0, cl);
+                } else {
+                    // Includes overread. The ordinary reader tracks excess bytes
+                    // and prevents unsafe reuse even when the payload is empty.
+                    self.body_reader.init_content_length(cl, preread_body);
+                }
             } else {
                 self.body_reader.init_close_delimited(preread_body);
                 self.close_delimited_resp = true;
@@ -883,14 +924,15 @@ impl HttpSession {
 }
 
 #[inline]
-fn parse_resp_buffer<'buf>(
-    resp: &mut httparse::Response<'_, 'buf>,
+fn parse_resp_buffer<'h, 'buf>(
+    resp: &mut httparse::Response<'h, 'buf>,
     buf: &'buf [u8],
+    headers: &'h mut [std::mem::MaybeUninit<httparse::Header<'buf>>],
 ) -> HeaderParseState {
     let mut parser = httparse::ParserConfig::default();
     parser.allow_spaces_after_header_name_in_responses(true);
     parser.allow_obsolete_multiline_headers_in_responses(true);
-    let res = match parser.parse_response(resp, buf) {
+    let res = match parser.parse_response_with_uninit_headers(resp, buf, headers) {
         Ok(s) => s,
         Err(e) => {
             return HeaderParseState::Invalid(e);

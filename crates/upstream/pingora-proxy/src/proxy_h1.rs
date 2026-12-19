@@ -1313,6 +1313,103 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn h1_header_limits_apply_to_both_sides_of_the_proxy() {
+        for count in [256, 257] {
+            let fields = "X: v\r\n".repeat(count - 1);
+            let (io, mut peer) = tokio::io::duplex(4096);
+            let mut downstream = Session::new_h1(Box::new(io));
+            peer.write_all(
+                format!("GET / HTTP/1.1\r\nHost: example.test\r\n{fields}\r\n").as_bytes(),
+            )
+            .await
+            .unwrap();
+            let request = downstream.read_request().await;
+            let (io, mut peer) = tokio::io::duplex(4096);
+            let mut upstream = HttpSessionV1::new(Box::new(io));
+            peer.write_all(
+                format!("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n{fields}\r\n").as_bytes(),
+            )
+            .await
+            .unwrap();
+            let response = upstream.read_response().await;
+            if count == 256 {
+                assert!(request.unwrap());
+                response.unwrap();
+                assert_eq!(downstream.req_header().headers.len(), count);
+                assert_eq!(upstream.resp_header().unwrap().headers.len(), count);
+            } else {
+                assert!(request.is_err());
+                assert!(response.is_err());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn fixed_preread_advances_once_and_keeps_overread_nonreusable() {
+        for (raw, valid) in [
+            ("Content-Length: 3\r\n\r\nabc", true),
+            ("Content-Length: 3\r\nContent-Length: 3\r\n\r\nabc", true),
+            ("Content-Length: 3\r\n\r\nabcX", false),
+            (
+                "Content-Length: 3\r\n\r\nabcHTTP/1.1 204 No Content\r\n\r\n",
+                false,
+            ),
+        ] {
+            for borrowed in [true, false] {
+                let (io, mut peer) = tokio::io::duplex(4096);
+                let mut client = HttpSessionV1::new(Box::new(io));
+                peer.write_all(format!("HTTP/1.1 200 OK\r\n{raw}").as_bytes())
+                    .await
+                    .unwrap();
+                client.read_response().await.unwrap();
+                assert!(!client.is_body_done());
+                assert_eq!(client.body_bytes_received(), 0);
+                if borrowed {
+                    assert_eq!(client.read_body_ref().await.unwrap().unwrap(), b"abc");
+                } else {
+                    assert_eq!(
+                        &client.read_body_bytes().await.unwrap().unwrap()[..],
+                        b"abc"
+                    );
+                }
+                assert!(client.is_body_done());
+                assert!(client.read_body_bytes().await.unwrap().is_none());
+                assert_eq!(client.body_bytes_received(), 3);
+                client.respect_keepalive();
+                assert_eq!(client.reuse().await.is_some(), valid);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn delayed_fixed_body_and_informational_headers_preserve_boundaries() {
+        let (io, mut peer) = tokio::io::duplex(4096);
+        let mut client = HttpSessionV1::new(Box::new(io));
+        peer.write_all(
+            b"HTTP/1.1 103 Early Hints\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\na",
+        )
+        .await
+        .unwrap();
+        client.read_response().await.unwrap();
+        assert_eq!(client.get_status().unwrap().as_u16(), 103);
+        client.read_response().await.unwrap();
+        assert_eq!(client.get_status().unwrap().as_u16(), 200);
+        assert_eq!(client.read_body_ref().await.unwrap().unwrap(), b"a");
+        assert!(!client.is_body_done());
+        peer.write_all(b"bc").await.unwrap();
+        assert_eq!(&client.read_body_bytes().await.unwrap().unwrap()[..], b"bc");
+        assert_eq!(client.body_bytes_received(), 3);
+        assert!(client.is_body_done());
+
+        let (io, mut peer) = tokio::io::duplex(4096);
+        let mut client = HttpSessionV1::new(Box::new(io));
+        peer.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\nContent-Length: 4\r\n\r\nabc")
+            .await
+            .unwrap();
+        assert!(client.read_response().await.is_err());
+    }
+
+    #[tokio::test]
     async fn serial_gate_checks_both_sides_of_filters() {
         let (mut session, _client) = request("GET / HTTP/1.1\r\nHost: example.com\r\n\r\n").await;
         let req = session.req_header().clone();

@@ -331,9 +331,21 @@ impl HttpSession {
 
             // Use loop as GOTO to retry escaped request buffer, not a real loop
             loop {
+                // Only the optional, patched parser requires prefilled slots.
+                #[cfg(feature = "patched_http1")]
                 let mut headers = [httparse::EMPTY_HEADER; MAX_HEADERS];
+                #[cfg(feature = "patched_http1")]
                 let mut req = httparse::Request::new(&mut headers);
-                let parsed = parse_req_buffer(&mut req, &buf);
+                #[cfg(feature = "patched_http1")]
+                let result = req.parse_unchecked(&buf);
+
+                #[cfg(not(feature = "patched_http1"))]
+                let mut headers = [std::mem::MaybeUninit::uninit(); MAX_HEADERS];
+                #[cfg(not(feature = "patched_http1"))]
+                let mut req = httparse::Request::new(&mut []);
+                #[cfg(not(feature = "patched_http1"))]
+                let result = req.parse_with_uninit_headers(&buf, &mut headers);
+                let parsed = parse_req_result(result);
                 match parsed {
                     HeaderParseState::Complete(s) => {
                         self.raw_header = Some(BufRef(0, s));
@@ -1796,23 +1808,8 @@ fn escape_illegal_request_line(buf: &BytesMut) -> Option<BytesMut> {
 }
 
 #[inline]
-fn parse_req_buffer<'buf>(
-    req: &mut httparse::Request<'_, 'buf>,
-    buf: &'buf [u8],
-) -> HeaderParseState {
-    use httparse::Result;
-
-    #[cfg(feature = "patched_http1")]
-    fn parse<'buf>(req: &mut httparse::Request<'_, 'buf>, buf: &'buf [u8]) -> Result<usize> {
-        req.parse_unchecked(buf)
-    }
-
-    #[cfg(not(feature = "patched_http1"))]
-    fn parse<'buf>(req: &mut httparse::Request<'_, 'buf>, buf: &'buf [u8]) -> Result<usize> {
-        req.parse(buf)
-    }
-
-    let res = match parse(req, buf) {
+fn parse_req_result(result: httparse::Result<usize>) -> HeaderParseState {
+    let res = match result {
         Ok(s) => s,
         Err(e) => {
             return HeaderParseState::Invalid(e);
