@@ -897,14 +897,22 @@ impl Session {
         }
     }
 
-    pub async fn write_response_tasks(&mut self, mut tasks: Vec<HttpTask>) -> Result<bool> {
+    pub async fn write_response_tasks(&mut self, tasks: Vec<HttpTask>) -> Result<bool> {
+        self.write_response_batch(task_pipe::Batch::Many(tasks))
+            .await
+    }
+
+    async fn write_response_batch(&mut self, mut tasks: task_pipe::Batch) -> Result<bool> {
         let mut seen_upgraded = self.downstream_task_seen_upgraded || self.was_upgraded();
-        for task in tasks.iter_mut() {
+        for task in tasks.tasks() {
             self.downstream_response_task_filter(task, &mut seen_upgraded)
                 .await?;
         }
         self.downstream_task_seen_upgraded = seen_upgraded;
-        self.downstream_session.response_duplex_vec(tasks).await
+        match (&mut *self.downstream_session, tasks) {
+            (HttpSession::H1(s), task_pipe::Batch::One(task)) => s.response_duplex(task).await,
+            (session, batch) => session.response_duplex_vec(batch.into_vec()).await,
+        }
     }
 
     /// Mark the upstream headers as modified by caching. This should lead to range filters being
@@ -2207,6 +2215,30 @@ mod tests {
             "upgrade payload must not be chunk framed: {:?}",
             String::from_utf8_lossy(written)
         );
+    }
+
+    #[tokio::test]
+    async fn single_upgrade_tasks_keep_protocol_checks_and_raw_framing() {
+        use crate::task_pipe::Batch::One;
+        let written = Arc::new(Mutex::new(Vec::new()));
+        let mut session = new_upgrade_request_session(written.clone()).await;
+        let payload = || HttpTask::UpgradedBody(Some(Bytes::from_static(b"hello")), true);
+        let err = session
+            .write_response_batch(One(payload()))
+            .await
+            .unwrap_err();
+        assert_eq!(err.etype(), &InvalidHTTPHeader);
+        assert!(written.lock().unwrap().is_empty());
+        let mut session = new_upgrade_request_session(written.clone()).await;
+        session
+            .write_response_batch(One(HttpTask::Header(
+                Box::new(upgrade_response_header()),
+                false,
+            )))
+            .await
+            .unwrap();
+        assert!(session.write_response_batch(One(payload())).await.unwrap());
+        assert_raw_upgrade_payload(&written.lock().unwrap());
     }
 
     #[tokio::test]

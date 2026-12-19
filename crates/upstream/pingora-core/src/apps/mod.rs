@@ -215,6 +215,17 @@ impl ReusedHttpStream {
 /// This trait defines the interface of an HTTP application.
 #[async_trait]
 pub trait HttpServerApp {
+    // Modified for Pinghub. Choose the stream executor before spawning.
+    // The accept loop and the connection driver stay on the owning runtime.
+    #[doc(hidden)]
+    fn spawn_h2<F>(&self, task: F)
+    where
+        Self: Sized,
+        F: std::future::Future<Output = ()> + Send + 'static,
+    {
+        pingora_runtime::current_handle().spawn(task);
+    }
+
     /// Similar to the [`ServerApp`], this function is called whenever a new HTTP session is established.
     ///
     /// After successful processing, [`ServerSession::finish()`] can be
@@ -329,7 +340,7 @@ where
                 |h2_stream, guard| {
                     let app = app.clone();
                     let shutdown = shutdown_for_session.clone();
-                    pingora_runtime::current_handle().spawn(async move {
+                    self.spawn_h2(async move {
                         // hold `guard` for the session's lifetime so the accept
                         // loop's idle timeout sees this connection as busy.
                         let _guard = guard;

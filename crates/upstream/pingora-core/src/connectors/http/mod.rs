@@ -13,6 +13,7 @@
 // limitations under the License.
 
 //! Connecting to HTTP servers
+// Modified for Pinghub. Isolate cold negotiation state from pooled requests.
 
 use crate::connectors::http::custom::Connection;
 use crate::connectors::ConnectorOptions;
@@ -83,7 +84,7 @@ where
                 return Ok((HttpSession::H1(h1), true));
             }
             // Step 3: Try and create a new Custom session
-            let (connection, reused) = self.custom.get_http_session(peer).await?;
+            let (connection, reused) = Box::pin(self.custom.get_http_session(peer)).await?;
             // We create the Connector before TLS, so we need to make sure that the server also supports the same custom protocol
             match connection {
                 Connection::Session(s) => {
@@ -127,7 +128,7 @@ where
                     return Ok((HttpSession::H1(h1), true));
                 }
             }
-            let session = self.h2.new_http_session(peer).await?;
+            let session = Box::pin(self.h2.new_http_session(peer)).await?;
             Ok((session, false))
         }
     }

@@ -13,7 +13,7 @@
 // limitations under the License.
 
 // Modified for Pinghub. Use borrowed bounded task pipes and one response batch.
-use crate::task_pipe;
+use crate::task_pipe::{self, Batch};
 use futures::future::OptionFuture;
 use futures::{FutureExt, StreamExt};
 
@@ -199,14 +199,19 @@ where
             // Never wait for a body to flush headers or read past a boundary.
             let pair = matches!(&first, HttpTask::Header(h, false)
                 if !h.status.is_informational() && h.headers.contains_key(header::CONTENT_LENGTH));
-            let mut tasks = Vec::with_capacity(if pair { 2 } else { 1 });
-            tasks.push(first);
-            if pair {
-                if let Some(task) = client.read_response_task().now_or_never() {
-                    tasks.push(task.unwrap_or_else(|e| HttpTask::Failed(e.into_up())));
-                }
-            }
-            let last = tasks.last().expect("batch has at least one task");
+            let second = if pair {
+                client.read_response_task().now_or_never()
+            } else {
+                None
+            };
+            let mut tasks = match second {
+                Some(task) => Batch::Many(vec![
+                    first,
+                    task.unwrap_or_else(|e| HttpTask::Failed(e.into_up())),
+                ]),
+                None => Batch::One(first),
+            };
+            let last = tasks.tasks().last().expect("batch has at least one task");
             let end = last.is_end();
             let reusable = end && !matches!(last, HttpTask::Failed(_)) && !client.was_upgraded();
             let done = self
@@ -490,7 +495,7 @@ where
         self.filter_h1_batch(
             session,
             ctx,
-            rx.batch(initial_task),
+            rx.batch_or_one(initial_task),
             serve_from_cache,
             range_body_filter,
             response_state,
@@ -502,7 +507,7 @@ where
         &self,
         session: &mut Session,
         ctx: &mut SV::CTX,
-        mut tasks: Vec<HttpTask>,
+        mut tasks: Batch,
         serve_from_cache: &mut ServeFromCache,
         range_body_filter: &mut RangeBodyFilter,
         response_state: &mut ResponseStateMachine,
@@ -512,7 +517,7 @@ where
         SV::CTX: Send + Sync,
     {
         let mut filtered = 0;
-        for slot in &mut tasks {
+        for slot in tasks.tasks() {
             let mut t = std::mem::replace(slot, HttpTask::Done);
             if session.cache.enabled() && self.revalidate_or_stale(session, &mut t, ctx).await {
                 serve_from_cache.enable();
@@ -551,8 +556,12 @@ where
             return Ok(None);
         }
 
-        tasks.truncate(filtered);
-        let response_done = session.write_response_tasks(tasks).await?;
+        match &mut tasks {
+            Batch::One(_) if filtered == 0 => tasks = Batch::Many(Vec::new()),
+            Batch::Many(list) => list.truncate(filtered),
+            _ => {}
+        }
+        let response_done = session.write_response_batch(tasks).await?;
 
         Ok(Some(response_done))
     }

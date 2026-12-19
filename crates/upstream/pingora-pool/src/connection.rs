@@ -213,9 +213,10 @@ impl<S> ConnectionPool<S> {
     }
 
     fn try_remove_empty_node(&self, key: GroupKey) {
-        self.pools.remove_if(&key, |_, group| {
-            matches!(group, Group::Shared(node) if node.is_empty())
-        });
+        self.pools.remove_if(
+            &key,
+            |_, group| matches!(group, Group::Shared(node) if node.is_empty()),
+        );
     }
 
     // Take a specific socket on eviction, or the next available one on reuse.
@@ -289,7 +290,8 @@ impl<S> ConnectionPool<S> {
                 Group::Shared(node) => node.insert(meta.id, connection),
                 Group::Single(..) => {
                     let node = Arc::new(PoolNode::new());
-                    let Group::Single(id, first) = entry.insert(Group::Shared(Arc::clone(&node))) else {
+                    let Group::Single(id, first) = entry.insert(Group::Shared(Arc::clone(&node)))
+                    else {
                         unreachable!("entry is exclusively held");
                     };
                     node.insert(id, first);
@@ -429,6 +431,89 @@ impl<S> ConnectionPool<S> {
     }
 }
 
+/// One idle period. A watcher borrows the stream for a single nonblocking
+/// poll, never while sleeping. A subsequent release gets a fresh slot.
+pub struct Idle<T> {
+    stream: Mutex<Option<T>>,
+    expires: Option<(std::time::Instant, Duration)>,
+}
+
+impl<T> Idle<T> {
+    pub fn new(stream: T, limit: Option<Duration>) -> Self {
+        Self {
+            stream: Mutex::new(Some(stream)),
+            expires: limit.map(|limit| (std::time::Instant::now(), limit)),
+        }
+    }
+
+    fn remaining(&self) -> Option<Duration> {
+        self.expires
+            .map(|(start, limit)| limit.saturating_sub(start.elapsed()))
+    }
+
+    /// Atomically claim the socket even if its watcher hasn't started.
+    /// The caller must still validate the peer and check for pending data.
+    pub fn checkout(&self) -> Option<T> {
+        let stream = self.stream.lock().take()?;
+        if self.remaining() == Some(Duration::ZERO) {
+            return None;
+        }
+        Some(stream)
+    }
+}
+
+impl<T: AsyncRead + Unpin> ConnectionPool<Arc<Idle<T>>> {
+    /// Health check an idle stream. Only the winner of the take can close
+    /// it. Keep its descriptor alive until removal from both pool indices.
+    pub async fn watch_idle(
+        &self,
+        idle: Arc<Idle<T>>,
+        meta: &ConnectionMeta,
+        notify_evicted: Arc<Notify>,
+        watch_use: oneshot::Receiver<bool>,
+    ) -> bool {
+        use std::{future::poll_fn, pin::Pin, task::Poll};
+        let read = poll_fn(|cx| {
+            let mut slot = idle.stream.lock();
+            let Some(stream) = slot.as_mut() else {
+                return Poll::Ready(None);
+            };
+            let mut byte = [0u8; 1];
+            let mut buf = tokio::io::ReadBuf::new(&mut byte);
+            let result = std::task::ready!(Pin::new(stream).poll_read(cx, &mut buf));
+            // A read, including EOF or error, disqualifies the socket.
+            // Take under the same lock so checkout cannot miss that byte.
+            Poll::Ready(
+                slot.take()
+                    .map(|stream| (stream, result, !buf.filled().is_empty())),
+            )
+        });
+        let evicted = notify_evicted.notified();
+        tokio::pin!(evicted);
+        let remaining = idle.remaining();
+        let closed = tokio::select! {
+            biased;
+            event = watch_use => return event.is_err() && evicted.now_or_never().is_some(),
+            _ = &mut evicted => return true,
+            result = read => result.map(|(stream, result, data)| {
+                if data {
+                    warn!("Data received on idle client connection, close it");
+                } else if let Err(e) = result {
+                    debug!("idle connection read error: {e:?}");
+                }
+                stream
+            }),
+            _ = sleep(remaining.unwrap_or(Duration::MAX)), if remaining.is_some() => {
+                idle.stream.lock().take()
+            },
+        };
+        if let Some(_stream) = closed {
+            self.pop_closed(meta);
+        }
+        false
+    }
+}
+
 async fn read_with_timeout<S>(
     mut connection: OwnedMutexGuard<S>,
     timeout_duration: Option<Duration>,
@@ -456,6 +541,68 @@ mod tests {
     use log::debug;
     use tokio::sync::Mutex as AsyncMutex;
     use tokio_test::io::{Builder, Mock};
+
+    #[tokio::test]
+    async fn parked_watcher_cannot_read_or_evict_a_later_lease() {
+        use tokio::io::AsyncWriteExt;
+        let pool = ConnectionPool::new(1);
+        let meta = ConnectionMeta::new(1, 42);
+        let (io, mut peer) = tokio::io::duplex(16);
+        let slot = Arc::new(Idle::new(io, None));
+        let (eviction, used) = pool.put(&meta, slot.clone());
+        let mut old = Box::pin(pool.watch_idle(slot.clone(), &meta, eviction, used));
+        assert!(futures::poll!(&mut old).is_pending());
+        let io = pool.get(&1).unwrap().checkout().unwrap();
+        assert!(slot.checkout().is_none());
+        let next = Arc::new(Idle::new(io, None));
+        let (_eviction, _used) = pool.put(&meta, next);
+        peer.write_all(b"a").await.unwrap();
+        assert!(!old.await);
+        let mut live = pool.get(&1).unwrap().checkout().unwrap();
+        assert_eq!(live.read_u8().await.unwrap(), b'a');
+    }
+
+    #[tokio::test]
+    async fn idle_read_and_eof_disqualify_the_stream_before_checkout() {
+        use tokio::io::AsyncWriteExt;
+        for sent in [false, true] {
+            let pool = ConnectionPool::new(1);
+            let meta = ConnectionMeta::new(1, 42);
+            let (io, mut peer) = tokio::io::duplex(16);
+            let slot = Arc::new(Idle::new(io, None));
+            let (eviction, used) = pool.put(&meta, slot.clone());
+            if sent {
+                peer.write_all(b"unexpected").await.unwrap();
+            }
+            drop(peer);
+            assert!(!pool.watch_idle(slot.clone(), &meta, eviction, used).await);
+            assert!(pool.get(&1).is_none());
+            assert!(slot.checkout().is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn idle_expiry_and_capacity_eviction_are_distinct() {
+        let pool = ConnectionPool::new(1);
+        let meta = ConnectionMeta::new(1, 42);
+        let make = |limit| {
+            let (io, peer) = tokio::io::duplex(16);
+            (Arc::new(Idle::new(io, limit)), peer)
+        };
+        let (expired, _peer) = make(Some(Duration::ZERO));
+        assert!(expired.checkout().is_none());
+        let (timed, _peer) = make(Some(Duration::from_millis(5)));
+        let (eviction, used) = pool.put(&meta, timed.clone());
+        assert!(!pool.watch_idle(timed.clone(), &meta, eviction, used).await);
+        assert!(pool.get(&1).is_none());
+        assert!(timed.checkout().is_none());
+        let (old, _peer) = make(None);
+        let (eviction, used) = pool.put(&meta, old.clone());
+        let (new, _new_peer) = make(None);
+        let _signals = pool.put(&ConnectionMeta::new(2, 43), new);
+        assert!(pool.watch_idle(old, &meta, eviction, used).await);
+        assert!(pool.get(&2).unwrap().checkout().is_some());
+    }
 
     fn pool_len<S>(pool: &ConnectionPool<S>) -> usize {
         pool.pools.len()

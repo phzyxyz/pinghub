@@ -18,8 +18,10 @@ the checksums and preserve the license files. Use the workspace tests and
 the release inventory checks before shipping any update.
 
 Local changes add a prevalidated header insertion API, clone HTTP parts
-directly and store single idle connections inline. The transport's idle
-monitoring and socket checks still come from the locked pingora-core.
+directly and store single idle connections inline. The transport borrows each idle stream only during a nonblocking
+read poll. Checkout takes exclusive ownership and checks the idle deadline,
+peer identity and pending bytes. Only the owner may remove a closed socket.
+Cold connection setup is boxed separately from the pooled request path.
 The manifests disable publishing and omit upstream benchmarks.
 The proxy manifest targets the rustls build used by Pinghub. The core library is a path patch outside
 the workspace to avoid its standalone network tests and dev dependencies.
@@ -37,3 +39,9 @@ Hub handles compression in its policy filters and omits the disabled
 module. Session and application context are constructed in the same
 future that uses them. HTTP 101 requires an upgrade request downstream
 and also upstream when a forwarded request is present.
+
+HTTP/2 applications can select a runtime before spawning a stream. The
+connection driver stays on its original reactor. Pinghub keeps the idle
+guard and worker count with the single task. HTTP/1 response batches keep
+a lone task inline, including upgraded payloads. The same filters, upgrade
+checks, flow control and single-task writer apply.

@@ -37,6 +37,13 @@ impl Queue {
         task
     }
 
+    fn push(&mut self, task: HttpTask) -> Option<Waker> {
+        let tail = (self.head + self.len) % TASK_BUFFER_SIZE;
+        self.slots[tail] = Some(task);
+        self.len += 1;
+        self.reader.take()
+    }
+
     fn full(&self) -> bool {
         self.len + self.reserved >= TASK_BUFFER_SIZE
     }
@@ -120,8 +127,25 @@ impl Sender<'_> {
     }
 
     pub(super) async fn send(&self, task: HttpTask) -> Result<(), SendError<()>> {
-        self.reserve().await?.send(task);
-        Ok(())
+        // A task already in hand needs no separate capacity reservation.
+        let mut task = Some(task);
+        poll_fn(|cx| {
+            let budget = std::task::ready!(poll_proceed(cx));
+            let mut q = self.pipe.0.lock().unwrap();
+            if q.receiver_done {
+                return Poll::Ready(Err(SendError(())));
+            }
+            if q.full() {
+                register(&mut q.writer, cx.waker());
+                return Poll::Pending;
+            }
+            let reader = q.push(task.take().expect("polled after send"));
+            drop(q);
+            budget.made_progress();
+            wake(reader);
+            Poll::Ready(Ok(()))
+        })
+        .await
     }
 }
 
@@ -132,10 +156,7 @@ impl Permit<'_> {
         if q.receiver_done {
             return;
         }
-        let tail = (q.head + q.len) % TASK_BUFFER_SIZE;
-        q.slots[tail] = Some(task);
-        q.len += 1;
-        let reader = q.reader.take();
+        let reader = q.push(task);
         drop(q);
         wake(reader);
     }
@@ -149,6 +170,29 @@ impl Drop for Permit<'_> {
             let writer = q.writer.take();
             drop(q);
             wake(writer);
+        }
+    }
+}
+
+// Most WebSocket reads deliver one payload. Keep that task inline
+// through the same filters and writer used by coalesced batches.
+pub(super) enum Batch {
+    One(HttpTask),
+    Many(Vec<HttpTask>),
+}
+
+impl Batch {
+    pub(super) fn tasks(&mut self) -> &mut [HttpTask] {
+        match self {
+            Self::One(task) => std::slice::from_mut(task),
+            Self::Many(tasks) => tasks,
+        }
+    }
+
+    pub(super) fn into_vec(self) -> Vec<HttpTask> {
+        match self {
+            Self::One(task) => vec![task],
+            Self::Many(tasks) => tasks,
         }
     }
 }
@@ -177,16 +221,23 @@ impl Receiver<'_> {
     // Snapshot the batch before any filter can yield. The first task may
     // have been buffered separately while a cache write was pending.
     pub(super) fn batch(&mut self, first: HttpTask) -> Vec<HttpTask> {
+        self.batch_or_one(first).into_vec()
+    }
+
+    pub(super) fn batch_or_one(&mut self, first: HttpTask) -> Batch {
         let mut q = self.pipe.0.lock().unwrap();
+        if q.len == 0 {
+            return Batch::One(first);
+        }
         let mut batch = Vec::with_capacity(1 + q.len);
         batch.push(first);
-        let writer = if q.len > 0 { q.writer.take() } else { None };
+        let writer = q.writer.take();
         while let Some(task) = q.pop() {
             batch.push(task);
         }
         drop(q);
         wake(writer);
-        batch
+        Batch::Many(batch)
     }
 }
 

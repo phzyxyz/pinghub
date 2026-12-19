@@ -85,26 +85,22 @@ fn place(slots: &Weak<[Slot]>) -> Option<(Held, Option<Handle>)> {
     Some((Held(selected.streams.clone()), handle))
 }
 
-// Dropping a JoinHandle detaches the stream. Instead the owner cancels
-// all outstanding work if Pingora drops its handler during shutdown.
-async fn on_sibling<T: Send + 'static>(
-    handle: Handle,
+// One stream, one task. The task owns both the placement count and
+// Pingora's idle guard. Runtime shutdown drops both even before first poll.
+fn dispatch_stream<T: Send + 'static>(
+    slots: &Weak<[Slot]>,
     task: impl Future<Output = T> + Send + 'static,
-) -> Option<T> {
-    struct Stop(tokio::task::AbortHandle);
-    impl Drop for Stop {
-        fn drop(&mut self) {
-            self.0.abort();
-        }
-    }
-    let stream = handle.spawn(task);
-    let _stop = Stop(stream.abort_handle());
-    match stream.await {
-        Ok(value) => Some(value),
-        Err(error) => {
-            tracing::debug!(%error, "HTTP/2 stream worker stopped");
-            None
-        }
+) -> tokio::task::JoinHandle<T> {
+    let Some((held, target)) = place(slots) else {
+        return tokio::spawn(task);
+    };
+    let run = async move {
+        let _held = held;
+        task.await
+    };
+    match target {
+        Some(handle) => handle.spawn(run),
+        None => tokio::spawn(run),
     }
 }
 
@@ -123,20 +119,11 @@ impl HttpServerApp for Multiplexed {
         session: ServerSession,
         shutdown: &ShutdownWatch,
     ) -> Option<ReusedHttpStream> {
-        let placement = place(&self.slots);
-        if let Some((held, Some(handle))) = placement {
-            let proxy = self.proxy.clone();
-            let shutdown = shutdown.clone();
-            return on_sibling(handle, async move {
-                let _held = held;
-                proxy.process_new_http(session, &shutdown).await
-            })
-            .await
-            .flatten();
-        }
-        let result = self.proxy.process_new_http(session, shutdown).await;
-        drop(placement);
-        result
+        self.proxy.process_new_http(session, shutdown).await
+    }
+
+    fn spawn_h2<F: Future<Output = ()> + Send + 'static>(&self, task: F) {
+        drop(dispatch_stream(&self.slots, task));
     }
 }
 
@@ -338,12 +325,7 @@ mod tests {
                     assert!(place(&slots).unwrap().1.is_none());
                     ready.send(()).unwrap();
                     assert_eq!(socket.read_u8().await.unwrap(), 42);
-                    let (held, target) = place(&slots).unwrap();
-                    let remote = on_sibling(target.unwrap(), async move {
-                        let _held = held;
-                        group()
-                    })
-                    .await;
+                    let remote = dispatch_stream(&slots, async { group() }).await.ok();
                     drop((first, second));
                     sent.send((owner, group(), remote)).unwrap();
                 })
@@ -368,18 +350,33 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cancelling_a_stream_also_stops_the_delegated_work() {
+    async fn cancelling_a_stream_releases_its_slot_and_guard() {
         timeout(Duration::from_secs(5), async {
-            let (ready, go) = oneshot::channel();
-            let (hold, ended) = oneshot::channel::<()>();
-            let job = tokio::spawn(on_sibling(Handle::current(), async move {
-                ready.send(()).unwrap();
-                std::future::pending::<()>().await;
-                drop(hold);
-            }));
-            go.await.unwrap();
-            job.abort();
-            assert!(ended.await.is_err());
+            let workers = Workers::new(2);
+            let slots = Arc::downgrade(&workers.0);
+            let (done, finished) = oneshot::channel();
+            let (_client, socket) = sockets().await;
+            workers
+                .dispatch(socket, move |_socket| async move {
+                    let (ready, go) = oneshot::channel();
+                    let (hold, ended) = oneshot::channel::<()>();
+                    let job = dispatch_stream(&slots, async move {
+                        ready.send(()).unwrap();
+                        std::future::pending::<()>().await;
+                        drop(hold);
+                    });
+                    go.await.unwrap();
+                    job.abort();
+                    assert!(job.await.unwrap_err().is_cancelled());
+                    assert!(ended.await.is_err());
+                    done.send(()).unwrap();
+                })
+                .await;
+            finished.await.unwrap();
+            assert!(workers
+                .0
+                .iter()
+                .all(|s| s.streams.load(Ordering::Relaxed) == 0));
         })
         .await
         .unwrap();
