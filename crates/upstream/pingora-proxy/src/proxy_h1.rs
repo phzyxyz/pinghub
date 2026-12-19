@@ -248,9 +248,9 @@ where
             Err(e) => return (false, false, Some(e)),
         };
 
-        let mut queue_upstream = task_pipe::Pipe::default();
+        let handoff = task_pipe::Handoff::default();
+        let (mut queue_upstream, mut queue_downstream) = handoff.pipes();
         let (tx_upstream, rx_upstream) = queue_upstream.split();
-        let mut queue_downstream = task_pipe::Pipe::default();
         let (tx_downstream, rx_downstream) = queue_downstream.split();
 
         session.as_mut().enable_retry_buffering();
@@ -260,18 +260,27 @@ where
         let pipe_state = AtomicU8::new(PipeState::Active as u8);
 
         // start bi-directional streaming
-        let ret = tokio::try_join!(
-            self.proxy_handle_downstream(
-                session,
-                tx_downstream,
-                rx_upstream,
-                ctx,
-                &mut downstream_custom_message_writer,
-                &mut downstream_custom_message_reader,
-                &pipe_state,
-            ),
-            self.proxy_handle_upstream(client_session, tx_upstream, rx_downstream, &pipe_state),
-        );
+        let ret = handoff
+            .drive(async {
+                tokio::try_join!(
+                    self.proxy_handle_downstream(
+                        session,
+                        tx_downstream,
+                        rx_upstream,
+                        ctx,
+                        &mut downstream_custom_message_writer,
+                        &mut downstream_custom_message_reader,
+                        &pipe_state,
+                    ),
+                    self.proxy_handle_upstream(
+                        client_session,
+                        tx_upstream,
+                        rx_downstream,
+                        &pipe_state
+                    ),
+                )
+            })
+            .await;
 
         if let Some(custom_session) = session.downstream_session.as_custom_mut() {
             if let Some(downstream_custom_message_writer) = downstream_custom_message_writer {

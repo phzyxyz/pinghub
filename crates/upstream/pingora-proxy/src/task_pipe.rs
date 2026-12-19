@@ -8,7 +8,8 @@
 //! polling a socket, waking a peer, dropping a message or awaiting a filter.
 
 use super::{HttpTask, TASK_BUFFER_SIZE};
-use std::future::poll_fn;
+use std::future::{poll_fn, Future};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::task::{Poll, Waker};
 use tokio::sync::mpsc::error::{SendError, TrySendError};
@@ -50,17 +51,67 @@ impl Queue {
 }
 
 #[derive(Default)]
-pub(super) struct Pipe(Mutex<Queue>);
+pub(super) struct Pipe<'a>(Mutex<Queue>, Option<&'a AtomicBool>);
+
+/// Two halves of a single HTTP/1 task can deliver an item to one another
+/// before returning to the executor. Only the two futures polled by the
+/// same join can use this mode. External I/O, capacity and cancellation
+/// continue to use the normal Tokio waker.
+#[derive(Default)]
+pub(super) struct Handoff {
+    downstream: AtomicBool,
+    upstream: AtomicBool,
+}
+
+impl Handoff {
+    pub(super) fn pipes(&self) -> (Pipe<'_>, Pipe<'_>) {
+        (
+            Pipe(Mutex::default(), Some(&self.downstream)),
+            Pipe(Mutex::default(), Some(&self.upstream)),
+        )
+    }
+
+    pub(super) async fn drive<T>(&self, exchange: impl Future<Output = T>) -> T {
+        tokio::pin!(exchange);
+        poll_fn(|cx| {
+            // At most one additional turn. A chatty pair must yield to the
+            // rest of the reactor even if both sockets are always ready.
+            for _ in 0..2 {
+                self.downstream.store(false, Ordering::Relaxed);
+                self.upstream.store(false, Ordering::Relaxed);
+                if let Poll::Ready(value) = exchange.as_mut().poll(cx) {
+                    return Poll::Ready(value);
+                }
+                if !self.downstream.load(Ordering::Relaxed)
+                    && !self.upstream.load(Ordering::Relaxed)
+                {
+                    return Poll::Pending;
+                }
+            }
+            cx.waker().wake_by_ref();
+            Poll::Pending
+        })
+        .await
+    }
+}
 
 pub(super) struct Sender<'a> {
-    pipe: &'a Pipe,
+    pipe: &'a Pipe<'a>,
 }
 pub(super) struct Receiver<'a> {
-    pipe: &'a Pipe,
+    pipe: &'a Pipe<'a>,
 }
-pub(super) struct Permit<'a>(Option<&'a Pipe>);
+pub(super) struct Permit<'a>(Option<&'a Pipe<'a>>);
 
-impl Pipe {
+impl Pipe<'_> {
+    fn notify_reader(&self, waker: Option<Waker>) {
+        if let Some(handoff) = self.1 {
+            handoff.store(true, Ordering::Relaxed);
+        } else {
+            wake(waker);
+        }
+    }
+
     pub(super) fn split(&mut self) -> (Sender<'_>, Receiver<'_>) {
         (Sender { pipe: self }, Receiver { pipe: self })
     }
@@ -142,7 +193,7 @@ impl Sender<'_> {
             let reader = q.push(task.take().expect("polled after send"));
             drop(q);
             budget.made_progress();
-            wake(reader);
+            self.pipe.notify_reader(reader);
             Poll::Ready(Ok(()))
         })
         .await
@@ -151,14 +202,15 @@ impl Sender<'_> {
 
 impl Permit<'_> {
     pub(super) fn send(mut self, task: HttpTask) {
-        let mut q = self.0.take().unwrap().0.lock().unwrap();
+        let pipe = self.0.take().unwrap();
+        let mut q = pipe.0.lock().unwrap();
         q.reserved -= 1;
         if q.receiver_done {
             return;
         }
         let reader = q.push(task);
         drop(q);
-        wake(reader);
+        pipe.notify_reader(reader);
     }
 }
 
@@ -205,6 +257,11 @@ impl Receiver<'_> {
         poll_fn(|cx| {
             let budget = std::task::ready!(poll_proceed(cx));
             let mut q = self.pipe.0.lock().unwrap();
+            if let Some(delivery) = self.pipe.1 {
+                // This half has observed a delivery made earlier in the
+                // same turn. It needs no follow-up poll for that delivery.
+                delivery.store(false, Ordering::Relaxed);
+            }
             if let Some(task) = q.pop() {
                 let writer = q.writer.take();
                 drop(q);
@@ -214,7 +271,9 @@ impl Receiver<'_> {
             } else if q.sender_done {
                 Poll::Ready(None)
             } else {
-                register(&mut q.reader, cx.waker());
+                if self.pipe.1.is_none() {
+                    register(&mut q.reader, cx.waker());
+                }
                 Poll::Pending
             }
         })
@@ -250,7 +309,7 @@ impl Drop for Sender<'_> {
         q.sender_done = true;
         let reader = q.reader.take();
         drop(q);
-        wake(reader);
+        self.pipe.notify_reader(reader);
     }
 }
 
@@ -283,6 +342,62 @@ mod tests {
             HttpTask::Body(Some(data), false) => data[0],
             _ => panic!("unexpected task"),
         }
+    }
+
+    #[tokio::test]
+    async fn joined_pipe_can_deliver_without_a_scheduler_round_trip() {
+        let handoff = Handoff::default();
+        let (mut a, mut b) = handoff.pipes();
+        let (send, mut receive) = a.split();
+        let (return_tx, mut return_rx) = b.split();
+        let exchange = handoff.drive(async {
+            tokio::join!(biased;
+                async {
+                    assert_eq!(value(receive.recv().await.unwrap()), 7);
+                    return_tx.try_reserve().unwrap().send(piece(9));
+                },
+                async {
+                    send.send(piece(7)).await.unwrap();
+                    assert_eq!(value(return_rx.recv().await.unwrap()), 9);
+                }
+            )
+        });
+        // Receiver was polled first. Both directions complete in one poll.
+        assert!(futures::poll!(Box::pin(exchange)).is_ready());
+    }
+
+    #[tokio::test]
+    async fn joined_pipe_bounds_repolls_and_preserves_close_and_backpressure() {
+        let handoff = Handoff::default();
+        let (mut a, mut b) = handoff.pipes();
+        let (send, mut receive) = a.split();
+        let (return_tx, mut return_rx) = b.split();
+        let exchange = handoff.drive(async {
+            tokio::join!(
+                async move {
+                    for i in 0..512 {
+                        send.send(piece(i as u8)).await.unwrap();
+                        if i % 16 == 15 {
+                            assert_eq!(value(return_rx.recv().await.unwrap()), i as u8);
+                        }
+                    }
+                    drop(send);
+                    assert!(return_rx.recv().await.is_none());
+                },
+                async move {
+                    for i in 0..512 {
+                        assert_eq!(value(receive.recv().await.unwrap()), i as u8);
+                        if i % 16 == 15 {
+                            return_tx.try_reserve().unwrap().send(piece(i as u8));
+                        }
+                    }
+                    assert!(receive.recv().await.is_none());
+                }
+            )
+        });
+        tokio::pin!(exchange);
+        assert!(futures::poll!(&mut exchange).is_pending());
+        timeout(Duration::from_secs(2), exchange).await.unwrap();
     }
 
     #[tokio::test]
