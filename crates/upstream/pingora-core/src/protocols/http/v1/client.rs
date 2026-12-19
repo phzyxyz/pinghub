@@ -32,6 +32,25 @@ use crate::protocols::http::HttpTask;
 use crate::protocols::{Digest, SocketAddr, Stream, UniqueID, UniqueIDType};
 use crate::utils::BufRef;
 
+// Build the wire representation before awaiting I/O. Ordinary callers
+// keep the original request (including extensions) alive as before.
+// An append-only request borrows the live downstream header. Only HEAD,
+// explicit connection close and upgrade affect later response handling.
+enum SentRequest {
+    Owned(Box<RequestHeader>),
+    Forwarded {
+        head: bool,
+        close: bool,
+        upgrade: bool,
+    },
+}
+
+#[doc(hidden)]
+pub struct PreparedRequest {
+    wire: BytesMut,
+    state: SentRequest,
+}
+
 /// The HTTP 1.x client session
 pub struct HttpSession {
     buf: Bytes,
@@ -58,7 +77,7 @@ pub struct HttpSession {
     // can transfer its header to the filters. Keep the upstream reuse
     // decision independent of any later downstream header changes.
     serial_header_taken: bool,
-    request_written: Option<Box<RequestHeader>>,
+    request_written: Option<SentRequest>,
     bytes_sent: usize,
     /// Total response body payload bytes received from upstream
     body_recv: usize,
@@ -126,18 +145,56 @@ impl HttpSession {
     /// After the request header is sent. The caller can either start reading the response or
     /// sending request body if any.
     pub async fn write_request_header(&mut self, req: Box<RequestHeader>) -> Result<usize> {
-        // TODO: make sure this can only be called once
-        // init body writer
-        self.init_req_body_writer(&req);
+        let prepared = self.prepare_owned(req)?;
+        self.write_prepared(prepared).await
+    }
 
-        // Use one session-local allocation for the serialized request
-        // and the first upstream read. No pool or cross-request storage.
-        let mut to_wire = encode_request(&req, INIT_HEADER_BUF_SIZE).ok_or_else(|| {
+    #[doc(hidden)]
+    pub fn prepare_owned(&mut self, req: Box<RequestHeader>) -> Result<PreparedRequest> {
+        let wire = self.prepare_wire(&req, None)?;
+        Ok(PreparedRequest {
+            wire,
+            state: SentRequest::Owned(req),
+        })
+    }
+
+    #[doc(hidden)]
+    pub fn prepare_forwarded(
+        &mut self,
+        req: &RequestHeader,
+        fields: &pingora_http::H1Forwarding,
+    ) -> Result<PreparedRequest> {
+        let wire = self.prepare_wire(req, Some(fields))?;
+        Ok(PreparedRequest {
+            wire,
+            state: SentRequest::Forwarded {
+                head: req.method == http::Method::HEAD,
+                close: is_buf_keepalive(req.headers.get(header::CONNECTION)) == Some(false),
+                upgrade: is_upgrade_req(req),
+            },
+        })
+    }
+
+    fn prepare_wire(
+        &mut self,
+        req: &RequestHeader,
+        fields: Option<&pingora_http::H1Forwarding>,
+    ) -> Result<BytesMut> {
+        self.init_req_body_writer(req);
+        encode_request(req, INIT_HEADER_BUF_SIZE, fields).ok_or_else(|| {
             Error::explain(
                 InvalidHTTPHeader,
                 "request-line contains forbidden delimiter bytes or unsupported HTTP version",
             )
-        })?;
+        })
+    }
+
+    #[doc(hidden)]
+    pub async fn write_prepared(&mut self, prepared: PreparedRequest) -> Result<usize> {
+        let PreparedRequest {
+            wire: mut to_wire,
+            state,
+        } = prepared;
         trace!("Writing request header: {to_wire:?}");
 
         let write_fut = self.underlying_stream.write_all(to_wire.as_ref());
@@ -161,7 +218,7 @@ impl HttpSession {
             .or_err(WriteError, "flushing request header")?;
 
         // write was successful
-        self.request_written = Some(req);
+        self.request_written = Some(state);
         let written = to_wire.len();
         // Never inherit a large header allocation, clobber preread data,
         // or store a partially written header on cancellation or failure.
@@ -342,16 +399,13 @@ impl HttpSession {
                             }
                         }
 
-                        let contains_transfer_encoding = response_header
-                            .headers
-                            .contains_key(header::TRANSFER_ENCODING);
-                        let contains_content_length =
-                            response_header.headers.contains_key(header::CONTENT_LENGTH);
-
                         // Transfer encoding overrides content length, so when
                         // both are present, we MUST remove content length. This is
                         // https://datatracker.ietf.org/doc/html/rfc9112#section-6.3-2.3
-                        if contains_content_length && contains_transfer_encoding {
+                        if response_header
+                            .headers
+                            .contains_key(header::TRANSFER_ENCODING)
+                        {
                             response_header.remove_header(&header::CONTENT_LENGTH);
                         }
 
@@ -684,10 +738,11 @@ impl HttpSession {
     }
 
     fn is_connection_keepalive(&self) -> Option<bool> {
-        let request_keepalive = self
-            .request_written
-            .as_ref()
-            .and_then(|req| is_buf_keepalive(req.headers.get(header::CONNECTION)));
+        let request_keepalive = match &self.request_written {
+            Some(SentRequest::Owned(req)) => is_buf_keepalive(req.headers.get(header::CONNECTION)),
+            Some(SentRequest::Forwarded { close: true, .. }) => Some(false),
+            _ => None,
+        };
 
         match request_keepalive {
             // ignore what the server sends if request disables keepalive explicitly
@@ -775,11 +830,14 @@ impl HttpSession {
                 false
             };
 
-            if let Some(req) = self.request_written.as_ref() {
-                if req.method == http::method::Method::HEAD {
-                    self.body_reader.init_content_length(0, preread_body);
-                    return;
-                }
+            let head = match &self.request_written {
+                Some(SentRequest::Owned(req)) => req.method == http::Method::HEAD,
+                Some(SentRequest::Forwarded { head, .. }) => *head,
+                None => false,
+            };
+            if head {
+                self.body_reader.init_content_length(0, preread_body);
+                return;
             }
 
             if upgraded {
@@ -808,8 +866,9 @@ impl HttpSession {
 
     /// Whether this request is for upgrade
     pub fn is_upgrade_req(&self) -> bool {
-        match self.request_written.as_deref() {
-            Some(req) => is_upgrade_req(req),
+        match &self.request_written {
+            Some(SentRequest::Owned(req)) => is_upgrade_req(req),
+            Some(SentRequest::Forwarded { upgrade, .. }) => *upgrade,
             None => false,
         }
     }
@@ -1086,11 +1145,15 @@ pub(crate) fn request_target_has_forbidden_byte(path: &[u8]) -> bool {
 // TODO: change it to to_buf
 #[inline]
 pub fn http_req_header_to_wire(req: &RequestHeader) -> Option<BytesMut> {
-    encode_request(req, 512)
+    encode_request(req, 512, None)
 }
 
 #[inline]
-fn encode_request(req: &RequestHeader, capacity: usize) -> Option<BytesMut> {
+fn encode_request(
+    req: &RequestHeader,
+    capacity: usize,
+    fields: Option<&pingora_http::H1Forwarding>,
+) -> Option<BytesMut> {
     let mut buf = BytesMut::with_capacity(capacity);
 
     // Request-Line
@@ -1119,6 +1182,9 @@ fn encode_request(req: &RequestHeader, capacity: usize) -> Option<BytesMut> {
 
     // headers
     req.header_to_h1_wire(&mut buf);
+    if let Some(fields) = fields {
+        fields.write_to(&mut buf);
+    }
     buf.put_slice(CRLF);
     Some(buf)
 }

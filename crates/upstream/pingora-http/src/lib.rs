@@ -155,6 +155,49 @@ impl StaticName {
     }
 }
 
+// The forwarding filter can only add this fixed set. No user-supplied
+// names, raw fragments, framing or hop-by-hop fields can enter this API.
+macro_rules! forwarding_fields {
+    ($($field:ident => $name:literal),+ $(,)?) => {
+        #[doc(hidden)]
+        pub struct H1Forwarding {
+            $(pub $field: HeaderValue,)+
+        }
+
+        impl H1Forwarding {
+            #[inline]
+            pub fn replaces(name: &HeaderName) -> bool {
+                matches!(name.as_str(), $($name)|+)
+            }
+
+            pub fn apply(self, req: &mut RequestHeader) -> Result<()> {
+                req.insert_static_fields([
+                    $((const { StaticName::new($name) }, self.$field),)+
+                ])
+            }
+
+            #[inline]
+            pub fn write_to(&self, buf: &mut impl BufMut) {
+                $(
+                    buf.put_slice(concat!($name, ": ").as_bytes());
+                    buf.put_slice(self.$field.as_bytes());
+                    buf.put_slice(b"\r\n");
+                )+
+            }
+        }
+    };
+}
+
+forwarding_fields! {
+    id => "x-request-id",
+    client => "x-forwarded-for",
+    real_ip => "x-real-ip",
+    proto => "x-forwarded-proto",
+    host => "x-forwarded-host",
+    via => "via",
+    forwarded => "forwarded",
+}
+
 impl RequestHeader {
     fn new_no_case(size_hint: Option<usize>) -> Self {
         let mut base = ReqBuilder::new().body(()).unwrap().into_parts().0;

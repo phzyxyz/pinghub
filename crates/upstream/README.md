@@ -153,3 +153,13 @@ On Linux, receiving upgraded traffic shortens the local worker's bulk turn
 from 64 to 32 KiB for 8 ms. Fixed-length reads respect this window while
 retaining the extra upstream byte used to detect an overrun. No new timer
 task, cross-worker state or per-connection buffer is required.
+
+An opt-in HTTP/1 filter may append the seven validated forwarding fields
+directly during serialization. This borrows only unchanged origin-form
+requests with one Host and distinct fields. Nominations, upgrades, existing
+identity fields, rewrites, tracing, client certificates, active cache or
+compression, and any framing change use the mutable filter. The client
+commits response state only after a successful write and flush. Both
+paths check authority and delimiters, preserve spelling, enforce framing
+and run the existing body and response filters. Ingress reuses the validated
+Host and resolves Transfer-Encoding before probing Content-Length.

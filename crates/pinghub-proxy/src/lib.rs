@@ -1104,6 +1104,29 @@ impl ProxyHttp for Hub {
         error
     }
 
+    // Opt in only when the full filter below would add exactly the seven
+    // identity fields. Any edits, client identity or tracing use that filter.
+    fn append_only_h1(
+        &self,
+        session: &Session,
+        ctx: &Self::CTX,
+    ) -> Result<Option<pingora::http::H1Forwarding>> {
+        let req = session.as_downstream().req_header();
+        if ctx.headers_rewritten
+            || !ctx.strip_request.is_empty()
+            || ctx.websocket
+            || !ctx.pass_host
+            || !ctx.span_id.is_empty()
+            || req.uri.path() != ctx.request.path
+            || req.uri.query().unwrap_or_default() != ctx.request.query
+            || session.as_downstream().digest().and_then(|d| d.ssl_digest.as_ref())
+                .is_some_and(|ssl| !ssl.cert_digest.is_empty())
+        {
+            return Ok(None);
+        }
+        forwarding_fields(ctx, &req.headers).map(Some)
+    }
+
     async fn upstream_request_filter(
         &self,
         session: &mut Session,
@@ -1158,38 +1181,7 @@ impl ProxyHttp for Hub {
             }
         }
         }
-        let mut ip_buf = [0u8; 64];
-        let client = format_ip(ctx.client_ip, &mut ip_buf);
-        let scheme = shown_scheme(ctx);
-        let host = shown_host(ctx);
-        let mut forwarded_buf = [0u8; 512];
-        let long;
-        let forwarded = match write_forwarded(client, scheme, host, &mut forwarded_buf) {
-            Some(value) => value,
-            None => {
-                long = forwarded_header(ctx.client_ip, scheme, host);
-                &long
-            }
-        };
-        let [id, address, public_host, forwarded] =
-            identity_headers(ctx.request_id.as_str(), client, host, forwarded)?;
-        use pingora::http::StaticName;
-        let proto = match scheme {
-            "http" => http::HeaderValue::from_static("http"),
-            "https" => http::HeaderValue::from_static("https"),
-            other => http::HeaderValue::from_str(other)
-                .map_err(|_| Error::explain(ErrorType::HTTPStatus(400), "invalid forwarding scheme"))?,
-        };
-        let via = stamp_via(&upstream.headers);
-        upstream.insert_static_fields([
-            (const { StaticName::new("x-request-id") }, id),
-            (const { StaticName::new("x-forwarded-for") }, address.clone()),
-            (const { StaticName::new("x-real-ip") }, address),
-            (const { StaticName::new("x-forwarded-proto") }, proto),
-            (const { StaticName::new("x-forwarded-host") }, public_host),
-            (const { StaticName::new("via") }, via),
-            (const { StaticName::new("forwarded") }, forwarded),
-        ])?;
+        forwarding_fields(ctx, &upstream.headers)?.apply(upstream)?;
         if let Some(ssl) = session.as_downstream().digest().and_then(|item| item.ssl_digest.as_ref()) {
             if !ssl.cert_digest.is_empty() {
                 let mut hex = [0u8; 64];
@@ -2515,6 +2507,41 @@ fn write_port(port: u16, buf: &mut [u8]) -> Option<usize> {
 
 // The four fields have the same lifetime. Share one immutable payload
 // across them, but validate each value before replacing any inbound field.
+// Shared by the mutable filter and the append-only HTTP/1 writer.
+fn forwarding_fields(ctx: &Ctx, headers: &http::HeaderMap) -> Result<pingora::http::H1Forwarding> {
+    let mut ip_buf = [0u8; 64];
+    let client = format_ip(ctx.client_ip, &mut ip_buf);
+    let scheme = shown_scheme(ctx);
+    let host = shown_host(ctx);
+    let mut forwarded_buf = [0u8; 512];
+    let long;
+    let forwarded = match write_forwarded(client, scheme, host, &mut forwarded_buf) {
+        Some(value) => value,
+        None => {
+            long = forwarded_header(ctx.client_ip, scheme, host);
+            &long
+        }
+    };
+    let [id, address, public_host, forwarded] =
+        identity_headers(ctx.request_id.as_str(), client, host, forwarded)?;
+    let proto = match scheme {
+        "http" => http::HeaderValue::from_static("http"),
+        "https" => http::HeaderValue::from_static("https"),
+        other => http::HeaderValue::from_str(other)
+            .map_err(|_| Error::explain(ErrorType::HTTPStatus(400), "invalid forwarding scheme"))?,
+    };
+    let via = stamp_via(headers);
+    Ok(pingora::http::H1Forwarding {
+        id,
+        client: address.clone(),
+        real_ip: address,
+        proto,
+        host: public_host,
+        via,
+        forwarded,
+    })
+}
+
 fn identity_headers(id: &str, ip: &str, host: &str, forwarded: &str) -> Result<[http::HeaderValue; 4]> {
     let mut buf = Vec::with_capacity(id.len() + ip.len() + host.len() + forwarded.len());
     for part in [id, ip, host, forwarded] {

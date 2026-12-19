@@ -327,6 +327,24 @@ fn parse_host_authority(host: &http::HeaderValue) -> Result<http::uri::Authority
     })
 }
 
+// Shared by both paths. Any Connection field still goes through
+// nomination parsing, including malformed or protected nominations.
+pub(crate) fn h1_needs_sanitizing(key: &HeaderName) -> bool {
+    matches!(
+        key.as_str(),
+        "connection"
+            | "upgrade"
+            | HTTP2_SETTINGS
+            | KEEP_ALIVE
+            | PROXY_CONNECTION
+            | "proxy-authenticate"
+            | "proxy-authorization"
+            | "te"
+            | "trailer"
+            | "transfer-encoding"
+    )
+}
+
 /// Apply automatic request policy before application upstream request filtering.
 pub(crate) fn sanitize_h1_upstream_request(
     req: &mut RequestHeader,
@@ -340,23 +358,7 @@ pub(crate) fn sanitize_h1_upstream_request(
     // HeaderMap names are normalized. For small maps with none of the
     // affected fields, avoid a series of negative table lookups. Any
     // Connection field must still go through nomination validation.
-    if req.headers.keys_len() <= 8
-        && !req.headers.keys().any(|key| {
-            matches!(
-                key.as_str(),
-                "connection"
-                    | "upgrade"
-                    | HTTP2_SETTINGS
-                    | KEEP_ALIVE
-                    | PROXY_CONNECTION
-                    | "proxy-authenticate"
-                    | "proxy-authorization"
-                    | "te"
-                    | "trailer"
-                    | "transfer-encoding"
-            )
-        })
-    {
+    if req.headers.keys_len() <= 8 && !req.headers.keys().any(h1_needs_sanitizing) {
         return Ok(());
     }
 

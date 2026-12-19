@@ -74,6 +74,18 @@ pub trait ProxyHttp {
         false
     }
 
+    /// Opt into a restricted equivalent of upstream_request_filter for
+    /// unmodified HTTP/1 requests. Return None for any other operation.
+    /// Protocol checks, final authority validation and body filters still run.
+    #[doc(hidden)]
+    fn append_only_h1(
+        &self,
+        _session: &Session,
+        _ctx: &Self::CTX,
+    ) -> Result<Option<pingora_http::H1Forwarding>> {
+        Ok(None)
+    }
+
     /// Set up downstream modules.
     ///
     /// In this phase, users can add or configure [HttpModules] before the server starts up.

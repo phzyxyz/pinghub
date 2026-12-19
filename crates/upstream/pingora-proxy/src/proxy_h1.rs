@@ -88,6 +88,28 @@ fn can_relay_serially(session: &mut Session, req: &RequestHeader) -> bool {
         && session.as_ref().get_retry_buffer().is_none()
 }
 
+// Only borrow an unambiguous origin-form request. No field that either
+// filter might remove or replace may be present. A missing length on a
+// body-bearing request must still enter the ordinary framing code.
+fn appendable(req: &RequestHeader, has_body: bool) -> bool {
+    req.version == Version::HTTP_11
+        && req.method != Method::CONNECT
+        && req.uri.authority().is_none()
+        && req.raw_path().starts_with(b"/")
+        && req.headers.contains_key(header::HOST)
+        && (!has_body || req.headers.contains_key(header::CONTENT_LENGTH))
+        && req.headers.len() <= 32
+        && req.headers.len() == req.headers.keys_len()
+        && !req.headers.keys().any(|key| {
+            h1_needs_sanitizing(key)
+                || pingora_http::H1Forwarding::replaces(key)
+                || matches!(
+                    key.as_str(),
+                    "expect" | "x-client-cert-sha256" | "x-client-cert-subject"
+                )
+        })
+}
+
 impl<SV, C> HttpProxy<SV, C>
 where
     C: custom::Connector,
@@ -108,89 +130,139 @@ where
 
         // phase 2 send to upstream
 
-        // Pinghub's serial-capable proxy adds seven forwarding fields.
-        // Reserve on the copy only, never on the client session.
+        // A filter may opt in to adding fixed, validated fields to the
+        // immutable request. No borrowed header crosses the socket write.
         let allow_serial = self.inner.allow_serial_h1();
-        let mut req = if allow_serial {
-            session.req_header().clone_for_forwarding(7)
+        let appended = if allow_serial
+            && session.downstream_session.as_http1().is_some()
+            && matches!(
+                session.cache.phase(),
+                CachePhase::Disabled(NoCacheReason::NeverEnabled)
+            )
+            && !session.upstream_headers_mutated_for_cache()
+            && !session.upstream_compression.is_enabled()
+            && !log::log_enabled!(log::Level::Debug)
+        {
+            let has_body = !session.is_body_empty();
+            if appendable(session.req_header(), has_body) {
+                match self.inner.append_only_h1(session, ctx) {
+                    Ok(Some(fields)) => {
+                        let req = session.req_header();
+                        if let Err(e) = validate_request_authority(req) {
+                            return (false, true, Some(e.into_in()));
+                        }
+                        Some(client_session.prepare_forwarded(req, &fields))
+                    }
+                    Ok(None) => None,
+                    Err(e) => return (false, true, Some(e.into_up())),
+                }
+            } else {
+                None
+            }
         } else {
-            session.req_header().clone()
+            None
         };
-        let authority_policy = AuthorityPolicy::from(session.downstream_session.is_custom());
-        let downstream_had_host = req.headers.contains_key(http::header::HOST);
-        req.set_version(Version::HTTP_11);
 
-        // H2 requires :authority but not Host; most H1 servers expect Host, so synthesize it when
-        // sending an H2 downstream request to an H1 upstream.
-        if session.req_header().version == Version::HTTP_2 {
-            let result = match authority_policy {
-                AuthorityPolicy::Standard => set_h1_host_from_authority(&mut req),
-                AuthorityPolicy::Custom => set_h1_host_from_authority_if_absent(&mut req),
+        let (serial, prepared) = if let Some(prepared) = appended {
+            // Neither the method nor any upgrade or framing field changed.
+            session.set_upstream_h1_upgrade_request_status(false);
+            let serial = simple_request(session.req_header())
+                && !session.downstream_session.is_upgrade_req()
+                && session.as_mut().is_body_empty()
+                && session.as_mut().is_body_done()
+                && session.as_ref().get_retry_buffer().is_none();
+            (serial, prepared)
+        } else {
+            // Pinghub's serial-capable proxy adds seven forwarding fields.
+            // Reserve on the copy only, never on the client session.
+            let mut req = if allow_serial {
+                session.req_header().clone_for_forwarding(7)
+            } else {
+                session.req_header().clone()
             };
-            if let Err(e) = result {
+            let authority_policy = AuthorityPolicy::from(session.downstream_session.is_custom());
+            let downstream_had_host = req.headers.contains_key(http::header::HOST);
+            req.set_version(Version::HTTP_11);
+
+            // H2 requires :authority but not Host; most H1 servers expect Host, so synthesize it when
+            // sending an H2 downstream request to an H1 upstream.
+            if session.req_header().version == Version::HTTP_2 {
+                let result = match authority_policy {
+                    AuthorityPolicy::Standard => set_h1_host_from_authority(&mut req),
+                    AuthorityPolicy::Custom => set_h1_host_from_authority_if_absent(&mut req),
+                };
+                if let Err(e) = result {
+                    return (false, true, Some(e.into_down()));
+                }
+            }
+
+            if let Err(e) = sanitize_h1_upstream_request(
+                &mut req,
+                peer.options.http_upstream_request_policy,
+                session.req_header().version == Version::HTTP_11,
+            ) {
                 return (false, true, Some(e.into_down()));
             }
-        }
 
-        if let Err(e) = sanitize_h1_upstream_request(
-            &mut req,
-            peer.options.http_upstream_request_policy,
-            session.req_header().version == Version::HTTP_11,
-        ) {
-            return (false, true, Some(e.into_down()));
-        }
-
-        if session.cache.enabled() {
-            pingora_cache::filters::upstream::request_filter(
-                &mut req,
-                session.cache.maybe_cache_meta(),
-            );
-            session.mark_upstream_headers_mutated_for_cache();
-        }
-
-        match self
-            .inner
-            .upstream_request_filter(session, &mut req, ctx)
-            .await
-        {
-            Ok(_) => { /* continue */ }
-            Err(e) => {
-                return (false, true, Some(e));
+            if session.cache.enabled() {
+                pingora_cache::filters::upstream::request_filter(
+                    &mut req,
+                    session.cache.maybe_cache_meta(),
+                );
+                session.mark_upstream_headers_mutated_for_cache();
             }
-        }
 
-        // Reconcile and revalidate after request filters, which can mutate Host, URI, or target.
-        if authority_policy.is_standard() {
-            if let Err(e) = reconcile_upstream_authority(&mut req) {
-                return (false, true, Some(e.into_in()));
+            match self
+                .inner
+                .upstream_request_filter(session, &mut req, ctx)
+                .await
+            {
+                Ok(_) => { /* continue */ }
+                Err(e) => {
+                    return (false, true, Some(e));
+                }
             }
-            // A filter may delete Host. Restore it for requests that originally carried one or
-            // whose URI or absolute-form target has an authority, without adding a new empty Host
-            // to Host-less HTTP/1.0 origin-form.
-            let target_has_authority = raw_target_authority(req.raw_path()).authority().is_some();
-            if downstream_had_host || req.uri.authority().is_some() || target_has_authority {
-                if let Err(e) = set_h1_host_from_authority(&mut req) {
+
+            // Reconcile and revalidate after request filters, which can mutate Host, URI, or target.
+            if authority_policy.is_standard() {
+                if let Err(e) = reconcile_upstream_authority(&mut req) {
+                    return (false, true, Some(e.into_in()));
+                }
+                // A filter may delete Host. Restore it for requests that originally carried one or
+                // whose URI or absolute-form target has an authority, without adding a new empty Host
+                // to Host-less HTTP/1.0 origin-form.
+                let target_has_authority =
+                    raw_target_authority(req.raw_path()).authority().is_some();
+                if downstream_had_host || req.uri.authority().is_some() || target_has_authority {
+                    if let Err(e) = set_h1_host_from_authority(&mut req) {
+                        return (false, true, Some(e.into_in()));
+                    }
+                }
+                if let Err(e) = validate_request_authority(&req) {
+                    // The final filter-produced request is invalid, so classify this as internal.
                     return (false, true, Some(e.into_in()));
                 }
             }
-            if let Err(e) = validate_request_authority(&req) {
-                // The final filter-produced request is invalid, so classify this as internal.
-                return (false, true, Some(e.into_in()));
+
+            if let Err(e) = finalize_h1_upstream_request_framing(&mut req, !session.is_body_empty())
+            {
+                return (false, true, Some(e));
             }
-        }
 
-        if let Err(e) = finalize_h1_upstream_request_framing(&mut req, !session.is_body_empty()) {
-            return (false, true, Some(e));
-        }
+            session.set_upstream_h1_upgrade_request_status(is_h1_upgrade_req(&req));
 
-        session.set_upstream_h1_upgrade_request_status(is_h1_upgrade_req(&req));
+            session.upstream_compression.request_filter(&req);
 
-        session.upstream_compression.request_filter(&req);
+            debug!("Sending header to upstream {:?}", req);
 
-        debug!("Sending header to upstream {:?}", req);
-
-        let serial = allow_serial && can_relay_serially(session, &req);
-        match client_session.write_request_header(Box::new(req)).await {
+            let serial = allow_serial && can_relay_serially(session, &req);
+            (serial, client_session.prepare_owned(Box::new(req)))
+        };
+        let prepared = match prepared {
+            Ok(header) => header,
+            Err(e) => return (false, false, Some(e.into_up())),
+        };
+        match client_session.write_prepared(prepared).await {
             Ok(_) => { /* Continue */ }
             Err(e) => {
                 return (false, false, Some(e.into_up()));
@@ -1817,6 +1889,111 @@ mod tests {
             .await
             .unwrap();
         assert!(client.read_response().await.is_err());
+    }
+
+    fn identities() -> pingora_http::H1Forwarding {
+        pingora_http::H1Forwarding {
+            id: "test-id".parse().unwrap(),
+            client: "192.0.2.1".parse().unwrap(),
+            real_ip: "192.0.2.1".parse().unwrap(),
+            proto: "https".parse().unwrap(),
+            host: "example.org".parse().unwrap(),
+            via: "1.1 pinghub".parse().unwrap(),
+            forwarded: "for=192.0.2.1;proto=https;host=example.org"
+                .parse()
+                .unwrap(),
+        }
+    }
+
+    #[tokio::test]
+    async fn appended_fields_equal_filtered_bytes_and_preserve_response_semantics() {
+        use tokio::io::AsyncReadExt;
+        for method in ["GET", "HEAD", "POST"] {
+            let len = if method == "POST" {
+                "Content-Length: 3\r\n"
+            } else {
+                ""
+            };
+            let line = format!(
+                "{method} /item%2F42?a=b HTTP/1.1\r\nhOSt: example.org\r\nX-Keep: A\r\n{len}\r\n"
+            );
+            let (session, _client) = request(&line).await;
+            let req = session.req_header();
+            assert!(appendable(req, method == "POST"));
+            let mut copy = req.clone_for_forwarding(7);
+            identities().apply(&mut copy).unwrap();
+            let expected =
+                pingora_core::protocols::http::v1::client::http_req_header_to_wire(&copy).unwrap();
+            let (io, mut peer) = tokio::io::duplex(4096);
+            let mut upstream = HttpSessionV1::new(Box::new(io));
+            let prepared = upstream.prepare_forwarded(req, &identities()).unwrap();
+            assert_eq!(
+                upstream.write_prepared(prepared).await.unwrap(),
+                expected.len()
+            );
+            assert!(!upstream.is_upgrade_req());
+            let mut wire = vec![0; expected.len()];
+            peer.read_exact(&mut wire).await.unwrap();
+            assert_eq!(wire.as_slice(), expected.as_ref());
+            assert!(!req.headers.contains_key("x-request-id"));
+            if method == "POST" {
+                upstream.write_body(b"abc").await.unwrap();
+                let mut received = [0; 3];
+                peer.read_exact(&mut received).await.unwrap();
+                assert_eq!(received, *b"abc");
+            }
+            peer.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n")
+                .await
+                .unwrap();
+            upstream.read_response().await.unwrap();
+            assert_eq!(upstream.is_body_done(), method == "HEAD");
+        }
+    }
+
+    #[tokio::test]
+    async fn forwarding_falls_back_for_mutations_ambiguity_and_framing() {
+        let (session, _client) = request("GET / HTTP/1.1\r\nHost: example.org\r\n\r\n").await;
+        let req = session.req_header();
+        assert!(appendable(req, false));
+        assert!(!appendable(req, true));
+        for name in [
+            "cOnNeCtIoN",
+            "upGrade",
+            "http2-settings",
+            "Keep-Alive",
+            "Proxy-Connection",
+            "Proxy-Authenticate",
+            "Proxy-Authorization",
+            "TE",
+            "TRAILER",
+            "Transfer-Encoding",
+            "Expect",
+            "X-Client-Cert-Sha256",
+            "X-Client-Cert-Subject",
+            "x-request-id",
+            "X-Forwarded-For",
+            "X-Forwarded-Host",
+            "X-Forwarded-Proto",
+            "X-Real-Ip",
+            "Via",
+            "Forwarded",
+            "host",
+        ] {
+            let mut copy = req.clone();
+            copy.append_header(name, "spoof").unwrap();
+            assert!(!appendable(&copy, false), "{name}");
+        }
+        let mut copy = req.clone();
+        copy.remove_header(&header::HOST);
+        assert!(!appendable(&copy, false));
+        let mut copy = req.clone();
+        copy.set_version(Version::HTTP_10);
+        assert!(!appendable(&copy, false));
+        for target in [b"http://example.org/".as_slice(), b"*", b"example.org:443"] {
+            let mut copy = req.clone();
+            copy.set_raw_path(target).unwrap();
+            assert!(!appendable(&copy, false));
+        }
     }
 
     #[tokio::test]
