@@ -265,25 +265,40 @@ impl Session {
     /// otherwise None.
     /// For H2, always return None because H2 stream is not reusable.
     /// For subrequests, there is no true underlying stream to return.
-    pub async fn finish(self) -> Result<Option<ReusableHttpStream>> {
+    pub async fn finish(mut self) -> Result<Option<ReusableHttpStream>> {
+        let reusable = self.prepare_finish().await?;
+        Ok(self.into_finished(reusable))
+    }
+
+    // Modified for Pinghub. Keep a boxed session in its existing allocation
+    // across the flush and drain, including the idle timeout.
+    #[doc(hidden)]
+    pub async fn finish_boxed(mut self: Box<Self>) -> Result<Option<ReusableHttpStream>> {
+        let reusable = self.prepare_finish().await?;
+        Ok(self.into_finished(reusable))
+    }
+
+    async fn prepare_finish(&mut self) -> Result<bool> {
         match self {
-            Self::H1(mut s) => {
-                // need to flush body due to buffering
+            Self::H1(s) => {
                 s.finish_body().await?;
-                s.reuse().await
+                return s.prepare_reuse().await;
             }
-            Self::H2(mut s) => {
-                s.finish()?;
-                Ok(None)
-            }
-            Self::Subrequest(mut s) => {
+            Self::H2(s) => s.finish()?,
+            Self::Subrequest(s) => {
                 s.finish().await?;
-                Ok(None)
             }
-            Self::Custom(mut s) => {
+            Self::Custom(s) => {
                 s.finish().await?;
-                Ok(None)
             }
+        }
+        Ok(false)
+    }
+
+    fn into_finished(self, reusable: bool) -> Option<ReusableHttpStream> {
+        match self {
+            Self::H1(session) if reusable => Some(session.into_reusable()),
+            _ => None,
         }
     }
 

@@ -54,3 +54,13 @@ and can write a filtered header and final payload without concatenating
 them. Both sides of a successful HTTP/1 upgrade reuse a Tokio timer on
 pending reads. Each read retains its own timeout. Upgraded downstream
 sessions discard request retry data and remain ineligible for replay.
+
+Pinghub drives both directions of an HTTP/1 duplex exchange on the same
+task. A message can cause one extra poll before yielding. The queue limit,
+Tokio cooperative budget, external I/O wakes and the ordinary HTTP/2 pipe
+are unchanged. The full duplex future is allocated only when needed.
+The HTTP/1 connection loop holds the request future in the connection
+allocation. Every request still creates fresh state and validates headers.
+HTTP sessions can finish in their original box and share the same drain,
+overread and shutdown decisions. Response fields with known names can
+reuse the parsed name, preserving duplicate replacement and wire case.

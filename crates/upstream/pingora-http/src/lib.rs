@@ -630,6 +630,38 @@ impl ResponseHeader {
         )
     }
 
+    /// Modified for Pinghub. Update a known field without parsing its name
+    /// again. Maintain both maps including replacement of duplicate fields.
+    #[doc(hidden)]
+    pub fn insert_known(&mut self, name: HeaderName, value: HeaderValue) -> Result<()> {
+        let wire = (&name).into_case_header_name();
+        self.insert_preparsed(name, wire, value)
+    }
+
+    /// As above, retaining the literal lowercase spelling on the wire.
+    #[doc(hidden)]
+    pub fn insert_static(&mut self, name: StaticName, value: HeaderValue) -> Result<()> {
+        self.insert_preparsed(name.key, name.wire.into_case_header_name(), value)
+    }
+
+    fn insert_preparsed(
+        &mut self,
+        key: HeaderName,
+        wire: CaseHeaderName,
+        value: HeaderValue,
+    ) -> Result<()> {
+        if let Some(names) = &mut self.header_name_map {
+            names
+                .try_insert(key.clone(), wire)
+                .or_err(InvalidHTTPHeader, "header name map size overflows MAX_SIZE")?;
+        }
+        self.base.headers.try_insert(key, value).or_err(
+            InvalidHTTPHeader,
+            "header value map size overflows MAX_SIZE",
+        )?;
+        Ok(())
+    }
+
     /// Remove all headers under the name
     pub fn remove_header<'a, N: ?Sized>(&mut self, name: &'a N) -> Option<HeaderValue>
     where
@@ -1146,6 +1178,30 @@ mod tests {
                 _ => panic!("too many headers"),
             }
         });
+    }
+
+    #[test]
+    fn preparsed_response_fields_replace_duplicates_and_preserve_casing() {
+        for mut response in [ResponseHeader::new(None), ResponseHeader::new_no_case(None)] {
+            response.append_header("SeRVer", "a").unwrap();
+            response.append_header("SERVER", "b").unwrap();
+            response
+                .insert_static(
+                    const { StaticName::new("server") },
+                    HeaderValue::from_static("new"),
+                )
+                .unwrap();
+            response
+                .insert_known(http::header::CONNECTION, HeaderValue::from_static("close"))
+                .unwrap();
+            let mut wire = Vec::new();
+            response.header_to_h1_wire(&mut wire);
+            if response.has_case() {
+                assert_eq!(wire, b"server: new\r\nConnection: close\r\n");
+            } else {
+                assert_eq!(wire, b"server: new\r\nconnection: close\r\n");
+            }
+        }
     }
 
     #[test]

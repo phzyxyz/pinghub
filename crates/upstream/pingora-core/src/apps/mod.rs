@@ -207,6 +207,17 @@ impl ReusedHttpStream {
         Self::new(stream, Some(persistent_settings))
     }
 
+    /// Start the next request with fresh state. Only settings explicitly
+    /// returned by finish, including any pipelined prefix, may survive.
+    #[doc(hidden)]
+    pub fn into_h1_session(self) -> ServerSession {
+        let mut session = ServerSession::new_http1(self.stream);
+        if let Some(settings) = self.persistent_settings {
+            settings.apply_to_session(&mut session);
+        }
+        session
+    }
+
     pub fn consume(self) -> (Stream, Option<HttpPersistentSettings>) {
         (self.stream, self.persistent_settings)
     }
@@ -239,6 +250,21 @@ pub trait HttpServerApp {
         // TODO: make this ShutdownWatch so that all task can await on this event
         shutdown: &ShutdownWatch,
     ) -> Option<ReusedHttpStream>;
+
+    // Modified for Pinghub. Allow the implementation to keep the request
+    // future inside one connection allocation across keep-alive requests.
+    #[doc(hidden)]
+    async fn process_h1_connection(
+        self: &Arc<Self>,
+        mut session: ServerSession,
+        shutdown: &ShutdownWatch,
+    ) where
+        Self: Send + Sync,
+    {
+        while let Some(next) = self.process_new_http(session, shutdown).await {
+            session = next.into_h1_session();
+        }
+    }
 
     /// Provide options on how HTTP/2 connection should be established. This function will be called
     /// every time a new HTTP/2 **connection** needs to be established.
@@ -368,15 +394,7 @@ where
                     .and_then(|opts| opts.keepalive_request_limit),
             );
 
-            let mut result = self.process_new_http(session, shutdown).await;
-            while let Some((stream, persistent_settings)) = result.map(|r| r.consume()) {
-                let mut session = ServerSession::new_http1(stream);
-                if let Some(persistent_settings) = persistent_settings {
-                    persistent_settings.apply_to_session(&mut session);
-                }
-
-                result = self.process_new_http(session, shutdown).await;
-            }
+            self.process_h1_connection(session, shutdown).await;
         }
         None
     }

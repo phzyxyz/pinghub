@@ -163,7 +163,9 @@ where
             };
         }
 
-        self.relay_duplex(session, client_session, ctx).await
+        // Keep both bounded queues and both halves of the duplex state
+        // machine out of the ordinary response-only request future.
+        Box::pin(self.relay_duplex(session, client_session, ctx)).await
     }
 
     async fn relay_response(

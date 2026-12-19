@@ -546,7 +546,7 @@ where
             }
             session
                 .downstream_session
-                .finish()
+                .finish_boxed()
                 .await
                 .ok()
                 .flatten()
@@ -1255,7 +1255,7 @@ where
                     }
                     return session
                         .downstream_session
-                        .finish()
+                        .finish_boxed()
                         .await
                         .ok()
                         .flatten()
@@ -1453,7 +1453,7 @@ where
             }
             session
                 .downstream_session
-                .finish()
+                .finish_boxed()
                 .await
                 .ok()
                 .flatten()
@@ -1597,6 +1597,26 @@ where
     <SV as ProxyHttp>::CTX: Send + Sync,
     C: custom::Connector,
 {
+    async fn process_h1_connection(
+        self: &Arc<Self>,
+        mut session: HttpSession,
+        shutdown: &ShutdownWatch,
+    ) {
+        // One async-trait allocation per connection. Recreate the HTTP
+        // session, filters and application context on every iteration.
+        loop {
+            let previous = session.take_connection_user_context();
+            let next = self
+                .process_request(
+                    Box::new(session),
+                    RequestSource::Downstream(shutdown, previous),
+                )
+                .await;
+            let Some(next) = next else { break };
+            session = next.into_h1_session();
+        }
+    }
+
     async fn process_new_http(
         self: &Arc<Self>,
         mut session: HttpSession,

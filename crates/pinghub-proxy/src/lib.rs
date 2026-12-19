@@ -1409,7 +1409,9 @@ impl ProxyHttp for Hub {
                 let _ = upstream.insert_header("vary", "accept-encoding");
             }
         }
-        let _ = upstream.insert_header("x-request-id", ctx.request_id.as_str());
+        if let Ok(value) = http::HeaderValue::from_str(ctx.request_id.as_str()) {
+            upstream.insert_static(const { pingora::http::StaticName::new("x-request-id") }, value)?;
+        }
         if ctx.h3_port != 0 {
             let mut buf = [0u8; 32];
             if let Some(value) = write_alt_svc(ctx.h3_port, &mut buf) {
@@ -1428,7 +1430,7 @@ impl ProxyHttp for Hub {
         hide_origin_identity(upstream);
         add_hsts(upstream, shown_scheme(ctx), shown_host(ctx));
         let via = stamp_via(&upstream.headers);
-        upstream.insert_header("via", via)?;
+        upstream.insert_static(const { pingora::http::StaticName::new("via") }, via)?;
         Ok(())
     }
 
@@ -3497,10 +3499,15 @@ fn public_https_host(host: &str) -> bool {
 }
 
 fn hide_origin_identity(header: &mut pingora::http::ResponseHeader) {
-    header.remove_header("x-powered-by");
-    header.remove_header("x-aspnet-version");
-    header.remove_header("x-aspnetmvc-version");
-    let _ = header.insert_header("server", http::HeaderValue::from_static("pinghub"));
+    const HIDDEN: [http::HeaderName; 3] = [
+        http::HeaderName::from_static("x-powered-by"),
+        http::HeaderName::from_static("x-aspnet-version"),
+        http::HeaderName::from_static("x-aspnetmvc-version"),
+    ];
+    for name in &HIDDEN {
+        header.remove_header(name);
+    }
+    let _ = header.insert_static(const { pingora::http::StaticName::new("server") }, http::HeaderValue::from_static("pinghub"));
 }
 
 fn strip_response_hops(header: &mut pingora::http::ResponseHeader) {

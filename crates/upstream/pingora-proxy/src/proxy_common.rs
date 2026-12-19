@@ -337,6 +337,29 @@ pub(crate) fn sanitize_h1_upstream_request(
         return Ok(());
     }
 
+    // HeaderMap names are normalized. For small maps with none of the
+    // affected fields, avoid a series of negative table lookups. Any
+    // Connection field must still go through nomination validation.
+    if req.headers.keys_len() <= 8
+        && !req.headers.keys().any(|key| {
+            matches!(
+                key.as_str(),
+                "connection"
+                    | "upgrade"
+                    | HTTP2_SETTINGS
+                    | KEEP_ALIVE
+                    | PROXY_CONNECTION
+                    | "proxy-authenticate"
+                    | "proxy-authorization"
+                    | "te"
+                    | "trailer"
+                    | "transfer-encoding"
+            )
+        })
+    {
+        return Ok(());
+    }
+
     let nominations = policy
         .strip_connection_nominated
         .then(|| ConnectionNominations::parse(req, policy.reject_malformed_connection_nominations))
@@ -664,6 +687,46 @@ mod tests {
         reconcile_upstream_authority(&mut absolute_deleted).unwrap();
         set_h1_host_from_authority(&mut absolute_deleted).unwrap();
         assert_eq!(absolute_deleted.headers[header::HOST], "client.example");
+    }
+
+    #[test]
+    fn short_h1_header_lists_never_skip_hop_or_nomination_checks() {
+        for name in [
+            "Connection",
+            "Upgrade",
+            "HTTP2-Settings",
+            "Keep-Alive",
+            "Proxy-Connection",
+            "Proxy-Authenticate",
+            "Proxy-Authorization",
+            "TE",
+            "Trailer",
+            "Transfer-Encoding",
+        ] {
+            let mut request = request_with_headers(&[("Host", "example.test"), (name, "close")]);
+            sanitize_h1_upstream_request(&mut request, HttpUpstreamRequestPolicy::standard(), true)
+                .unwrap();
+            assert!(!request.headers.contains_key(name), "{name}");
+            assert_eq!(request.headers["host"], "example.test");
+        }
+        for field in [
+            "Host",
+            "X-Forwarded-For",
+            "X-Forwarded-Host",
+            "X-Forwarded-Proto",
+            "bad option",
+        ] {
+            let mut request = request_with_headers(&[("CoNneCtion", field)]);
+            assert!(
+                sanitize_h1_upstream_request(
+                    &mut request,
+                    HttpUpstreamRequestPolicy::standard(),
+                    true
+                )
+                .is_err(),
+                "{field}"
+            );
+        }
     }
 
     #[test]
