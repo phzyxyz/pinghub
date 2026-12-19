@@ -165,6 +165,12 @@ impl BodyReader {
         }
     }
 
+    // Modified for Pinghub. Only a confirmed switch gets a small
+    // initial I/O window. Preserve preread data and existing framing.
+    pub(super) fn start_upgrade(&mut self) {
+        self.body_buf_size = 4096;
+    }
+
     pub fn need_init(&self) -> bool {
         matches!(self.body_state, PS::ToStart)
     }
@@ -469,6 +475,9 @@ impl BodyReader {
                 .read_buf(body_buf)
                 .await
                 .or_err(ReadError, "when reading body")?;
+            if n == read_size && read_size < BODY_BUFFER_SIZE {
+                self.body_buf_size = (2 * read_size).min(BODY_BUFFER_SIZE);
+            }
         }
         match self.body_state {
             PS::UntilClose(read) => {

@@ -26,6 +26,32 @@ impl CaseHeaderName {
 }
 
 impl CaseHeaderName {
+    // Pinghub: exact wire spellings can use the standard key and a static
+    // spelling. Mixed case and all extensions still use the HTTP validator.
+    pub(super) fn parsed(
+        self,
+    ) -> std::result::Result<(HeaderName, Self), header::InvalidHeaderName> {
+        macro_rules! common {
+            ($($key:ident => $wire:literal),* $(,)?) => {
+                match self.as_slice() {
+                    $($wire => Ok((header::$key, Self(Bytes::from_static($wire))))),*,
+                    _ => Ok((HeaderName::from_bytes(self.as_slice())?, self)),
+                }
+            };
+        }
+        common! {
+            HOST => b"Host", HOST => b"host",
+            ACCEPT => b"Accept", ACCEPT => b"accept",
+            USER_AGENT => b"User-Agent", USER_AGENT => b"user-agent",
+            ACCEPT_ENCODING => b"Accept-Encoding", ACCEPT_ENCODING => b"accept-encoding",
+            CONNECTION => b"Connection", CONNECTION => b"connection",
+            CONTENT_LENGTH => b"Content-Length", CONTENT_LENGTH => b"content-length",
+            CONTENT_TYPE => b"Content-Type", CONTENT_TYPE => b"content-type",
+            DATE => b"Date", DATE => b"date",
+            SERVER => b"Server", SERVER => b"server",
+        }
+    }
+
     pub fn as_slice(&self) -> &[u8] {
         &self.0
     }

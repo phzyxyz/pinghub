@@ -365,18 +365,19 @@ impl HttpSession {
                         let base = buf.as_ptr() as usize;
                         let header_refs = header_offsets(base, req.headers);
 
-                        let mut request_header = Box::new(RequestHeader::build(
-                            req.method.unwrap_or(""),
-                            // we path httparse to allow unsafe bytes in the str
-                            req.path.unwrap_or("").as_bytes(),
-                            Some(req.headers.len()),
-                        )?);
-
-                        request_header.set_version(match req.version {
+                        let method = Method::from_bytes(req.method.unwrap_or("").as_bytes())
+                            .or_err(InvalidHTTPHeader, "invalid method")?;
+                        let path = req.path.unwrap_or("").as_bytes();
+                        let target = if path.is_empty() {
+                            BufRef(0, 0)
+                        } else {
+                            BufRef::new(path.as_ptr() as usize - base, path.len())
+                        };
+                        let version = match req.version {
                             Some(1) => Version::HTTP_11,
                             Some(0) => Version::HTTP_10,
                             _ => Version::HTTP_09,
-                        });
+                        };
 
                         // Detach bytes beyond the header in O(1). Keeping them as owned BytesMut
                         // allows body parsing and subsequent pipelined sessions to continue
@@ -396,7 +397,19 @@ impl HttpSession {
                             }
                             rest
                         };
+                        // Never pin a large or pipelined input behind a tiny URI.
+                        let share_target = buf.capacity() <= 4096 && preread_body.is_empty();
                         let buf = buf.freeze();
+                        let mut request_header = Box::new(if share_target {
+                            RequestHeader::from_h1_target(
+                                method,
+                                target.get_bytes(&buf),
+                                header_refs.len(),
+                            )?
+                        } else {
+                            RequestHeader::build(method, target.get(&buf), Some(header_refs.len()))?
+                        });
+                        request_header.set_version(version);
 
                         for header in &header_refs {
                             let header_name = header.get_name_bytes(&buf);
@@ -898,6 +911,7 @@ impl HttpSession {
                     // control frame indicating the connection should be closed,
                     // a peer discards any further data received.
                     // https://www.rfc-editor.org/rfc/rfc6455#section-1.4
+                    self.body_reader.start_upgrade();
                     self.upgraded = true;
                     // A 101 commits this stream to the current origin. Never
                     // retain tunnel bytes as a retryable HTTP request body.

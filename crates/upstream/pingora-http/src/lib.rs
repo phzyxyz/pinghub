@@ -182,6 +182,28 @@ impl RequestHeader {
         Ok(req)
     }
 
+    /// Share small origin-form targets with the already frozen input.
+    /// Keep the general parser for non-ASCII, fragments and other forms.
+    #[doc(hidden)]
+    pub fn from_h1_target(method: Method, path: bytes::Bytes, count: usize) -> Result<Self> {
+        if !path.starts_with(b"/") || !path.is_ascii() || path.contains(&b'#') {
+            return Self::build(method, &path, Some(count));
+        }
+        let target = http::uri::PathAndQuery::from_maybe_shared(path)
+            .explain_err(InvalidHTTPHeader, |_| "invalid uri")?;
+        let uri = Uri::builder()
+            .path_and_query(target)
+            .build()
+            .explain_err(InvalidHTTPHeader, |_| "invalid uri")?;
+        let mut req = Self::new_no_case(Some(count));
+        req.base.method = method;
+        req.base.uri = uri;
+        req.header_name_map = Some(CaseMap::with_capacity(http_header_map_upper_bound(Some(
+            count,
+        ))));
+        Ok(req)
+    }
+
     /// Create a new [RequestHeader] with the given method and path without preserving header case.
     ///
     /// A [RequestHeader] created from this type is more space efficient than those from [Self::build()].
@@ -932,19 +954,14 @@ fn append_header_value<T>(
     name: impl IntoCaseHeaderName,
     value: T,
 ) -> Result<bool> {
-    let case_header_name = name.into_case_header_name();
-    let header_name: HeaderName = case_header_name
-        .as_slice()
-        .try_into()
+    let (header_name, spelling) = name
+        .into_case_header_name()
+        .parsed()
         .or_err(InvalidHTTPHeader, "invalid header name")?;
-    // store the original case in the map
     if let Some(name_map) = name_map {
-        // Use the non-panicking `try_append`: the infallible `append` calls
-        // `.expect("size overflows MAX_SIZE")` internally, which would abort the
-        // process if the case map ever exceeded `http`'s `MAX_SIZE` (1 << 15).
-        name_map
-            .try_append(header_name.clone(), case_header_name)
-            .or_err(InvalidHTTPHeader, "header name map size overflows MAX_SIZE")?;
+        return name_map
+            .append_field(value_map, header_name, spelling, value)
+            .or_err(InvalidHTTPHeader, "header map size overflows MAX_SIZE");
     }
 
     // Non-panicking `try_append` for the same reason as the case map above.
@@ -961,10 +978,9 @@ fn insert_header_value<T>(
     name: impl IntoCaseHeaderName,
     value: T,
 ) -> Result<()> {
-    let case_header_name = name.into_case_header_name();
-    let header_name: HeaderName = case_header_name
-        .as_slice()
-        .try_into()
+    let (header_name, case_header_name) = name
+        .into_case_header_name()
+        .parsed()
         .or_err(InvalidHTTPHeader, "invalid header name")?;
     if let Some(name_map) = name_map {
         return name_map
@@ -1140,6 +1156,82 @@ mod tests {
     use super::*;
 
     #[test]
+    fn shared_targets_preserve_validation_and_wire_bytes() {
+        for input in [
+            b"/orders?id=1&tag=a%20b".as_slice(),
+            b"//edge/thing",
+            b"/p#local",
+            b"?v=1",
+            b"*",
+            b"example.org:443",
+            b"http://example.org/path?id=5",
+            b"/x\xff",
+            b"/\x00bad",
+            b"/q\n",
+            b"/has space",
+            b"",
+        ] {
+            let old = RequestHeader::build("GET", input, Some(1));
+            let shared =
+                RequestHeader::from_h1_target(Method::GET, bytes::Bytes::copy_from_slice(input), 1);
+            match (old, shared) {
+                (Ok(a), Ok(b)) => {
+                    assert_eq!(a.uri, b.uri);
+                    assert_eq!(a.raw_path(), b.raw_path());
+                }
+                (Err(a), Err(b)) => assert_eq!(a.etype(), b.etype()),
+                _ => panic!("different validation for {input:?}"),
+            }
+        }
+        let target = bytes::Bytes::copy_from_slice(b"/path?item=32");
+        let req = RequestHeader::from_h1_target(Method::GET, target.clone(), 0).unwrap();
+        assert_eq!(req.raw_path().as_ptr(), target.as_ptr());
+    }
+
+    #[test]
+    fn common_header_spelling_and_duplicate_order_follow_http() {
+        let mut req = RequestHeader::build("GET", b"/", Some(1)).unwrap();
+        for name in [
+            "Host",
+            "host",
+            "Accept",
+            "accept",
+            "User-Agent",
+            "user-agent",
+            "Accept-Encoding",
+            "accept-encoding",
+            "Connection",
+            "connection",
+            "Content-Length",
+            "content-length",
+            "Content-Type",
+            "content-type",
+            "Date",
+            "date",
+            "Server",
+            "server",
+            "SeRvEr",
+            "X-Custom",
+        ] {
+            let (key, wire) = name.into_case_header_name().parsed().unwrap();
+            assert_eq!(key, HeaderName::from_bytes(name.as_bytes()).unwrap());
+            assert_eq!(wire.as_slice(), name.as_bytes());
+        }
+        assert!(!req.append_header("Accept", "first").unwrap());
+        assert!(!req.append_header("Host", "host.test").unwrap());
+        assert!(req.append_header("aCCepT", "next").unwrap());
+        assert!(req.append_header("accept", "last").unwrap());
+        assert!(req.append_header("Host ", "invalid").is_err());
+        assert!(req.insert_header("Content-Length\r", "1").is_err());
+        let mut buf = Vec::new();
+        req.header_to_h1_wire(&mut buf);
+        assert_eq!(
+            buf,
+            b"Accept: first\r\naCCepT: next\r\naccept: last\r\nHost: host.test\r\n"
+        );
+    }
+
+    #[test]
     fn compact_case_map_matches_indexed_fields_after_removal_and_promotion() {
         fn wire(req: &RequestHeader) -> Vec<u8> {
             let mut out = Vec::new();
@@ -1186,7 +1278,10 @@ mod tests {
                 }
                 req.insert_static_fields([
                     (StaticName::new("via"), HeaderValue::from_static("one")),
-                    (StaticName::new("x-real-ip"), HeaderValue::from_static("local")),
+                    (
+                        StaticName::new("x-real-ip"),
+                        HeaderValue::from_static("local"),
+                    ),
                     (StaticName::new("via"), HeaderValue::from_static("two")),
                 ])
                 .unwrap();

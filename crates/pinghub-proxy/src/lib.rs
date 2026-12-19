@@ -479,103 +479,10 @@ impl Hub {
     }
 }
 
-#[async_trait]
-impl ProxyHttp for Hub {
-    type CTX = Ctx;
-
-    // Compression and caching are handled by Hub's own policy-aware filters.
-    // Do not construct a disabled Pingora compressor on every downstream request.
-    fn init_downstream_modules(&self, _modules: &mut pingora::modules::http::HttpModules) {}
-
-    fn allow_serial_h1(&self) -> bool {
-        true
-    }
-
-    fn new_ctx(&self) -> Self::CTX {
-        let snapshot = self.snapshot.load();
-        let limit = pinghub_config::TrafficLimit::resolve(
-            snapshot.config.traffic_protection.in_flight_requests, snapshot.config.observe.max_in_flight,
-        );
-        Ctx {
-            permit: self.admission.try_acquire(limit),
-            started: Instant::now(),
-            client_ip: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
-            host: String::new(),
-            path: String::new(),
-            query: String::new(),
-            method: Cow::Borrowed(""),
-            scheme: Cow::Borrowed(""),
-            entry: shared_name(),
-            router: shared_name(),
-            service: shared_name(),
-            request: RequestMut {
-                generation: 0,
-                route: shared_name(),
-                method: Cow::Borrowed(""),
-                host: String::new(),
-                path: String::new(),
-                query: String::new(),
-                scheme: Cow::Borrowed(""),
-                client_ip: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
-                headers: Vec::new(),
-            },
-            response_headers: Vec::new(),
-            hide_response: Vec::new(),
-            strip_request: Vec::new(),
-            effects: Effects::default(),
-            pass_host: true,
-            sticky_name: None,
-            sticky_token: None,
-            retries_left: 0,
-            retry_statuses: gateway_statuses(),
-            allow_any_method_retry: false,
-            tried: Vec::new(),
-            slot: None,
-            held_peer: None,
-            wants_gzip: false,
-            gzip: false,
-            encoding: None,
-            gzip_stream: None,
-            cache_key: None,
-            cache_ttl: 0,
-            cache_max: 0,
-            cache_entries: 0,
-            cache_status: 0,
-            cache_headers: Vec::new(),
-            cache_buf: Vec::new(),
-            cache_drop: false,
-            cache_lead: None,
-            error_body: Bytes::new(),
-            error_replace: false,
-            upstream_url: shared_name(),
-            bytes_in: 0,
-            bytes_out: 0,
-            protocol: RequestProtocol::default(),
-            body_limit: Some(32 * 1024 * 1024),
-            response_limit: 0,
-            response_seen: 0,
-            request_id: ReqId::default(),
-            trace_id: String::new(),
-            span_id: String::new(),
-            parent_span_id: String::new(),
-            trace_sampled: false,
-            websocket: false,
-            lane: Lane::Http,
-            conn_id: 0,
-            live: None,
-            sized_in: false,
-            sized_out: false,
-            #[cfg(any(target_os = "linux", windows))]
-            coalescing: false,
-            headers_rewritten: false,
-            accept_encoding: String::new(),
-            listen_port: 0,
-            h3_port: 0,
-            applied: None,
-        }
-    }
-
-    async fn request_filter(&self, session: &mut Session, ctx: &mut Self::CTX) -> Result<bool> {
+// Keep infrequent awaits and the large routing futures out of the
+// connection state. The smaller filter futures are dispatched inline.
+impl Hub {
+    async fn filter_request(&self, session: &mut Session, ctx: &mut Ctx) -> Result<bool> {
         ctx.protocol.http = Some(match session.as_downstream().req_header().version {
             http::Version::HTTP_10 => HttpVersion::Http10,
             http::Version::HTTP_11 if http3::is_bridge() => HttpVersion::Http3,
@@ -892,7 +799,7 @@ impl ProxyHttp for Hub {
         Ok(false)
     }
 
-    async fn upstream_peer(&self, session: &mut Session, ctx: &mut Self::CTX) -> Result<Box<HttpPeer>> {
+    async fn select_peer(&self, session: &mut Session, ctx: &mut Ctx) -> Result<Box<HttpPeer>> {
         let snapshot = ctx.applied.get_or_insert_with(|| self.snapshot.load_full());
         let Some(service) = snapshot.services.get(ctx.service.as_ref()) else {
             return Err(Error::explain(ErrorType::HTTPStatus(503), "unknown service"));
@@ -993,6 +900,152 @@ impl ProxyHttp for Hub {
             localize_pool(&mut peer, workers::group());
         }
         Ok(Box::new(peer))
+    }
+
+    async fn send_proxy_error(&self, session: &mut Session, error: &Error, ctx: &mut Ctx) -> FailToProxy {
+        let code = proxy_error_status(error);
+        if code > 0 && session.as_downstream().response_written().is_some() {
+            return FailToProxy { error_code: code, can_reuse_downstream: false };
+        }
+        if code > 0 {
+            let page = ctx.effects.error_page.as_ref().and_then(|plan| {
+                status_matches(&plan.ranges, code).then(|| render_error(&plan.body, code))
+            });
+            let written = if let Some(page) = page {
+                answer(
+                    session,
+                    code,
+                    &[("content-type", "text/html; charset=utf-8"), ("cache-control", "no-store")],
+                    page.as_bytes(),
+                    &ctx.request_id,
+                )
+                .await
+            } else if let Some(hit) = ctx.effects.cache.as_ref().and_then(|plan| self.chain.cache.stale(&plan.key)) {
+                let mut reply = cached_reply(hit, shown_method(ctx), &ctx.request.headers);
+                reply.cache_key = ctx.effects.cache.as_ref().map(|plan| plan.key.clone());
+                let reply = self.with_cached_encoding(session, reply);
+                answer_reply(session, &reply, &ctx.request_id).await
+            } else {
+                match code {
+                    413 => answer_static(session, code, &[("cache-control", "no-store")], b"request body is too large", &ctx.request_id).await,
+                    502 => answer_static(session, code, &[("cache-control", "no-store"), ("retry-after", "1")], b"upstream error 502", &ctx.request_id).await,
+                    503 => answer_static(session, code, &[("cache-control", "no-store"), ("retry-after", "1")], b"upstream error 503", &ctx.request_id).await,
+                    504 => answer_static(session, code, &[("cache-control", "no-store"), ("retry-after", "1")], b"upstream error 504", &ctx.request_id).await,
+                    _ => {
+                        let text = format!("upstream error {code}");
+                        answer(session, code, &[("cache-control", "no-store")], text.as_bytes(), &ctx.request_id).await
+                    }
+                }
+            };
+            if let Err(err) = written {
+                tracing::debug!("error response was not written: {err}");
+            }
+        }
+        FailToProxy { error_code: code, can_reuse_downstream: false }
+    }
+}
+
+impl ProxyHttp for Hub {
+    type CTX = Ctx;
+
+    // Compression and caching are handled by Hub's own policy-aware filters.
+    // Do not construct a disabled Pingora compressor on every downstream request.
+    fn init_downstream_modules(&self, _modules: &mut pingora::modules::http::HttpModules) {}
+
+    fn allow_serial_h1(&self) -> bool {
+        true
+    }
+
+    fn new_ctx(&self) -> Self::CTX {
+        let snapshot = self.snapshot.load();
+        let limit = pinghub_config::TrafficLimit::resolve(
+            snapshot.config.traffic_protection.in_flight_requests, snapshot.config.observe.max_in_flight,
+        );
+        Ctx {
+            permit: self.admission.try_acquire(limit),
+            started: Instant::now(),
+            client_ip: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            host: String::new(),
+            path: String::new(),
+            query: String::new(),
+            method: Cow::Borrowed(""),
+            scheme: Cow::Borrowed(""),
+            entry: shared_name(),
+            router: shared_name(),
+            service: shared_name(),
+            request: RequestMut {
+                generation: 0,
+                route: shared_name(),
+                method: Cow::Borrowed(""),
+                host: String::new(),
+                path: String::new(),
+                query: String::new(),
+                scheme: Cow::Borrowed(""),
+                client_ip: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+                headers: Vec::new(),
+            },
+            response_headers: Vec::new(),
+            hide_response: Vec::new(),
+            strip_request: Vec::new(),
+            effects: Effects::default(),
+            pass_host: true,
+            sticky_name: None,
+            sticky_token: None,
+            retries_left: 0,
+            retry_statuses: gateway_statuses(),
+            allow_any_method_retry: false,
+            tried: Vec::new(),
+            slot: None,
+            held_peer: None,
+            wants_gzip: false,
+            gzip: false,
+            encoding: None,
+            gzip_stream: None,
+            cache_key: None,
+            cache_ttl: 0,
+            cache_max: 0,
+            cache_entries: 0,
+            cache_status: 0,
+            cache_headers: Vec::new(),
+            cache_buf: Vec::new(),
+            cache_drop: false,
+            cache_lead: None,
+            error_body: Bytes::new(),
+            error_replace: false,
+            upstream_url: shared_name(),
+            bytes_in: 0,
+            bytes_out: 0,
+            protocol: RequestProtocol::default(),
+            body_limit: Some(32 * 1024 * 1024),
+            response_limit: 0,
+            response_seen: 0,
+            request_id: ReqId::default(),
+            trace_id: String::new(),
+            span_id: String::new(),
+            parent_span_id: String::new(),
+            trace_sampled: false,
+            websocket: false,
+            lane: Lane::Http,
+            conn_id: 0,
+            live: None,
+            sized_in: false,
+            sized_out: false,
+            #[cfg(any(target_os = "linux", windows))]
+            coalescing: false,
+            headers_rewritten: false,
+            accept_encoding: String::new(),
+            listen_port: 0,
+            h3_port: 0,
+            applied: None,
+        }
+    }
+
+    fn request_filter(&self, session: &mut Session, ctx: &mut Self::CTX) -> impl std::future::Future<Output = Result<bool>> + Send {
+        Box::pin(self.filter_request(session, ctx))
+    }
+
+    fn upstream_peer(&self, session: &mut Session, ctx: &mut Self::CTX) -> impl std::future::Future<Output = Result<Box<HttpPeer>>> + Send {
+        Box::pin(self.select_peer(session, ctx))
     }
 
     fn fail_to_connect(
@@ -1683,46 +1736,8 @@ impl ProxyHttp for Hub {
         }
     }
 
-    async fn fail_to_proxy(&self, session: &mut Session, error: &Error, ctx: &mut Self::CTX) -> FailToProxy {
-        let code = proxy_error_status(error);
-        if code > 0 && session.as_downstream().response_written().is_some() {
-            return FailToProxy { error_code: code, can_reuse_downstream: false };
-        }
-        if code > 0 {
-            let page = ctx.effects.error_page.as_ref().and_then(|plan| {
-                status_matches(&plan.ranges, code).then(|| render_error(&plan.body, code))
-            });
-            let written = if let Some(page) = page {
-                answer(
-                    session,
-                    code,
-                    &[("content-type", "text/html; charset=utf-8"), ("cache-control", "no-store")],
-                    page.as_bytes(),
-                    &ctx.request_id,
-                )
-                .await
-            } else if let Some(hit) = ctx.effects.cache.as_ref().and_then(|plan| self.chain.cache.stale(&plan.key)) {
-                let mut reply = cached_reply(hit, shown_method(ctx), &ctx.request.headers);
-                reply.cache_key = ctx.effects.cache.as_ref().map(|plan| plan.key.clone());
-                let reply = self.with_cached_encoding(session, reply);
-                answer_reply(session, &reply, &ctx.request_id).await
-            } else {
-                match code {
-                    413 => answer_static(session, code, &[("cache-control", "no-store")], b"request body is too large", &ctx.request_id).await,
-                    502 => answer_static(session, code, &[("cache-control", "no-store"), ("retry-after", "1")], b"upstream error 502", &ctx.request_id).await,
-                    503 => answer_static(session, code, &[("cache-control", "no-store"), ("retry-after", "1")], b"upstream error 503", &ctx.request_id).await,
-                    504 => answer_static(session, code, &[("cache-control", "no-store"), ("retry-after", "1")], b"upstream error 504", &ctx.request_id).await,
-                    _ => {
-                        let text = format!("upstream error {code}");
-                        answer(session, code, &[("cache-control", "no-store")], text.as_bytes(), &ctx.request_id).await
-                    }
-                }
-            };
-            if let Err(err) = written {
-                tracing::debug!("error response was not written: {err}");
-            }
-        }
-        FailToProxy { error_code: code, can_reuse_downstream: false }
+    fn fail_to_proxy(&self, session: &mut Session, error: &Error, ctx: &mut Self::CTX) -> impl std::future::Future<Output = FailToProxy> + Send {
+        Box::pin(self.send_proxy_error(session, error, ctx))
     }
 }
 

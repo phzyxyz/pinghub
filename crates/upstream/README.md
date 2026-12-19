@@ -73,3 +73,18 @@ header after recording the original upstream connection policy. Incomplete
 bodies, excess bytes or a close directive still prevent connection reuse.
 
 The first downstream read reserves 1 KiB and grows for long headers.
+
+The local ProxyHttp trait returns native Send futures. Its implementations
+use plain async methods without the async-trait attribute. Hub keeps the
+large routing, peer selection and failure futures boxed. New short filters
+should avoid large suspension state. The trait is internal to this fork.
+
+The HTTP/1 parser shares short, unfragmented origin targets with a bounded
+read buffer. Other forms retain the existing request-target parser. Exact
+common field spellings reuse static bytes. Unrecognized spellings still
+use HeaderName validation. Duplicate names promote to indexed storage.
+
+After a confirmed upgrade the per-direction read window starts at 4 KiB
+and grows on full reads up to the original limit. The joined HTTP/1 pipe
+rechecks only notified readers on its optional second turn. Real executor
+wakes always poll both unfinished halves.

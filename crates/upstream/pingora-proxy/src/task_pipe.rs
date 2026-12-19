@@ -61,6 +61,7 @@ pub(super) struct Pipe<'a>(Mutex<Queue>, Option<&'a AtomicBool>);
 pub(super) struct Handoff {
     downstream: AtomicBool,
     upstream: AtomicBool,
+    follow_up: AtomicBool,
 }
 
 impl Handoff {
@@ -71,14 +72,37 @@ impl Handoff {
         )
     }
 
-    pub(super) async fn drive<T>(&self, exchange: impl Future<Output = T>) -> T {
+    // Both halves always run on an executor wake. During the extra local
+    // turn only poll a half that has actually received a delivery. Do not
+    // rearm the sender's socket, timer or spare permit for its own message.
+    // A reply posted during that turn still sets the receiving half's flag.
+    async fn side<T>(&self, delivery: &AtomicBool, half: impl Future<Output = T>) -> T {
+        tokio::pin!(half);
+        poll_fn(|cx| {
+            if self.follow_up.load(Ordering::Relaxed) && !delivery.load(Ordering::Relaxed) {
+                return Poll::Pending;
+            }
+            delivery.store(false, Ordering::Relaxed);
+            half.as_mut().poll(cx)
+        })
+        .await
+    }
+
+    pub(super) async fn join<A, B, E>(
+        &self,
+        downstream: impl Future<Output = Result<A, E>>,
+        upstream: impl Future<Output = Result<B, E>>,
+    ) -> Result<(A, B), E> {
+        let exchange = async {
+            tokio::try_join!(
+                self.side(&self.downstream, downstream),
+                self.side(&self.upstream, upstream),
+            )
+        };
         tokio::pin!(exchange);
         poll_fn(|cx| {
-            // At most one additional turn. A chatty pair must yield to the
-            // rest of the reactor even if both sockets are always ready.
-            for _ in 0..2 {
-                self.downstream.store(false, Ordering::Relaxed);
-                self.upstream.store(false, Ordering::Relaxed);
+            for follow_up in [false, true] {
+                self.follow_up.store(follow_up, Ordering::Relaxed);
                 if let Poll::Ready(value) = exchange.as_mut().poll(cx) {
                     return Poll::Ready(value);
                 }
@@ -88,6 +112,7 @@ impl Handoff {
                     return Poll::Pending;
                 }
             }
+            // Still bounded to one extra turn, even for simultaneous sends.
             cx.waker().wake_by_ref();
             Poll::Pending
         })
@@ -307,6 +332,9 @@ impl Drop for Sender<'_> {
     fn drop(&mut self) {
         let mut q = self.pipe.0.lock().unwrap();
         q.sender_done = true;
+        if q.receiver_done {
+            return;
+        }
         let reader = q.reader.take();
         drop(q);
         self.pipe.notify_reader(reader);
@@ -317,6 +345,9 @@ impl Drop for Receiver<'_> {
     fn drop(&mut self) {
         let mut q = self.pipe.0.lock().unwrap();
         q.receiver_done = true;
+        if let Some(flag) = self.pipe.1 {
+            flag.store(false, Ordering::Relaxed);
+        }
         let writer = q.writer.take();
         let pending = std::mem::take(&mut q.slots);
         q.len = 0;
@@ -345,25 +376,62 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn joined_pipe_can_deliver_without_a_scheduler_round_trip() {
+    async fn joined_pipe_delivers_a_reply_across_the_turn_boundary() {
         let handoff = Handoff::default();
         let (mut a, mut b) = handoff.pipes();
         let (send, mut receive) = a.split();
         let (return_tx, mut return_rx) = b.split();
-        let exchange = handoff.drive(async {
-            tokio::join!(biased;
-                async {
-                    assert_eq!(value(receive.recv().await.unwrap()), 7);
-                    return_tx.try_reserve().unwrap().send(piece(9));
-                },
-                async {
-                    send.send(piece(7)).await.unwrap();
-                    assert_eq!(value(return_rx.recv().await.unwrap()), 9);
+        let exchange = handoff.join(
+            async {
+                assert_eq!(value(receive.recv().await.unwrap()), 7);
+                return_tx.try_reserve().unwrap().send(piece(9));
+                Ok::<_, ()>(())
+            },
+            async {
+                send.send(piece(7)).await.unwrap();
+                assert_eq!(value(return_rx.recv().await.unwrap()), 9);
+                Ok(())
+            },
+        );
+        // One response can land on the second turn after its peer already
+        // polled. It must arrange a real wake in that case.
+        timeout(Duration::from_secs(1), exchange)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn joined_pipe_only_repolls_the_ready_receiver_and_honours_external_wakes() {
+        let handoff = Handoff::default();
+        let (mut pipe, _) = handoff.pipes();
+        let (tx, mut rx) = pipe.split();
+        let sent = std::cell::Cell::new(0);
+        let received = std::cell::Cell::new(false);
+        let exchange = handoff.join(
+            async {
+                received.set(value(rx.recv().await.unwrap()) == 17);
+                Ok::<_, ()>(())
+            },
+            poll_fn(|_| {
+                sent.set(sent.get() + 1);
+                if sent.get() == 1 {
+                    tx.try_reserve().unwrap().send(piece(17));
+                    Poll::Pending
+                } else {
+                    Poll::Ready(Ok(()))
                 }
-            )
-        });
-        // Receiver was polled first. Both directions complete in one poll.
-        assert!(futures::poll!(Box::pin(exchange)).is_ready());
+            }),
+        );
+        tokio::pin!(exchange);
+        assert!(futures::poll!(&mut exchange).is_pending());
+        assert!(received.get());
+        assert_eq!(sent.get(), 1);
+        assert!(matches!(
+            futures::poll!(&mut exchange),
+            Poll::Ready(Ok(((), ())))
+        ));
+        assert_eq!(sent.get(), 2);
     }
 
     #[tokio::test]
@@ -372,32 +440,35 @@ mod tests {
         let (mut a, mut b) = handoff.pipes();
         let (send, mut receive) = a.split();
         let (return_tx, mut return_rx) = b.split();
-        let exchange = handoff.drive(async {
-            tokio::join!(
-                async move {
-                    for i in 0..512 {
-                        send.send(piece(i as u8)).await.unwrap();
-                        if i % 16 == 15 {
-                            assert_eq!(value(return_rx.recv().await.unwrap()), i as u8);
-                        }
+        let exchange = handoff.join(
+            async move {
+                for i in 0..512 {
+                    assert_eq!(value(receive.recv().await.unwrap()), i as u8);
+                    if i % 16 == 15 {
+                        return_tx.try_reserve().unwrap().send(piece(i as u8));
                     }
-                    drop(send);
-                    assert!(return_rx.recv().await.is_none());
-                },
-                async move {
-                    for i in 0..512 {
-                        assert_eq!(value(receive.recv().await.unwrap()), i as u8);
-                        if i % 16 == 15 {
-                            return_tx.try_reserve().unwrap().send(piece(i as u8));
-                        }
-                    }
-                    assert!(receive.recv().await.is_none());
                 }
-            )
-        });
+                assert!(receive.recv().await.is_none());
+                Ok::<_, ()>(())
+            },
+            async move {
+                for i in 0..512 {
+                    send.send(piece(i as u8)).await.unwrap();
+                    if i % 16 == 15 {
+                        assert_eq!(value(return_rx.recv().await.unwrap()), i as u8);
+                    }
+                }
+                drop(send);
+                assert!(return_rx.recv().await.is_none());
+                Ok(())
+            },
+        );
         tokio::pin!(exchange);
         assert!(futures::poll!(&mut exchange).is_pending());
-        timeout(Duration::from_secs(2), exchange).await.unwrap();
+        timeout(Duration::from_secs(2), exchange)
+            .await
+            .unwrap()
+            .unwrap();
     }
 
     #[tokio::test]

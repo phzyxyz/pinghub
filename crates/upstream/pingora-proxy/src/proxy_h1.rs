@@ -270,25 +270,18 @@ where
 
         // start bi-directional streaming
         let ret = handoff
-            .drive(async {
-                tokio::try_join!(
-                    self.proxy_handle_downstream(
-                        session,
-                        tx_downstream,
-                        rx_upstream,
-                        ctx,
-                        &mut downstream_custom_message_writer,
-                        &mut downstream_custom_message_reader,
-                        &pipe_state,
-                    ),
-                    self.proxy_handle_upstream(
-                        client_session,
-                        tx_upstream,
-                        rx_downstream,
-                        &pipe_state
-                    ),
-                )
-            })
+            .join(
+                self.proxy_handle_downstream(
+                    session,
+                    tx_downstream,
+                    rx_upstream,
+                    ctx,
+                    &mut downstream_custom_message_writer,
+                    &mut downstream_custom_message_reader,
+                    &pipe_state,
+                ),
+                self.proxy_handle_upstream(client_session, tx_upstream, rx_downstream, &pipe_state),
+            )
             .await;
 
         if let Some(custom_session) = session.downstream_session.as_custom_mut() {
@@ -1374,6 +1367,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn upgraded_reads_start_small_and_grow_without_losing_bytes() {
+        let (io, mut origin) = tokio::io::duplex(256 * 1024);
+        let mut upstream = HttpSessionV1::new(Box::new(io));
+        let mut req = RequestHeader::build("GET", b"/socket", None).unwrap();
+        req.insert_header("Upgrade", "websocket").unwrap();
+        req.insert_header("Connection", "Upgrade").unwrap();
+        upstream.write_request_header(Box::new(req)).await.unwrap();
+        origin.write_all(b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n").await.unwrap();
+        upstream.read_response().await.unwrap();
+        assert!(upstream.was_upgraded());
+        let expected: Vec<_> = (0..200_000).map(|i| (i % 251) as u8).collect();
+        origin.write_all(&expected).await.unwrap();
+        origin.shutdown().await.unwrap();
+        let mut received = Vec::new();
+        let mut lengths = Vec::new();
+        while let Some(bytes) = upstream.read_body_bytes().await.unwrap() {
+            lengths.push(bytes.len());
+            received.extend_from_slice(&bytes);
+        }
+        assert_eq!(received, expected);
+        assert_eq!(&lengths[..6], &[4096, 8192, 16384, 32768, 65536, 65536]);
+        assert_eq!(upstream.body_bytes_received(), expected.len());
+        assert!(upstream.reuse().await.is_none());
+    }
+
+    #[tokio::test]
     async fn upgraded_reads_cancel_rearm_and_never_replay() {
         use pingora_error::ErrorType::ReadTimedout;
         let (mut downstream, mut peer) = request(
@@ -1547,7 +1566,6 @@ mod tests {
     }
 
     struct Serial;
-    #[async_trait]
     impl ProxyHttp for Serial {
         type CTX = Vec<&'static str>;
         fn new_ctx(&self) -> Self::CTX {
@@ -1629,7 +1647,6 @@ mod tests {
 
     struct ResponseFilter101;
 
-    #[async_trait]
     impl ProxyHttp for ResponseFilter101 {
         type CTX = ();
 

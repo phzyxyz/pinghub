@@ -60,18 +60,25 @@ impl CaseMap {
         self.indexed().try_reserve(extra)
     }
 
-    pub(super) fn try_append(
+    // Use the value map's occupied flag. New keys require no second
+    // linear search. Promote a repeated name before adding its spelling.
+    #[inline]
+    pub(super) fn append_field<T>(
         &mut self,
+        values: &mut HMap<T>,
         name: HeaderName,
         wire: CaseHeaderName,
-    ) -> Result<(), MaxSizeReached> {
+        value: T,
+    ) -> Result<bool, MaxSizeReached> {
+        let repeated = values.try_append(name.clone(), value)?;
         if let Self::Short(items) = self {
-            if items.len() < SHORT && !items.iter().any(|(k, _)| k == &name) {
+            if !repeated && items.len() < SHORT {
                 items.push((name, wire));
-                return Ok(());
+                return Ok(false);
             }
         }
-        self.indexed().try_append(name, wire).map(|_| ())
+        self.indexed().try_append(name, wire)?;
+        Ok(repeated)
     }
 
     // On small maps the value table already distinguishes insertion from

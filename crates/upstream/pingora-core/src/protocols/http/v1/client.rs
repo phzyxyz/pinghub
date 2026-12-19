@@ -759,6 +759,7 @@ impl HttpSession {
             }
 
             if upgraded {
+                self.body_reader.start_upgrade();
                 self.body_reader.init_close_delimited(preread_body);
                 self.close_delimited_resp = true;
             } else if self.is_chunked_encoding() {
