@@ -45,3 +45,12 @@ connection driver stays on its original reactor. Pinghub keeps the idle
 guard and worker count with the single task. HTTP/1 response batches keep
 a lone task inline, including upgraded payloads. The same filters, upgrade
 checks, flow control and single-task writer apply.
+
+Pinghub uses httparse's uninitialized header storage API and keeps up to
+eight parsed field offsets inline. The parser still accepts 256 fields.
+Validated fixed-length HTTP/1 replies wholly present after the headers
+can use the original input. The response relay holds two tasks inline
+and can write a filtered header and final payload without concatenating
+them. Both sides of a successful HTTP/1 upgrade reuse a Tokio timer on
+pending reads. Each read retains its own timeout. Upgraded downstream
+sessions discard request retry data and remain ineligible for replay.

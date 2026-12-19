@@ -205,7 +205,7 @@ where
                 None
             };
             let mut tasks = match second {
-                Some(task) => Batch::Many(vec![
+                Some(task) => Batch::Pair([
                     first,
                     task.unwrap_or_else(|e| HttpTask::Failed(e.into_up())),
                 ]),
@@ -558,6 +558,11 @@ where
 
         match &mut tasks {
             Batch::One(_) if filtered == 0 => tasks = Batch::Many(Vec::new()),
+            Batch::Pair(_) if filtered < 2 => {
+                let mut list = tasks.into_vec();
+                list.truncate(filtered);
+                tasks = Batch::Many(list);
+            }
             Batch::Many(list) => list.truncate(filtered),
             _ => {}
         }

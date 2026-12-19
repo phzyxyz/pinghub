@@ -178,6 +178,7 @@ impl Drop for Permit<'_> {
 // through the same filters and writer used by coalesced batches.
 pub(super) enum Batch {
     One(HttpTask),
+    Pair([HttpTask; 2]),
     Many(Vec<HttpTask>),
 }
 
@@ -185,6 +186,7 @@ impl Batch {
     pub(super) fn tasks(&mut self) -> &mut [HttpTask] {
         match self {
             Self::One(task) => std::slice::from_mut(task),
+            Self::Pair(tasks) => tasks,
             Self::Many(tasks) => tasks,
         }
     }
@@ -192,6 +194,7 @@ impl Batch {
     pub(super) fn into_vec(self) -> Vec<HttpTask> {
         match self {
             Self::One(task) => vec![task],
+            Self::Pair(tasks) => Vec::from(tasks),
             Self::Many(tasks) => tasks,
         }
     }

@@ -217,6 +217,9 @@ version = "0.9"
 [dependencies.sfv]
 version = "0.10.4"
 
+[dependencies.smallvec]
+version = "1"
+
 [dependencies.socket2]
 version = ">=0.4, <1.0.0"
 features = ["all"]

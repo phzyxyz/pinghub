@@ -3214,9 +3214,14 @@ fn client_cert_header(name: &str) -> bool {
 }
 
 fn drop_spoofed_request_headers(upstream: &mut pingora::http::RequestHeader) {
-    upstream.remove_header("expect");
-    upstream.remove_header("x-client-cert-sha256");
-    upstream.remove_header("x-client-cert-subject");
+    const UNTRUSTED: [&str; 3] = ["expect", "x-client-cert-sha256", "x-client-cert-subject"];
+    // HeaderMap keys are canonical lower case. Skip negative lookups in
+    // both maps when none of the fields are present.
+    if upstream.headers.keys().any(|name| UNTRUSTED.contains(&name.as_str())) {
+        for name in UNTRUSTED {
+            upstream.remove_header(name);
+        }
+    }
 }
 
 fn scrub_forwarded_request(upstream: &mut pingora::http::RequestHeader, websocket: bool) {
@@ -3502,11 +3507,17 @@ fn strip_response_hops(header: &mut pingora::http::ResponseHeader) {
     if header.status.as_u16() == 101 {
         return;
     }
-    header.remove_header("keep-alive");
-    header.remove_header("proxy-connection");
-    header.remove_header("te");
-    header.remove_header("proxy-authenticate");
-    header.remove_header("proxy-authorization");
+    const ALWAYS_STRIP: [&str; 5] = [
+        "keep-alive", "proxy-connection", "te", "proxy-authenticate", "proxy-authorization",
+    ];
+    if header.headers.keys().any(|name| ALWAYS_STRIP.contains(&name.as_str())) {
+        for name in ALWAYS_STRIP {
+            header.remove_header(name);
+        }
+    }
+    if !header.headers.contains_key(http::header::CONNECTION) {
+        return;
+    }
     let mut stack = [[0u8; 64]; 4];
     let mut lens = [0u8; 4];
     let mut used = 0usize;
