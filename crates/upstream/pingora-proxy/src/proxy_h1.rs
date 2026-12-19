@@ -258,10 +258,32 @@ where
             let serial = allow_serial && can_relay_serially(session, &req);
             (serial, client_session.prepare_owned(Box::new(req)))
         };
-        let prepared = match prepared {
+        let mut prepared = match prepared {
             Ok(header) => header,
             Err(e) => return (false, false, Some(e.into_up())),
         };
+        // The header parser has already initialized the body reader in
+        // is_body_empty. Never wait for the next read or consume a retry.
+        // Expect, upgrades and transfer coding are excluded by appendable.
+        let buffered = !serial
+            && self.inner.allow_buffered_h1()
+            && matches!(session.req_header().method, Method::POST | Method::PUT | Method::PATCH)
+            && session.downstream_session.as_http1()
+                .and_then(|s| s.complete_preread())
+                .is_some_and(|n| prepared.can_include(n));
+        if buffered {
+            session.as_mut().enable_retry_buffering();
+            let mut body = match session.downstream_session.read_request_body().await {
+                Ok(body) => body,
+                Err(e) => return (false, false, Some(e.into_down())),
+            };
+            if let Err(e) = self.filter_request_chunk(session, &mut body, true, ctx).await {
+                return (false, false, Some(e));
+            }
+            if let Err(e) = client_session.include_body(&mut prepared, body.as_deref().unwrap_or_default()) {
+                return (false, false, Some(e.into_in()));
+            }
+        }
         match client_session.write_prepared(prepared).await {
             Ok(_) => { /* Continue */ }
             Err(e) => {
@@ -269,9 +291,9 @@ where
             }
         }
 
-        if serial {
+        if serial || buffered {
             session.as_mut().enable_retry_buffering();
-            return match self.relay_response(session, client_session, ctx).await {
+            return match self.relay_response(session, client_session, ctx, buffered).await {
                 Ok((down, up)) => (down, up, None),
                 Err(e) => (false, false, Some(e)),
             };
@@ -287,14 +309,16 @@ where
         session: &mut Session,
         client: &mut HttpSessionV1,
         ctx: &mut SV::CTX,
+        buffered: bool,
     ) -> Result<(bool, bool)>
     where
         SV: ProxyHttp + Send + Sync,
         SV::CTX: Send + Sync,
     {
         let mut data = None;
-        self.filter_request_chunk(session, &mut data, true, ctx)
-            .await?;
+        if !buffered {
+            self.filter_request_chunk(session, &mut data, true, ctx).await?;
+        }
         send_body_to1(client, Some(HttpTask::Body(data, true))).await?;
 
         let mut cache = ServeFromCache::new();
@@ -2136,6 +2160,74 @@ mod tests {
         assert_eq!(server.body_bytes_read(), data.len());
         assert_eq!(server.get_retry_buffer().unwrap(), payload);
         assert!(server.read_body_bytes().await.unwrap().is_none());
+    }
+
+    struct Buffered;
+    impl ProxyHttp for Buffered {
+        type CTX = usize;
+        fn new_ctx(&self) -> usize { 0 }
+        fn allow_serial_h1(&self) -> bool { true }
+        fn allow_buffered_h1(&self) -> bool { true }
+        fn append_only_h1(&self, _: &Session, _: &usize) -> Result<Option<pingora_http::H1Forwarding>> {
+            Ok(Some(identities()))
+        }
+        async fn upstream_peer(&self, _: &mut Session, _: &mut usize) -> Result<Box<HttpPeer>> {
+            unreachable!("test supplies an upstream session")
+        }
+        async fn request_body_filter(
+            &self, _: &mut Session, body: &mut Option<Bytes>, end: bool, seen: &mut usize,
+        ) -> Result<()> {
+            assert!(end);
+            *seen += 1;
+            match body.as_deref().unwrap() {
+                b"bad" => return Error::e_explain(pingora_error::ErrorType::HTTPStatus(413), "limit"),
+                b"len" => *body = Some(Bytes::from_static(b"toolong")),
+                b"abc" => *body = Some(Bytes::from_static(b"xyz")),
+                _ => unreachable!(),
+            }
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn buffered_upload_filters_once_retains_retry_and_rejects_reframing_before_send() {
+        use tokio::io::AsyncReadExt;
+        let proxy = HttpProxy::new(Buffered, Arc::new(ServerConf::default()));
+        for data in ["abc", "bad", "len"] {
+            let line = format!("POST / HTTP/1.1\r\nHost: example.org\r\nContent-Length: 3\r\n\r\n{data}");
+            let (mut session, _down) = request(&line).await;
+            let (io, mut origin) = tokio::io::duplex(4096);
+            let mut upstream = HttpSessionV1::new(Box::new(io));
+            origin.write_all(b"HTTP/1.1 201 Created\r\nContent-Length: 2\r\n\r\nok").await.unwrap();
+            let mut seen = 0;
+            let peer = HttpPeer::new("127.0.0.1:80", false, String::new());
+            let (down, up, err) = time::timeout(Duration::from_secs(2),
+                proxy.proxy_1to1(&mut session, &mut upstream, &peer, &mut seen)).await.unwrap();
+            assert_eq!(seen, 1);
+            let valid = data == "abc";
+            assert_eq!(err.is_none(), valid, "{data}: {err:?}");
+            assert_eq!((down, up), (valid, valid));
+            assert_eq!(session.as_ref().get_retry_buffer().unwrap().as_ref(), data.as_bytes());
+            assert_eq!(upstream.body_bytes_sent(), if valid { 3 } else { 0 });
+            drop(upstream);
+            let mut wire = vec![];
+            origin.read_to_end(&mut wire).await.unwrap();
+            if valid {
+                assert!(wire.ends_with(b"\r\n\r\nxyz"));
+            } else {
+                assert!(wire.is_empty());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn no_coalescing_for_fragmented_pipelined_or_chunked_bodies() {
+        for tail in ["Content-Length: 3\r\n\r\nab", "Content-Length: 3\r\n\r\nabcGET /",
+                     "Transfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n"] {
+            let (mut session, _down) = request(&format!("POST / HTTP/1.1\r\nHost: example.org\r\n{tail}")).await;
+            assert!(!session.is_body_empty());
+            assert_eq!(session.downstream_session.as_http1().unwrap().complete_preread(), None);
+        }
     }
 
     struct Serial;

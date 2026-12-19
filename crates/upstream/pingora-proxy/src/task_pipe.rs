@@ -316,6 +316,15 @@ impl Receiver<'_> {
         if q.len == 0 {
             return Batch::One(first);
         }
+        // Match the serial relay when the first payload is already queued.
+        // Do not wait for a body or delay a streaming response to form a pair.
+        if q.len == 1 {
+            let next = q.pop().expect("one queued task");
+            let writer = q.writer.take();
+            drop(q);
+            wake(writer);
+            return Batch::Pair([first, next]);
+        }
         let mut batch = Vec::with_capacity(1 + q.len);
         batch.push(first);
         let writer = q.writer.take();

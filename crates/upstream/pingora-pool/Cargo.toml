@@ -55,6 +55,7 @@ version = "1"
 features = [
     "sync",
     "io-util",
+    "time",
 ]
 
 [dev-dependencies.tokio]

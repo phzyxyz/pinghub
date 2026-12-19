@@ -494,6 +494,12 @@ impl<T: AsyncRead + Unpin> ConnectionPool<Arc<Idle<T>>> {
         meta: &ConnectionMeta,
         removed: Arc<Notify>,
     ) {
+        // A hot connection may already have been checked out before the
+        // runtime first polls this task. No callback needs an eviction reason
+        // here. Do not register a timer or a reader for a retired lease.
+        if Arc::strong_count(&idle) == 1 && idle.stream.lock().is_none() {
+            return;
+        }
         self.watch(idle, meta, removed, std::future::pending())
             .await;
     }
@@ -548,7 +554,9 @@ impl<T: AsyncRead + Unpin> ConnectionPool<Arc<Idle<T>>> {
                 }
                 stream
             }),
-            _ = sleep(remaining.unwrap_or(Duration::MAX)), if remaining.is_some() => {
+            // Register on the owning reactor and cancel on checkout. The
+            // checkout path independently enforces the absolute idle limit.
+            _ = async { tokio::time::sleep(remaining.expect("guarded")).await }, if remaining.is_some() => {
                 idle.stream.lock().take()
             },
         };

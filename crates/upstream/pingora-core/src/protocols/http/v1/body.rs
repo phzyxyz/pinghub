@@ -385,6 +385,13 @@ impl BodyReader {
         }
     }
 
+    pub(super) fn complete_preread(&self) -> Option<usize> {
+        match self.body_state {
+            PS::Partial(0, n) if n != 0 && n == self.rewind_buf_len => Some(n),
+            _ => None,
+        }
+    }
+
     pub fn body_done(&self) -> bool {
         matches!(self.body_state, PS::Complete(_) | PS::Done(_))
     }
@@ -1436,8 +1443,21 @@ impl BodyWriter {
             BM::ChunkedEncoding(written) => {
                 let chunk_size = buf.len();
 
-                let chuck_size_buf = format!("{:X}\r\n", chunk_size);
-                let mut output_buf = Bytes::from(chuck_size_buf).chain(buf).chain(&b"\r\n"[..]);
+                // The largest usize needs exactly two hex digits per byte.
+                // Keep the suffix alive through short and pending writes.
+                let mut head = [0u8; 2 * std::mem::size_of::<usize>() + 2];
+                let mut start = head.len() - 2;
+                head[start..].copy_from_slice(b"\r\n");
+                let mut n = chunk_size;
+                loop {
+                    start -= 1;
+                    head[start] = b"0123456789ABCDEF"[n & 15];
+                    n >>= 4;
+                    if n == 0 {
+                        break;
+                    }
+                }
+                let mut output_buf = Buf::chain(&head[start..], buf).chain(&b"\r\n"[..]);
                 stream
                     .write_all_buf(&mut output_buf)
                     .await

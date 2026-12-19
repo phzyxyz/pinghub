@@ -587,7 +587,9 @@ impl Hub {
         ctx.method = method;
         ctx.scheme = borrowed_scheme(scheme == "https");
         ctx.entry = entry.map(|item| Arc::clone(&item.name)).unwrap_or_else(shared_name);
-        ctx.h3_port = h3_port(&snapshot.entry_points, ctx.entry.as_ref(), ctx.listen_port, scheme).unwrap_or(0);
+        // find_entry already resolved the exact listener (including
+        // wildcard binds). Never advertise QUIC on a client-CA listener.
+        ctx.h3_port = h3_port(entry, ctx.listen_port).unwrap_or(0);
         let mut path = path;
         if pinghub_match::normalize_path_buf(&mut path).is_err() {
             ctx.path = path;
@@ -953,6 +955,12 @@ impl ProxyHttp for Hub {
     fn init_downstream_modules(&self, _modules: &mut pingora::modules::http::HttpModules) {}
 
     fn allow_serial_h1(&self) -> bool {
+        true
+    }
+
+    // No downstream modules. The body filter meters and enforces the
+    // configured limit without rewriting bytes or changing framing.
+    fn allow_buffered_h1(&self) -> bool {
         true
     }
 
@@ -1481,9 +1489,8 @@ impl ProxyHttp for Hub {
             upstream.insert_static(const { pingora::http::StaticName::new("x-request-id") }, value)?;
         }
         if ctx.h3_port != 0 {
-            let mut buf = [0u8; 32];
-            if let Some(value) = write_alt_svc(ctx.h3_port, &mut buf) {
-                let _ = upstream.insert_header("alt-svc", value);
+            if let Some(value) = alt_svc_value(ctx.h3_port) {
+                let _ = upstream.insert_static(const { pingora::http::StaticName::new("alt-svc") }, value);
             }
         }
         // Examine the final field names, including middleware and cached
@@ -2875,16 +2882,33 @@ fn header_block_len(header: &pingora::http::RequestHeader, limit: usize) -> usiz
     header_block(header, limit).0
 }
 
-fn h3_port(entries: &std::collections::HashMap<String, pinghub_config::CompiledEntry>, entry: &str, port: u16, scheme: &str) -> Option<u16> {
-    if scheme != "https" || port == 0 {
+fn h3_port(entry: Option<&CompiledEntry>, port: u16) -> Option<u16> {
+    let entry = entry?;
+    (entry.tls && entry.client_ca_pem.is_empty() && port != 0 && entry.listen.port() == port)
+        .then_some(port)
+}
+
+fn alt_svc_value(port: u16) -> Option<http::HeaderValue> {
+    // Only the validated listener port varies. Cache at most one uncommon
+    // port per worker. Eligibility is checked anew on every request.
+    if port == 0 {
         return None;
     }
-    let found = if entry.is_empty() {
-        entries.values().find(|item| item.listen.port() == port)
-        } else {
-        entries.get(entry).filter(|item| item.listen.port() == port)
-    }?;
-    found.client_ca_pem.is_empty().then_some(port)
+    if port == 443 {
+        return Some(http::HeaderValue::from_static(r#"h3=":443"; ma=2592000"#));
+    }
+    thread_local! {
+        static LAST: std::cell::RefCell<Option<(u16, http::HeaderValue)>> = const { std::cell::RefCell::new(None) };
+    }
+    LAST.with(|last| {
+        if let Some((_, field)) = last.borrow().as_ref().filter(|(p, _)| *p == port) {
+            return Some(field.clone());
+        }
+        let mut buf = [0u8; 32];
+        let value = http::HeaderValue::from_str(write_alt_svc(port, &mut buf)?).ok()?;
+        *last.borrow_mut() = Some((port, value.clone()));
+        Some(value)
+    })
 }
 
 fn write_alt_svc(port: u16, buf: &mut [u8]) -> Option<&str> {
@@ -3684,23 +3708,27 @@ fn cookie_value(headers: &[(String, String)], name: &str) -> Option<String> {
 
 #[cfg(test)]
 mod header_tests {
-    use super::{adopt_rewritten, bound_dial, bound_downstream, classify_lane, clear_response_headers, find_entry, forwarded_target, h3_port, hex_encode, keep_for_upstream, named_header_pairs, new_request_id, remember_cache_chunk, resolve_client_ip, shared_bytes, sticky_cookie, tune_upstream, write_alt_svc, write_rate_headers, SharedBody};
+    use super::{adopt_rewritten, bound_dial, bound_downstream, classify_lane, clear_response_headers, find_entry, forwarded_target, h3_port, alt_svc_value, hex_encode, keep_for_upstream, named_header_pairs, new_request_id, remember_cache_chunk, resolve_client_ip, shared_bytes, sticky_cookie, tune_upstream, write_alt_svc, write_rate_headers, SharedBody};
 
     #[test]
     fn https_without_a_client_certificate_offers_http3() {
-        let mut entries = std::collections::HashMap::new();
-        entries.insert("web".into(), entry("web", 443, ""));
-        entries.insert("locked".into(), entry("locked", 8443, "ca"));
-        assert_eq!(h3_port(&entries, "web", 443, "https"), Some(443));
-        assert_eq!(h3_port(&entries, "locked", 8443, "https"), None);
-        assert_eq!(h3_port(&entries, "", 443, "https"), Some(443));
-        assert_eq!(h3_port(&entries, "", 8443, "https"), None);
-        assert_eq!(h3_port(&entries, "web", 443, "http"), None);
+        let mut web = entry("web", 443, "");
+        let locked = entry("locked", 8443, "ca");
+        assert_eq!(h3_port(Some(&web), 443), Some(443));
+        assert_eq!(h3_port(Some(&locked), 8443), None);
+        assert_eq!(h3_port(Some(&web), 8443), None);
+        assert_eq!(h3_port(None, 443), None);
+        assert_eq!(h3_port(Some(&web), 0), None);
+        web.tls = false;
+        assert_eq!(h3_port(Some(&web), 443), None);
+        assert!(alt_svc_value(0).is_none());
+        for port in [443, 8443, 8443, 65535, 443, 8443] {
+            assert_eq!(alt_svc_value(port).unwrap(), format!(r#"h3=":{port}"; ma=2592000"#));
+        }
         let mut buf = [0u8; 32];
         assert_eq!(write_alt_svc(443, &mut buf), Some("h3=\":443\"; ma=2592000"));
         assert_eq!(write_alt_svc(65535, &mut buf), Some("h3=\":65535\"; ma=2592000"));
         assert!(write_alt_svc(443, &mut [0u8; 8]).is_none());
-        assert_eq!(h3_port(&entries, "web", 0, "https"), None);
     }
 
     fn entry(name: &str, port: u16, ca: &str) -> pinghub_config::CompiledEntry {

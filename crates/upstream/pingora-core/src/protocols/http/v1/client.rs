@@ -49,6 +49,19 @@ enum SentRequest {
 pub struct PreparedRequest {
     wire: BytesMut,
     state: SentRequest,
+    body_len: usize,
+}
+
+impl PreparedRequest {
+    // Restrict this operation to a validated, unchanged forwarding head
+    // and spare capacity in its normal scratch buffer.
+    #[doc(hidden)]
+    pub fn can_include(&self, len: usize) -> bool {
+        matches!(self.state, SentRequest::Forwarded { upgrade: false, .. })
+            && self.body_len == 0
+            && (1..=2048).contains(&len)
+            && self.wire.capacity() - self.wire.len() >= len
+    }
 }
 
 /// The HTTP 1.x client session
@@ -71,7 +84,7 @@ pub struct HttpSession {
     /// request.
     pub write_timeout: Option<Duration>,
     keepalive_timeout: KeepaliveStatus,
-    pub(crate) digest: Box<Digest>,
+    pub(crate) digest: Digest,
     response_header: Option<Box<ResponseHeader>>,
     // Modified for Pinghub. Only the final, fully parsed serial response
     // can transfer its header to the filters. Keep the upstream reuse
@@ -98,13 +111,14 @@ pub struct HttpSession {
 impl HttpSession {
     /// Create a new http client session from an established (TCP or TLS) [`Stream`].
     pub fn new(stream: Stream) -> Self {
-        // TODO: maybe we should put digest in the connection itself
-        let digest = Box::new(Digest {
+        // The session owns this snapshot. Keep the metadata inline instead
+        // of allocating a second object on every keepalive exchange.
+        let digest = Digest {
             ssl_digest: stream.get_ssl_digest(),
             timing_digest: stream.get_timing_digest(),
             proxy_digest: stream.get_proxy_digest(),
             socket_digest: stream.get_socket_digest(),
-        });
+        };
         HttpSession {
             underlying_stream: stream,
             buf: Bytes::new(), // zero size, will be replaced by parsed header later
@@ -154,6 +168,7 @@ impl HttpSession {
         let wire = self.prepare_wire(&req, None)?;
         Ok(PreparedRequest {
             wire,
+            body_len: 0,
             state: SentRequest::Owned(req),
         })
     }
@@ -167,6 +182,7 @@ impl HttpSession {
         let wire = self.prepare_wire(req, Some(fields))?;
         Ok(PreparedRequest {
             wire,
+            body_len: 0,
             state: SentRequest::Forwarded {
                 head: req.method == http::Method::HEAD,
                 close: is_buf_keepalive(req.headers.get(header::CONNECTION)) == Some(false),
@@ -189,11 +205,27 @@ impl HttpSession {
         })
     }
 
+    /// Modified for Pinghub. The caller has already run both sets of
+    /// request filters. Check the writer's actual framing again before
+    /// committing either the head or the body to the upstream.
+    #[doc(hidden)]
+    pub fn include_body(&self, prepared: &mut PreparedRequest, body: &[u8]) -> Result<()> {
+        if !prepared.can_include(body.len())
+            || !matches!(self.body_writer.body_mode, super::body::BodyMode::ContentLength(n, 0) if n == body.len())
+        {
+            return Error::e_explain(InvalidHTTPHeader, "buffered request length changed");
+        }
+        prepared.wire.extend_from_slice(body);
+        prepared.body_len = body.len();
+        Ok(())
+    }
+
     #[doc(hidden)]
     pub async fn write_prepared(&mut self, prepared: PreparedRequest) -> Result<usize> {
         let PreparedRequest {
             wire: mut to_wire,
             state,
+            body_len,
         } = prepared;
         trace!("Writing request header: {to_wire:?}");
 
@@ -219,7 +251,11 @@ impl HttpSession {
 
         // write was successful
         self.request_written = Some(state);
-        let written = to_wire.len();
+        let written = to_wire.len() - body_len;
+        if body_len != 0 {
+            self.bytes_sent += body_len;
+            self.body_writer.body_mode = super::body::BodyMode::ContentLength(body_len, body_len);
+        }
         // Never inherit a large header allocation, clobber preread data,
         // or store a partially written header on cancellation or failure.
         if to_wire.capacity() == INIT_HEADER_BUF_SIZE
@@ -465,7 +501,7 @@ impl HttpSession {
                 .underlying_stream
                 .read_buf(&mut self.response_header_read_buf);
             let read_result = match self.read_timeout {
-                Some(t) => match timeout(t, read_fut).await {
+                Some(t) => match tokio::time::timeout(t, read_fut).await {
                     Ok(res) => res,
                     Err(_) => {
                         return self.fail_response_header_read(Error::explain(
@@ -846,7 +882,9 @@ impl HttpSession {
                 self.close_delimited_resp = true;
             } else if self.is_chunked_encoding() {
                 // if chunked encoding, content-length should be ignored
-                self.body_reader.init_chunked(preread_body);
+                // Allocate only the parser's existing prefix. The chunk
+                // reader reserves a full window if socket I/O is needed.
+                self.body_reader.init_chunked_owned(BytesMut::from(preread_body));
             } else if let Some(cl) = self.get_content_length().unwrap_or(None) {
                 if cl != 0 && preread_body.len() <= cl {
                     // Delay allocating the scratch buffer until we need socket I/O.
@@ -1036,10 +1074,12 @@ impl HttpSession {
                 self.serial_header_taken = true;
                 self.response_header.take().expect("parsed response")
             } else {
-                self.response_header
-                    .as_ref()
-                    .expect("parsed response")
-                    .clone()
+                Box::new(
+                    self.response_header
+                        .as_ref()
+                        .expect("parsed response")
+                        .clone_for_response_filters(),
+                )
             };
             debug!("Response header: {resp_header:?}");
             trace!(

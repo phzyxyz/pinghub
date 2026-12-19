@@ -892,6 +892,32 @@ impl ResponseHeader {
         self.base.clone()
     }
 
+    /// Modified for Pinghub. A retained header needs a separate working
+    /// copy for response filters. Keep a bounded amount of insertion room
+    /// in both maps. Repeated fields must keep their original chains.
+    #[doc(hidden)]
+    pub fn clone_for_response_filters(&self) -> Self {
+        let n = self.base.headers.len();
+        let Some(CaseMap::Short(items)) = self.header_name_map.as_ref() else {
+            return self.clone();
+        };
+        if n != self.base.headers.keys_len() || n != items.len() || n > 10 {
+            return self.clone();
+        }
+        let mut copy = Self::new_no_case(Some(10));
+        copy.base.status = self.base.status;
+        copy.base.version = self.base.version;
+        copy.base.extensions = self.base.extensions.clone();
+        copy.reason_phrase = self.reason_phrase.clone();
+        for (name, value) in &self.base.headers {
+            copy.base.headers.insert(name.clone(), value.clone());
+        }
+        let mut names = Vec::with_capacity(10);
+        names.extend_from_slice(items);
+        copy.header_name_map = Some(CaseMap::Short(names));
+        copy
+    }
+
     /// Helper function to set the HTTP content length on the response header.
     pub fn set_content_length(&mut self, len: usize) -> Result<()> {
         self.insert_header(http::header::CONTENT_LENGTH, len)
@@ -1253,6 +1279,30 @@ fn case_header_iter<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn downstream_copy_preserves_spelling_repeats_and_sensitive_values() {
+        for duplicate in [false, true] {
+            let mut h = ResponseHeader::build(201, Some(10)).unwrap();
+            h.append_header("X-Custom", "a").unwrap();
+            let mut secret = http::HeaderValue::from_static("private");
+            secret.set_sensitive(true);
+            h.append_header("Set-Cookie", secret).unwrap();
+            if duplicate {
+                h.append_header("sET-cOOkie", "second").unwrap();
+            }
+            let mut copy = h.clone_for_response_filters();
+            let mut before = Vec::new();
+            let mut after = Vec::new();
+            h.header_to_h1_wire(&mut before);
+            copy.header_to_h1_wire(&mut after);
+            assert_eq!(before, after);
+            assert_eq!(h.status, copy.status);
+            assert!(copy.headers["set-cookie"].is_sensitive());
+            copy.insert_header("x-added", "yes").unwrap();
+            assert!(!h.headers.contains_key("x-added"));
+        }
+    }
 
     #[test]
     fn borrowed_wire_fields_preserve_case_order_and_validation() {

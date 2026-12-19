@@ -116,7 +116,7 @@ pub struct HttpSession {
     upgraded: bool,
     upgrade_timer: UpgradeTimer,
     /// Digest to track underlying connection metrics
-    digest: Box<Digest>,
+    digest: Digest,
     /// Minimum send rate to the client
     min_send_rate: Option<usize>,
     /// When this is enabled informational response headers will not be proxied downstream
@@ -166,13 +166,14 @@ impl HttpSession {
     /// The created session needs to call [`Self::read_request()`] first before performing
     /// any other operations.
     pub fn new(underlying_stream: Stream) -> Self {
-        // TODO: maybe we should put digest in the connection itself
-        let digest = Box::new(Digest {
+        // The session owns this snapshot. Keep the metadata inline instead
+        // of allocating a second object on every keepalive exchange.
+        let digest = Digest {
             ssl_digest: underlying_stream.get_ssl_digest(),
             timing_digest: underlying_stream.get_timing_digest(),
             proxy_digest: underlying_stream.get_proxy_digest(),
             socket_digest: underlying_stream.get_socket_digest(),
-        });
+        };
 
         HttpSession {
             underlying_stream,
@@ -222,7 +223,9 @@ impl HttpSession {
             }
             let read_event = self.underlying_stream.read_buf(buf);
             match self.keepalive_timeout {
-                KeepaliveStatus::Timeout(d) => match timeout(d, read_event).await {
+                // Use the runtime's inline timer for the two reads most
+                // likely to block. Cancellation unregisters this deadline.
+                KeepaliveStatus::Timeout(d) => match tokio::time::timeout(d, read_event).await {
                     Ok(res) => res,
                     Err(e) => {
                         debug!("keepalive timeout {d:?} reached, {e}");
@@ -661,6 +664,16 @@ impl HttpSession {
             },
             None => self.do_drain_request_body().await,
         }
+    }
+
+    // Modified for Pinghub. Only a complete, untouched fixed request can
+    // accompany the head. Never take pipelined bytes or a partial upload.
+    #[doc(hidden)]
+    pub fn complete_preread(&self) -> Option<usize> {
+        if self.upgraded || self.retry_buffer.is_some() || self.body_bytes_read != 0 {
+            return None;
+        }
+        self.body_reader.complete_preread()
     }
 
     /// Whether there is no (more) body to be read.

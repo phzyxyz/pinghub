@@ -74,6 +74,14 @@ pub trait ProxyHttp {
         false
     }
 
+    /// Allow a fully buffered, fixed-length HTTP/1 upload to run its body
+    /// filters before sending the header. Requires length-preserving filters
+    /// and the same constraints as allow_serial_h1.
+    #[doc(hidden)]
+    fn allow_buffered_h1(&self) -> bool {
+        false
+    }
+
     /// Opt into a restricted equivalent of upstream_request_filter for
     /// unmodified HTTP/1 requests. Return None for any other operation.
     /// Protocol checks, final authority validation and body filters still run.
