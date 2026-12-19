@@ -36,27 +36,21 @@ type Plain = Transport;
 const TCP_CONNECTIONS: u32 = 16384;
 const CLIENT_CONNECTIONS: u32 = 64;
 
-// A connection rejected before TLS should not impose a sleep on the next
-// peer. Drain short bursts, but bound accept-and-close work during sustained
-// pressure. A successful accept must not reset an attacker's budget.
+// An isolated rejection should not hold up the next peer. When clients
+// reconnect aggressively, keep the original per-refusal pause. Successful
+// accepts must not let an over-limit client reset that backoff.
 #[derive(Default)]
 struct RefusalBudget {
-    window: Option<tokio::time::Instant>,
-    rejected: u8,
+    last: Option<tokio::time::Instant>,
 }
 
 impl RefusalBudget {
-    const BURST: u8 = 8;
     const PERIOD: Duration = Duration::from_millis(5);
+    const QUIET: Duration = Duration::from_millis(50);
 
     fn record(&mut self, now: tokio::time::Instant) -> Option<tokio::time::Instant> {
-        let start = *self.window.get_or_insert(now);
-        if now.duration_since(start) >= Self::PERIOD {
-            self.window = Some(now);
-            self.rejected = 0;
-        }
-        self.rejected = self.rejected.saturating_add(1);
-        (self.rejected >= Self::BURST).then(|| self.window.unwrap() + Self::PERIOD)
+        let prior = self.last.replace(now)?;
+        (now.duration_since(prior) < Self::QUIET).then(|| now + Self::PERIOD)
     }
 }
 
@@ -883,13 +877,16 @@ mod tests {
     fn refused_connections_share_a_bounded_pause() {
         let mut b = super::RefusalBudget::default();
         let start = tokio::time::Instant::now();
-        let deadline = start + super::RefusalBudget::PERIOD;
-        for _ in 1..super::RefusalBudget::BURST {
-            assert_eq!(b.record(start), None);
+        assert_eq!(b.record(start), None);
+        let mut now = start;
+        for _ in 0..64 {
+            let deadline = now + super::RefusalBudget::PERIOD;
+            assert_eq!(b.record(now), Some(deadline));
+            now = deadline;
         }
-        assert_eq!(b.record(start + std::time::Duration::from_millis(4)), Some(deadline));
-        assert_eq!(b.record(start + std::time::Duration::from_millis(4)), Some(deadline));
-        assert_eq!(b.record(deadline), None);
+        let quiet = now + super::RefusalBudget::QUIET;
+        assert_eq!(b.record(quiet), None);
+        assert_eq!(b.record(quiet), Some(quiet + super::RefusalBudget::PERIOD));
     }
 
     #[cfg(any(target_os = "linux", windows))]
