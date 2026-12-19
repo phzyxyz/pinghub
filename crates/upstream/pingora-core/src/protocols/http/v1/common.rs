@@ -80,6 +80,40 @@ pub(super) const MAX_HEADER_SIZE: usize = 1048575;
 
 pub(crate) const BODY_BUF_LIMIT: usize = 1024 * 64;
 
+// Modified for Pinghub. A local hint only. No connection identity, shared
+// locks or timer task, and no change in framing, deadlines or flow control.
+// An idle WebSocket must not keep a worker in the smaller-window mode.
+#[cfg(target_os = "linux")]
+thread_local! {
+    static INTERACTIVE_UNTIL: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) };
+}
+
+#[inline]
+pub(super) fn upgraded_progress() {
+    #[cfg(target_os = "linux")]
+    INTERACTIVE_UNTIL.with(|until| {
+        until.set(std::time::Instant::now().checked_add(Duration::from_millis(8)));
+    });
+}
+
+#[inline]
+#[doc(hidden)]
+pub fn bulk_window() -> usize {
+    #[cfg(target_os = "linux")]
+    if INTERACTIVE_UNTIL.with(|until| {
+        if let Some(end) = until.get() {
+            if std::time::Instant::now() < end {
+                return true;
+            }
+            until.set(None);
+        }
+        false
+    }) {
+        return BODY_BUF_LIMIT / 2;
+    }
+    BODY_BUF_LIMIT
+}
+
 pub const CRLF: &[u8; 2] = b"\r\n";
 /// The empty line that terminates a message's header section.
 pub(super) const HEADER_SECTION_END: &[u8; 4] = b"\r\n\r\n";
@@ -320,8 +354,9 @@ pub(super) fn is_buf_keepalive(header_value: Option<&HeaderValue>) -> Option<boo
 pub(super) fn header_offsets(
     base: usize,
     headers: &[httparse::Header],
-) -> smallvec::SmallVec<[KVRef; 8]> {
-    // Short-lived offsets, only used between parsing and freezing the input.
+) -> smallvec::SmallVec<[KVRef; 16]> {
+    // This scratch never crosses an await. Ordinary browser requests often
+    // have more than eight fields. Larger lists still spill up to MAX_HEADERS.
     let mut offsets = smallvec::SmallVec::with_capacity(headers.len());
     for header in headers.iter() {
         if !header.name.is_empty() {
@@ -405,6 +440,17 @@ pub(crate) fn content_length_parse_all(headers: &HMap) -> Option<u64> {
 /// present but cannot be resolved to a single value (conflicting duplicates or
 /// an unparseable value), or `None` when the header is absent.
 pub(crate) fn content_length_for_framing(headers: &HMap) -> Result<Option<usize>> {
+    // No duplicate may be hidden by get(). Decimal singleton values need
+    // neither UTF-8 validation nor token splitting. Lists, duplicates,
+    // whitespace, overflow and malformed values retain full reconciliation.
+    if headers.len() == headers.keys_len() {
+        let Some(value) = headers.get(header::CONTENT_LENGTH) else {
+            return Ok(None);
+        };
+        if let Some(length) = from_digits(value.as_bytes()).and_then(|n| usize::try_from(n).ok()) {
+            return Ok(Some(length));
+        }
+    }
     match content_length_parse_all(headers) {
         Some(cl) => {
             // Content-Length frames the body, so a value that does not fit in

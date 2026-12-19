@@ -37,11 +37,12 @@ use pingora_core::protocols::http::{
 struct BulkTurn(usize);
 
 impl BulkTurn {
-    const WINDOW: usize = 64 * 1024;
-
     #[inline]
     fn due(&mut self, total: usize) -> bool {
-        if total.saturating_sub(self.0) < Self::WINDOW {
+        let progress = total.saturating_sub(self.0);
+        if progress < 32 * 1024
+            || progress < pingora_core::protocols::http::v1::common::bulk_window()
+        {
             return false;
         }
         self.0 = total;
@@ -1530,6 +1531,71 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn length_reconciliation_survives_inline_and_spilled_headers() {
+        for count in [0, 15, 16, 31] {
+            let fields = (0..count)
+                .map(|i| format!("X-{i}: test\r\n"))
+                .collect::<String>();
+            for (length, accepted) in [
+                ("3", true),
+                ("3, 3", true),
+                ("3\r\ncontent-length: 3", true),
+                ("3, 4", false),
+                ("3\r\nCONTENT-LENGTH: 4", false),
+                ("+3", false),
+                ("18446744073709551616", false),
+            ] {
+                let (io, mut server) = tokio::io::duplex(4096);
+                let mut client = HttpSessionV1::new(Box::new(io));
+                let response =
+                    format!("HTTP/1.1 200 OK\r\n{fields}Content-Length: {length}\r\n\r\nabc");
+                server.write_all(response.as_bytes()).await.unwrap();
+                assert_eq!(
+                    client.read_response().await.is_ok(),
+                    accepted,
+                    "{count}, {length}"
+                );
+                if accepted {
+                    assert_eq!(client.read_body_ref().await.unwrap().unwrap(), b"abc");
+                    assert!(client.is_body_done());
+                }
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn upgraded_activity_shortens_bulk_turns_without_hiding_overrun() {
+        let (io, mut server) = tokio::io::duplex(128 * 1024);
+        let mut client = HttpSessionV1::new(Box::new(io));
+        server
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 65536\r\n\r\n")
+            .await
+            .unwrap();
+        client.read_response().await.unwrap();
+        client.respect_keepalive();
+        assert!(client.will_keepalive());
+        server.write_all(&vec![7; 65537]).await.unwrap();
+        let (io, mut origin) = tokio::io::duplex(4096);
+        let mut upstream = HttpSessionV1::new(Box::new(io));
+        let mut req = RequestHeader::build("GET", b"/socket", None).unwrap();
+        req.insert_header("Upgrade", "websocket").unwrap();
+        req.insert_header("Connection", "Upgrade").unwrap();
+        upstream.write_request_header(Box::new(req)).await.unwrap();
+        origin.write_all(b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\nhello").await.unwrap();
+        upstream.read_response().await.unwrap();
+        assert!(!BulkTurn::default().due(32768));
+        assert_eq!(upstream.read_body_ref().await.unwrap().unwrap(), b"hello");
+        assert!(BulkTurn::default().due(32768));
+        assert_eq!(client.read_body_ref().await.unwrap().unwrap().len(), 32768);
+        assert_eq!(client.read_body_ref().await.unwrap().unwrap().len(), 32768);
+        assert!(client.is_body_done());
+        assert!(client.reuse().await.is_none());
+        tokio::time::sleep(Duration::from_millis(12)).await;
+        assert!(!BulkTurn::default().due(32768));
+    }
+
+    #[tokio::test]
     async fn upgraded_reads_start_small_and_grow_without_losing_bytes() {
         let (io, mut origin) = tokio::io::duplex(256 * 1024);
         let mut upstream = HttpSessionV1::new(Box::new(io));
@@ -1589,7 +1655,10 @@ mod tests {
             Some(Some(HttpTask::UpgradedBody(Some(data), false))) if data == "first"
         ));
         body.send(HttpTask::UpgradedBody(None, true)).await.unwrap();
-        assert!(matches!(futures::poll!(&mut relay), std::task::Poll::Ready(Ok(_))));
+        assert!(matches!(
+            futures::poll!(&mut relay),
+            std::task::Poll::Ready(Ok(_))
+        ));
     }
 
     #[tokio::test]

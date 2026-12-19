@@ -83,6 +83,17 @@ impl CaseHeaderName {
             IF_NONE_MATCH => b"If-None-Match", IF_NONE_MATCH => b"if-none-match",
             RANGE => b"Range", RANGE => b"range",
             CONTENT_RANGE => b"Content-Range", CONTENT_RANGE => b"content-range",
+            ACCEPT_RANGES => b"Accept-Ranges", ACCEPT_RANGES => b"accept-ranges",
+            CONTENT_ENCODING => b"Content-Encoding", CONTENT_ENCODING => b"content-encoding",
+            CONTENT_DISPOSITION => b"Content-Disposition", CONTENT_DISPOSITION => b"content-disposition",
+            IF_MODIFIED_SINCE => b"If-Modified-Since", IF_MODIFIED_SINCE => b"if-modified-since",
+            LAST_MODIFIED => b"Last-Modified", LAST_MODIFIED => b"last-modified",
+            TRANSFER_ENCODING => b"Transfer-Encoding", TRANSFER_ENCODING => b"transfer-encoding",
+            SET_COOKIE => b"Set-Cookie", SET_COOKIE => b"set-cookie",
+            LOCATION => b"Location", LOCATION => b"location",
+            ORIGIN => b"Origin", ORIGIN => b"origin",
+            UPGRADE => b"Upgrade", UPGRADE => b"upgrade",
+            VIA => b"Via", VIA => b"via",
         }
     }
 

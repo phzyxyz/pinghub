@@ -442,6 +442,18 @@ impl BodyReader {
         };
         if n == 0 {
             /* Need to actually read */
+            // Keep the final upstream overrun byte even at the smaller
+            // boundary. Change only the size of a non-final socket read.
+            let read_size = if read_size > BODY_BUFFER_SIZE / 2 {
+                let window = super::common::bulk_window();
+                if self.upstream && read_size == window + 1 {
+                    read_size
+                } else {
+                    read_size.min(window)
+                }
+            } else {
+                read_size
+            };
             let body_buf = self.prepare_buf_for_io(read_size);
             n = stream
                 .take(read_size as u64)

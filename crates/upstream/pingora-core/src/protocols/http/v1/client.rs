@@ -556,6 +556,9 @@ impl HttpSession {
         };
 
         if let Ok(Some(chunk)) = &result {
+            if self.upgraded && chunk.len() != 0 {
+                super::common::upgraded_progress();
+            }
             self.body_recv = self.body_recv.saturating_add(chunk.len());
         }
         result

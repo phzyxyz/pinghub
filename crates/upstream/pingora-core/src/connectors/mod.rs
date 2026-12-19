@@ -308,19 +308,24 @@ impl TransportConnector {
         let meta = ConnectionMeta::new(key, id);
         debug!("Try to keepalive client session");
         let stream = Arc::new(Idle::new(stream, idle_timeout));
-        let (notify_close, watch_use) = self.connection_pool.put(&meta, stream.clone());
-        let idle_meta = IdleConnection::new(meta);
-        let pool = self.connection_pool.clone(); //clone the arc
-        let keepalive_pool_callback = self.keepalive_pool_callback.clone();
+        let pool = self.connection_pool.clone();
         let rt = pingora_runtime::current_handle();
+        let Some(callback) = self.keepalive_pool_callback.clone() else {
+            // Only the callback needs a separate reason and an elapsed timer.
+            let removed = pool.put_idle(&meta, stream.clone());
+            rt.spawn(async move {
+                pool.watch_until_removed(stream, &meta, removed).await;
+            });
+            return;
+        };
+        let (notify_close, watch_use) = pool.put(&meta, stream.clone());
+        let idle_meta = IdleConnection::new(meta);
         rt.spawn(async move {
             if pool
                 .watch_idle(stream, &idle_meta.connection, notify_close, watch_use)
                 .await
             {
-                if let Some(callback) = keepalive_pool_callback {
-                    callback(idle_meta.elapsed());
-                }
+                callback(idle_meta.elapsed());
             }
         });
     }

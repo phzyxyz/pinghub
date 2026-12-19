@@ -1172,7 +1172,21 @@ fn header_to_h1_wire(key_map: Option<&CaseMap>, value_map: &HMap, buf: &mut impl
     const CRLF: &[u8; 2] = b"\r\n";
     const HEADER_KV_DELIMITER: &[u8; 2] = b": ";
 
-    if let Some(key_map) = key_map {
+    if let Some(CaseMap::Short(names)) = key_map {
+        // Parsed, distinct names already follow the header map's order.
+        // Keep the same per-key invariant as the general casing iterator.
+        for ((expected, wire), (name, value)) in names.iter().zip(value_map) {
+            assert_eq!(
+                expected, name,
+                "header iter mismatch {}, {}",
+                expected, name
+            );
+            buf.put_slice(wire.as_slice());
+            buf.put_slice(HEADER_KV_DELIMITER);
+            buf.put_slice(value.as_ref());
+            buf.put_slice(CRLF);
+        }
+    } else if let Some(key_map) = key_map {
         case_header_iter(key_map.into(), value_map).for_each(|(case_header, val)| {
             buf.put_slice(case_header.as_slice());
             buf.put_slice(HEADER_KV_DELIMITER);

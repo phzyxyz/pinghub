@@ -138,3 +138,14 @@ When the upstream switches protocols before the relay consumes the HTTP
 request's end marker, the relay still finishes and validates HTTP framing.
 That marker leaves the upgraded stream open. An upgraded end marker or a
 closed sender still terminates it.
+
+Without an eviction callback, each idle lease uses its LRU notification for
+both checkout and eviction. The socket probe, timeout, peer check and idle
+read still protect reuse. Callback users keep distinct notifications.
+HTTP/1 keeps offsets for up to 16 headers inline and checks decimal singleton
+lengths directly. Lists and repeated fields still undergo reconciliation.
+
+On Linux, receiving upgraded traffic shortens the local worker's bulk turn
+from 64 to 32 KiB for 8 ms. Fixed-length reads respect this window while
+retaining the extra upstream byte used to detect an overrun. No new timer
+task, cross-worker state or per-connection buffer is required.

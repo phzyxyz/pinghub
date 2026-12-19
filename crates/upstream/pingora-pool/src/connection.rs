@@ -53,24 +53,10 @@ impl ConnectionMeta {
 }
 
 struct PoolConnection<S> {
-    pub notify_use: oneshot::Sender<bool>,
+    // Only callback users need to distinguish eviction from checkout.
+    // Otherwise the watcher's existing LRU notification covers both.
+    notify_use: Option<oneshot::Sender<bool>>,
     pub connection: S,
-}
-
-impl<S> PoolConnection<S> {
-    pub fn new(notify_use: oneshot::Sender<bool>, connection: S) -> Self {
-        PoolConnection {
-            notify_use,
-            connection,
-        }
-    }
-
-    pub fn release(self) -> S {
-        // notify the idle watcher to release the connection
-        let _ = self.notify_use.send(true);
-        // wait for the watcher to release
-        self.connection
-    }
 }
 
 use crossbeam_queue::ArrayQueue;
@@ -254,16 +240,34 @@ impl<S> ConnectionPool<S> {
     }
 
     pub fn pop_closed(&self, meta: &ConnectionMeta) {
-        // NOTE: which of these should be done first?
-        self.pop_evicted(meta);
-        self.lru.pop(&meta.id);
+        let removed = self.take(meta.key, Some(meta.id));
+        let node = self.lru.pop(&meta.id);
+        if let (
+            Some((
+                _,
+                PoolConnection {
+                    notify_use: None, ..
+                },
+            )),
+            Some(node),
+        ) = (removed, node)
+        {
+            node.notify_close();
+        }
     }
 
     /// Get a connection from this pool under the same group key
     pub fn get(&self, key: &GroupKey) -> Option<S> {
         let (id, connection) = self.take(*key, None)?;
-        self.lru.pop(&id);
-        Some(connection.release())
+        let node = self.lru.pop(&id);
+        if let Some(used) = connection.notify_use {
+            let _ = used.send(true);
+        } else if let Some(node) = node {
+            // Eviction has already signalled if the node is missing.
+            // Never signal under the group or LRU locks.
+            node.notify_close();
+        }
+        Some(connection.connection)
     }
 
     /// Release a connection to this pool for reuse
@@ -276,7 +280,19 @@ impl<S> ConnectionPool<S> {
         connection: S,
     ) -> (Arc<Notify>, oneshot::Receiver<bool>) {
         let (notify_use, watch_use) = oneshot::channel();
-        let connection = PoolConnection::new(notify_use, connection);
+        (self.publish(meta, connection, Some(notify_use)), watch_use)
+    }
+
+    fn publish(
+        &self,
+        meta: &ConnectionMeta,
+        connection: S,
+        notify_use: Option<oneshot::Sender<bool>>,
+    ) -> Arc<Notify> {
+        let connection = PoolConnection {
+            notify_use,
+            connection,
+        };
         // Hold one shard through publication. An eviction cannot miss an
         // insertion between LRU registration and insertion into the index.
         // The LRU releases its own locks before we visit any eviction victims.
@@ -302,7 +318,7 @@ impl<S> ConnectionPool<S> {
         for meta in &evicted {
             self.pop_evicted(meta);
         }
-        (notify_close, watch_use)
+        notify_close
     }
 
     /// Actively monitor the health of a connection that is already released to this pool
@@ -463,6 +479,25 @@ impl<T> Idle<T> {
 }
 
 impl<T: AsyncRead + Unpin> ConnectionPool<Arc<Idle<T>>> {
+    /// Modified for Pinghub. With no eviction callback a single signal can
+    /// stop the watcher on checkout or eviction. One fresh signal per lease.
+    #[doc(hidden)]
+    pub fn put_idle(&self, meta: &ConnectionMeta, idle: Arc<Idle<T>>) -> Arc<Notify> {
+        self.publish(meta, idle, None)
+    }
+
+    /// Watch a lease published by put_idle, including any read, EOF or expiry.
+    #[doc(hidden)]
+    pub async fn watch_until_removed(
+        &self,
+        idle: Arc<Idle<T>>,
+        meta: &ConnectionMeta,
+        removed: Arc<Notify>,
+    ) {
+        self.watch(idle, meta, removed, std::future::pending())
+            .await;
+    }
+
     /// Health check an idle stream. Only the winner of the take can close
     /// it. Keep its descriptor alive until removal from both pool indices.
     pub async fn watch_idle(
@@ -471,6 +506,16 @@ impl<T: AsyncRead + Unpin> ConnectionPool<Arc<Idle<T>>> {
         meta: &ConnectionMeta,
         notify_evicted: Arc<Notify>,
         watch_use: oneshot::Receiver<bool>,
+    ) -> bool {
+        self.watch(idle, meta, notify_evicted, watch_use).await
+    }
+
+    async fn watch(
+        &self,
+        idle: Arc<Idle<T>>,
+        meta: &ConnectionMeta,
+        notify_evicted: Arc<Notify>,
+        watch_use: impl std::future::Future<Output = Result<bool, oneshot::error::RecvError>>,
     ) -> bool {
         use std::{future::poll_fn, pin::Pin, task::Poll};
         let read = poll_fn(|cx| {
@@ -541,6 +586,59 @@ mod tests {
     use log::debug;
     use tokio::sync::Mutex as AsyncMutex;
     use tokio_test::io::{Builder, Mock};
+
+    #[tokio::test]
+    async fn shared_idle_signal_cannot_retire_the_next_lease() {
+        use tokio::io::AsyncWriteExt;
+        for parked in [false, true] {
+            let pool = ConnectionPool::new(1);
+            let meta = ConnectionMeta::new(1, 42);
+            let (io, mut peer) = tokio::io::duplex(16);
+            let first = Arc::new(Idle::new(io, None));
+            let wake = pool.put_idle(&meta, first.clone());
+            let mut old = Box::pin(pool.watch_until_removed(first, &meta, wake));
+            if parked {
+                assert!(futures::poll!(&mut old).is_pending());
+            }
+            let io = pool.get(&1).unwrap().checkout().unwrap();
+            let next = Arc::new(Idle::new(io, None));
+            let _wake = pool.put_idle(&meta, next);
+            peer.write_all(b"x").await.unwrap();
+            assert!(futures::poll!(&mut old).is_ready());
+            let mut live = pool.get(&1).unwrap().checkout().unwrap();
+            assert_eq!(live.read_u8().await.unwrap(), b'x');
+        }
+    }
+
+    #[tokio::test]
+    async fn shared_idle_signal_retires_closed_dirty_expired_and_evicted_streams() {
+        use tokio::io::AsyncWriteExt;
+        for reason in ["eof", "data", "expiry", "eviction"] {
+            let pool = ConnectionPool::new(1);
+            let meta = ConnectionMeta::new(1, 42);
+            let (io, mut peer) = tokio::io::duplex(16);
+            let limit = (reason == "expiry").then_some(Duration::ZERO);
+            let slot = Arc::new(Idle::new(io, limit));
+            let wake = pool.put_idle(&meta, slot.clone());
+            match reason {
+                "eof" => drop(peer),
+                "data" => peer.write_all(b"unexpected").await.unwrap(),
+                "eviction" => {
+                    let (next, _other) = tokio::io::duplex(16);
+                    pool.put_idle(&ConnectionMeta::new(2, 43), Arc::new(Idle::new(next, None)));
+                }
+                _ => {}
+            }
+            tokio::time::timeout(
+                Duration::from_secs(1),
+                pool.watch_until_removed(slot, &meta, wake),
+            )
+            .await
+            .unwrap();
+            assert!(pool.get(&1).is_none(), "{reason}");
+            assert_eq!(pool.get(&2).is_some(), reason == "eviction");
+        }
+    }
 
     #[tokio::test]
     async fn parked_watcher_cannot_read_or_evict_a_later_lease() {
