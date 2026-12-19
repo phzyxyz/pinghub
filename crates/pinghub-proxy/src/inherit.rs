@@ -11,8 +11,7 @@ use std::sync::{Arc, Mutex};
 use tokio::net::TcpListener;
 
 pub struct ListenerShare {
-    // Keep the connection reactors alive until both services have drained.
-    // A standalone tunnel never initializes the pool.
+    // Share HTTP reactors across listeners. Tunnels stay on their own runtime.
     #[cfg(target_os = "linux")]
     pub(crate) workers: std::sync::OnceLock<crate::workers::Workers>,
     pending: Mutex<HashMap<SocketAddr, std::net::TcpListener>>,

@@ -261,7 +261,7 @@ async fn serve_shared(
     impl Drop for Registration {
         fn drop(&mut self) { self.0.untrack(&self.1); }
     }
-    let _registration = Registration(share.clone(), release.clone());
+    let _registration = Registration(share, release.clone());
     if let Some(ready) = ready {
         if ready.send(listener.local_addr().unwrap_or(tunnel.listen)).is_err() {
             return;
@@ -332,20 +332,16 @@ async fn serve_shared(
                 let target = tunnel.target;
                 let name = Arc::clone(&tunnel.name);
                 let metrics = tunnel.metrics.clone();
-                let serve = move |socket: TcpStream| async move {
+                // Keep both sockets on the tunnel service. One readiness pass
+                // can serve many small replies without waking HTTP workers.
+                tokio::spawn(async move {
                     let _slot = slot;
                     let _holds = holds;
                     let live = TunnelLive::open(&metrics, Lane::Tcp, name, peer.ip());
                     if let Err(error) = bridge(acceptor, socket, target, &live, handshake).await {
                         tracing::debug!(%error, %peer, "tcp tunnel closed");
                     }
-                };
-                #[cfg(target_os = "linux")]
-                if let Some(workers) = share.workers.get() {
-                    workers.dispatch_tunnel(socket, serve);
-                    continue;
-                }
-                tokio::spawn(serve(socket));
+                });
             }
         }
     }
