@@ -217,6 +217,9 @@ impl HttpSession {
         already_read: usize,
     ) -> Result<Option<usize>> {
         let read_result = {
+            if already_read >= 1024 && buf.capacity() < INIT_HEADER_BUF_SIZE {
+                buf.reserve(INIT_HEADER_BUF_SIZE - buf.len());
+            }
             let read_event = self.underlying_stream.read_buf(buf);
             match self.keepalive_timeout {
                 KeepaliveStatus::Timeout(d) => match timeout(d, read_event).await {
@@ -302,7 +305,9 @@ impl HttpSession {
             .pipelined_prefix
             .take()
             .filter(|prefix| !prefix.is_empty())
-            .unwrap_or_else(|| BytesMut::with_capacity(INIT_HEADER_BUF_SIZE));
+            // Most requests fit in one small read. Do not retain 4 KiB for
+            // every idle keepalive. A prefix is still parsed before reading.
+            .unwrap_or_else(|| BytesMut::with_capacity(1024));
         let mut already_read = buf.len();
         let mut skip_next_read = already_read != 0;
         let mut detached_suffix = None;

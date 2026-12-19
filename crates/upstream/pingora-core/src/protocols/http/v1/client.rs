@@ -54,6 +54,10 @@ pub struct HttpSession {
     keepalive_timeout: KeepaliveStatus,
     pub(crate) digest: Box<Digest>,
     response_header: Option<Box<ResponseHeader>>,
+    // Modified for Pinghub. Only the final, fully parsed serial response
+    // can transfer its header to the filters. Keep the upstream reuse
+    // decision independent of any later downstream header changes.
+    serial_header_taken: bool,
     request_written: Option<Box<RequestHeader>>,
     bytes_sent: usize,
     /// Total response body payload bytes received from upstream
@@ -92,6 +96,7 @@ impl HttpSession {
             body_writer: BodyWriter::new(),
             keepalive_timeout: KeepaliveStatus::Off,
             response_header: None,
+            serial_header_taken: false,
             request_written: None,
             read_timeout: None,
             write_timeout: None,
@@ -248,6 +253,10 @@ impl HttpSession {
     /// This function can be called multiple times, if the headers received are just informational
     /// headers.
     pub async fn read_response(&mut self) -> Result<usize> {
+        if self.serial_header_taken {
+            self.set_keepalive(None);
+            return Error::e_explain(InvalidHTTPHeader, "final response already transferred");
+        }
         let mut parse_existing_buffer = true;
 
         if self.response_header_read_buf.is_empty() {
@@ -287,7 +296,9 @@ impl HttpSession {
 
                         let mut response_header = match ResponseHeader::build(
                             resp.code.unwrap(),
-                            Some(resp.headers.len()),
+                            // Account for the outgoing identity, date and
+                            // connection fields without growing both small maps.
+                            Some(resp.headers.len().max(8)),
                         ) {
                             Ok(header) => Box::new(header),
                             Err(e) => return self.fail_response_header_read(e),
@@ -477,16 +488,17 @@ impl HttpSession {
     // Only a validated, nonempty, fixed-length response can reach this
     // state with no body buffer. Do not consume informational headers,
     // partial bodies, protocol switches, or bytes beyond the exact end.
+    fn has_complete_preread(&self) -> bool {
+        matches!(self.body_reader.body_state, ParseState::Partial(0, len)
+            if len != 0 && self.body_reader.body_buf.is_none()
+                && self.preread_body.as_ref().is_some_and(|b| b.len() == len))
+    }
+
     fn take_complete_preread(&mut self) -> Option<BufRef> {
-        let ParseState::Partial(0, len) = self.body_reader.body_state else {
-            return None;
-        };
-        if self.body_reader.body_buf.is_some()
-            || len == 0
-            || self.preread_body.as_ref()?.len() != len
-        {
+        if !self.has_complete_preread() {
             return None;
         }
+        let len = self.preread_body.as_ref()?.len();
         self.body_reader.body_state = ParseState::Complete(len);
         self.body_recv = self.body_recv.saturating_add(len);
         self.preread_body.take()
@@ -608,6 +620,11 @@ impl HttpSession {
             return;
         }
 
+        if self.serial_header_taken {
+            // The original connection headers were evaluated before handoff.
+            // reuse() still requires successful body completion and no excess.
+            return;
+        }
         // Per [RFC 9112 Section 6.1-16](https://datatracker.ietf.org/doc/html/rfc9112#section-6.1-16),
         // if Transfer-Encoding is received in HTTP/1.0 response, connection MUST be closed after processing.
         if self.resp_header().map(|h| h.version) == Some(Version::HTTP_10)
@@ -845,6 +862,9 @@ impl HttpSession {
 
     // should (continue to) try to read response header or start reading response body
     fn should_read_resp_header(&self) -> bool {
+        if self.serial_header_taken {
+            return false;
+        }
         match self.get_status().map(|s| s.as_u16()) {
             Some(101) => false,      // switching protocol successful, no more header to read
             Some(100..=199) => true, // only informational header read
@@ -854,9 +874,39 @@ impl HttpSession {
     }
 
     pub async fn read_response_task(&mut self) -> Result<HttpTask> {
+        self.next_task::<false>().await
+    }
+
+    /// For the serial relay only. It never needs the original header after
+    /// dispatch. Keep the ordinary API's resp_header() contract unchanged.
+    #[doc(hidden)]
+    pub async fn read_serial_response_task(&mut self) -> Result<HttpTask> {
+        self.next_task::<true>().await
+    }
+
+    async fn next_task<const SERIAL: bool>(&mut self) -> Result<HttpTask> {
         if self.should_read_resp_header() {
-            let resp_header = self.read_resp_header_parts().await?;
+            self.read_response().await?;
             let end_of_body = self.is_body_done();
+            let resp_header = if SERIAL
+                && !self.upgraded
+                && self
+                    .get_status()
+                    .is_some_and(|status| !status.is_informational())
+                && !self.body_reader.has_bytes_overread()
+                && (self.body_reader.body_complete() || self.has_complete_preread())
+            {
+                // Parsing and framing are complete. Evaluate the untouched
+                // request and response before any downstream rewrites.
+                self.respect_keepalive();
+                self.serial_header_taken = true;
+                self.response_header.take().expect("parsed response")
+            } else {
+                self.response_header
+                    .as_ref()
+                    .expect("parsed response")
+                    .clone()
+            };
             debug!("Response header: {resp_header:?}");
             trace!(
                 "Raw Response header: {:?}",

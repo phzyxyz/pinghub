@@ -64,3 +64,12 @@ allocation. Every request still creates fresh state and validates headers.
 HTTP sessions can finish in their original box and share the same drain,
 overread and shutdown decisions. Response fields with known names can
 reuse the parsed name, preserving duplicate replacement and wire case.
+
+For HTTP/1, a short list preserves wire spelling alongside the standard
+value map. Repeated names and larger collections use the indexed map.
+Serialization checks that keys agree. Small forwarding copies reserve
+room for the fixed fields. Fully framed serial replies may transfer their
+header after recording the original upstream connection policy. Incomplete
+bodies, excess bytes or a close directive still prevent connection reuse.
+
+The first downstream read reserves 1 KiB and grows for long headers.

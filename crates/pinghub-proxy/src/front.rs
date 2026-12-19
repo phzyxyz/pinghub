@@ -1439,26 +1439,24 @@ http:
         for _ in 0..30 {
             if let Ok(mut small) = TcpStream::connect(listen_addr).await {
                 if small.write_all(b"POST / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n4\r\nping\r\n0\r\n\r\n").await.is_ok() {
-                    let mut buf = vec![0u8; 1024];
-                    if let Ok(Ok(n)) = tokio::time::timeout(Duration::from_secs(2), small.read(&mut buf)).await {
-                        small_text = String::from_utf8_lossy(&buf[..n]).into_owned();
-                        if small_text.contains("200") {
-                            break;
-                        }
-                    }
+                    small_text = fixture_body(&mut small).await;
+                    break;
                 }
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        assert!(small_text.contains("200"), "{small_text}");
+        assert_eq!(small_text, "ok");
 
         let mut large = TcpStream::connect(listen_addr).await.unwrap();
         large.write_all(b"POST / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n14\r\nxxxxxxxxxxxxxxxxxxxx\r\n0\r\n\r\n").await.unwrap();
-        let mut buf = vec![0u8; 1024];
-        let n = tokio::time::timeout(Duration::from_secs(2), large.read(&mut buf)).await.unwrap().unwrap_or(0);
-        let large_text = String::from_utf8_lossy(&buf[..n]);
-        assert!(large_text.contains("413"), "{large_text}");
-        assert!(large_text.contains("too large"), "{large_text}");
+        tokio::time::timeout(Duration::from_secs(2), async {
+            let head = fixture_head(&mut large).await;
+            assert!(head.starts_with("HTTP/1.1 413 "), "{head}");
+            assert!(head.lines().any(|line| line.eq_ignore_ascii_case("content-length: 25")), "{head}");
+            let mut body = [0u8; 25];
+            large.read_exact(&mut body).await.expect("incomplete error body");
+            assert_eq!(&body, b"request body is too large");
+        }).await.expect("timed out waiting for the body limit error");
         let _ = stop.send(true);
         let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
     }

@@ -73,7 +73,14 @@ where
 
         // phase 2 send to upstream
 
-        let mut req = session.req_header().clone();
+        // Pinghub's serial-capable proxy adds seven forwarding fields.
+        // Reserve on the copy only, never on the client session.
+        let allow_serial = self.inner.allow_serial_h1();
+        let mut req = if allow_serial {
+            session.req_header().clone_for_forwarding(7)
+        } else {
+            session.req_header().clone()
+        };
         let authority_policy = AuthorityPolicy::from(session.downstream_session.is_custom());
         let downstream_had_host = req.headers.contains_key(http::header::HOST);
         req.set_version(Version::HTTP_11);
@@ -147,7 +154,7 @@ where
 
         debug!("Sending header to upstream {:?}", req);
 
-        let serial = self.inner.allow_serial_h1() && can_relay_serially(session, &req);
+        let serial = allow_serial && can_relay_serially(session, &req);
         match client_session.write_request_header(Box::new(req)).await {
             Ok(_) => { /* Continue */ }
             Err(e) => {
@@ -190,7 +197,7 @@ where
             // Keep the normal close/reset and pipelining checks while the
             // upstream is pending. Neither branch reads through a raw socket.
             let result = tokio::select! {
-                task = client.read_response_task() => task,
+                task = client.read_serial_response_task() => task,
                 idle = session.downstream_session.read_body_or_idle(true) => {
                     idle.map_err(|e| e.into_down())?;
                     return Err(Error::explain(InvalidHTTPHeader, "unexpected request body").into_down());
@@ -1329,6 +1336,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn bulk_reads_preserve_excess_and_long_request_headers() {
+        let (io, mut sender) = tokio::io::duplex(256 * 1024);
+        let mut upstream = HttpSessionV1::new(Box::new(io));
+        sender
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 131072\r\n\r\n")
+            .await
+            .unwrap();
+        sender.write_all(&vec![7u8; 131072]).await.unwrap();
+        sender.write_all(b"unexpected").await.unwrap();
+        sender.shutdown().await.unwrap();
+        upstream.read_serial_response_task().await.unwrap();
+        let mut total = 0;
+        while let Some(bytes) = upstream.read_body_bytes().await.unwrap() {
+            assert!(bytes.iter().all(|b| *b == 7));
+            total += bytes.len();
+        }
+        assert_eq!(total, 131072);
+        upstream.respect_keepalive();
+        assert!(upstream.reuse().await.is_none());
+
+        for size in [1023, 1024, 1025, 4097, 8192] {
+            let (mut client, io) = tokio::io::duplex(16384);
+            let mut downstream =
+                pingora_core::protocols::http::v1::server::HttpSession::new(Box::new(io));
+            let input = format!(
+                "GET / HTTP/1.1\r\nHost: example.org\r\nX-Long: {}\r\n\r\n",
+                "a".repeat(size)
+            );
+            client.write_all(input.as_bytes()).await.unwrap();
+            assert_eq!(downstream.read_request().await.unwrap(), Some(input.len()));
+            assert_eq!(
+                downstream.req_header().headers["x-long"].as_bytes(),
+                vec![b'a'; size]
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn upgraded_reads_cancel_rearm_and_never_replay() {
         use pingora_error::ErrorType::ReadTimedout;
         let (mut downstream, mut peer) = request(
@@ -1686,5 +1731,69 @@ mod tests {
 
         assert_eq!(err.etype(), &InvalidHTTPHeader);
         assert_eq!(err.esource(), &ErrorSource::Upstream);
+    }
+
+    #[tokio::test]
+    async fn serial_transfer_uses_original_connection_policy_and_requires_complete_body() {
+        for (version, connection, keep) in [
+            ("1.1", "", true),
+            ("1.1", "Connection: close\r\n", false),
+            ("1.0", "", false),
+            ("1.0", "Connection: keep-alive\r\n", true),
+        ] {
+            let (io, mut origin) = tokio::io::duplex(4096);
+            let mut client = HttpSessionV1::new(Box::new(io));
+            let reply =
+                format!("HTTP/{version} 200 OK\r\n{connection}Content-Length: 3\r\n\r\nabc");
+            origin.write_all(reply.as_bytes()).await.unwrap();
+            let HttpTask::Header(mut header, false) =
+                client.read_serial_response_task().await.unwrap()
+            else {
+                panic!("expected header");
+            };
+            assert!(client.resp_header().is_none());
+            header
+                .insert_header("Connection", if keep { "close" } else { "keep-alive" })
+                .unwrap();
+            assert!(!client.is_body_done());
+            let HttpTask::Body(Some(data), true) = client.read_response_task().await.unwrap()
+            else {
+                panic!("expected final body");
+            };
+            assert_eq!(&data[..], b"abc");
+            assert_eq!(client.body_bytes_received(), 3);
+            client.respect_keepalive();
+            assert_eq!(client.reuse().await.is_some(), keep);
+        }
+        let (io, mut origin) = tokio::io::duplex(4096);
+        let mut client = HttpSessionV1::new(Box::new(io));
+        origin
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nabc")
+            .await
+            .unwrap();
+        client.read_serial_response_task().await.unwrap();
+        assert!(client.reuse().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn serial_transfer_leaves_informational_partial_and_excess_on_normal_path() {
+        for body in ["a", "abcEXCESS"] {
+            let (io, mut origin) = tokio::io::duplex(4096);
+            let mut client = HttpSessionV1::new(Box::new(io));
+            let reply = format!("HTTP/1.1 103 Early Hints\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\n{body}");
+            origin.write_all(reply.as_bytes()).await.unwrap();
+            client.read_serial_response_task().await.unwrap();
+            assert_eq!(client.get_status().unwrap().as_u16(), 103);
+            client.read_serial_response_task().await.unwrap();
+            assert_eq!(client.get_status().unwrap().as_u16(), 200);
+            if body.len() > 3 {
+                assert_eq!(
+                    client.read_body_bytes().await.unwrap().unwrap().as_ref(),
+                    b"abc"
+                );
+            }
+            client.respect_keepalive();
+            assert!(client.reuse().await.is_none());
+        }
     }
 }

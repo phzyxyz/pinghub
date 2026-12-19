@@ -353,6 +353,132 @@ impl Hub {
     }
 }
 
+impl Hub {
+    // A true result means the chain produced the final response.
+    async fn run_chain(
+        &self,
+        session: &mut Session,
+        ctx: &mut Ctx,
+        snapshot: &Arc<CompiledSnapshot>,
+        router: &pinghub_config::CompiledRouter,
+        mut request: RequestMut,
+        sources: Option<SourceAddresses>,
+    ) -> Result<bool> {
+        let mut headers_rewritten = router.rewrites_request_headers;
+        let mut effects = Effects::default();
+        let mut index = 0;
+        while index < router.middlewares.len() {
+            match apply_from_with_sources(&router.middlewares, index, &mut request, &self.chain, sources) {
+                ChainOutcome::Respond(reply) => {
+                    use pinghub_middleware::PolicyDenial;
+                    use pinghub_observe::ProtectionEvent;
+                    if let Some(denial) = reply.denial {
+                        self.metrics.record_scoped_protection(match denial {
+                            PolicyDenial::Rate => ProtectionEvent::RateLimit,
+                            PolicyDenial::InFlight => ProtectionEvent::RouteInFlightRequests,
+                            PolicyDenial::Ip => ProtectionEvent::IpPolicy,
+                        }, ctx.router.clone());
+                    }
+                    ctx.request = request;
+                    let reply = self.with_cached_encoding(session, reply);
+                    return answer_reply(session, &reply, &ctx.request_id).await.map(|_| true);
+                }
+                ChainOutcome::ForwardAuth { effects: part, next, address, headers } => {
+                    effects.absorb(part);
+                    forward::strip_identity(&mut request.headers, &headers);
+                    match forward::check(&address, &request, &headers).await {
+                        Ok(copied) => {
+                            if !copied.is_empty() {
+                                headers_rewritten = true;
+                            }
+                            for (name, value) in copied {
+                                set_request_header(&mut request.headers, &name, &value);
+                            }
+                            index = next;
+                        }
+                        Err(status) => {
+                            let mut reply = Reply {
+                                status,
+                                headers: Vec::new(),
+                                body: pinghub_middleware::static_body(b"authentication required"),
+                                cache_key: None,
+                                span: None,
+                                denial: None,
+                            };
+                            decorate_reply(&mut reply, &effects);
+                            self.chain.release(&mut effects);
+                            ctx.request = request;
+                            return answer_reply(session, &reply, &ctx.request_id).await.map(|_| true);
+                        }
+                    }
+                }
+                ChainOutcome::Continue(part) => {
+                    effects.absorb(part);
+                    break;
+                }
+            }
+        }
+        if effects.cache.is_some() {
+            let key = effects.cache.as_ref().expect("cache plan").key.clone();
+            if let Some(hit) = self.chain.cache.stale(&key) {
+                if matches!(self.chain.cache.join(&key), CacheSlot::Lead) {
+                    self.refresh_stale(Arc::clone(snapshot), Arc::clone(&router.service), request.host.clone(), request.path.clone(), request.query.clone(), effects.cache.clone().expect("cache plan"));
+                }
+                self.chain.release(&mut effects);
+                let mut reply = cached_reply(hit, &request.method, &request.headers);
+                reply.cache_key = Some(key);
+                let reply = self.with_cached_encoding(session, reply);
+                ctx.request = request;
+                return answer_reply(session, &reply, &ctx.request_id).await.map(|_| true);
+            }
+            match self.chain.cache.join(&key) {
+                CacheSlot::Lead => ctx.cache_lead = Some(CacheLead { chain: Arc::clone(&self.chain), key }),
+                CacheSlot::Alone => {}
+                CacheSlot::Wait(wait) => {
+                    if let Some(hit) = self.chain.cache.wait_for(&key, wait).await {
+                        self.chain.release(&mut effects);
+                        let mut reply = cached_reply(hit, &request.method, &request.headers);
+                        reply.cache_key = Some(key.clone());
+                        let reply = self.with_cached_encoding(session, reply);
+                        ctx.request = request;
+                        return answer_reply(session, &reply, &ctx.request_id).await.map(|_| true);
+                    }
+                }
+            }
+        }
+        fire_mirrors(&request, &effects.mirrors);
+        ctx.wants_gzip = effects.compress;
+        if effects.compress {
+            ctx.accept_encoding = if let Some(value) = header_value(&request.headers, "accept-encoding") {
+                value.to_string()
+            } else if request.headers.is_empty() || !router.copy_all_headers {
+                session
+                    .as_downstream()
+                    .req_header()
+                    .headers
+                    .get("accept-encoding")
+                    .and_then(|value| value.to_str().ok())
+                    .unwrap_or("")
+                    .to_string()
+            } else {
+                String::new()
+            };
+        }
+        let mut response_headers = Vec::new();
+        if router.writes_response_headers {
+            apply_response_headers(router.middlewares.iter().map(|(_, item)| item), &request, &mut response_headers);
+        }
+        ctx.hide_response = hidden_response_headers(router.middlewares.iter().map(|(_, item)| item));
+        ctx.strip_request = stripped_request_headers(router.middlewares.iter().map(|(_, item)| item));
+        response_headers.append(&mut effects.response_headers);
+        ctx.response_headers = response_headers;
+        ctx.effects = effects;
+        ctx.headers_rewritten = headers_rewritten;
+        ctx.request = request;
+        Ok(false)
+    }
+}
+
 #[async_trait]
 impl ProxyHttp for Hub {
     type CTX = Ctx;
@@ -708,8 +834,7 @@ impl ProxyHttp for Hub {
         } else {
             sources
         };
-        let mut headers_rewritten = router.rewrites_request_headers;
-        let mut request = RequestMut {
+        let request = RequestMut {
             generation: snapshot.version,
             route: router.name.clone(),
             method: std::mem::take(&mut ctx.method),
@@ -726,117 +851,17 @@ impl ProxyHttp for Hub {
                 named_header_pairs(session.as_downstream().req_header(), &router.header_names)
             },
         };
-        let mut effects = Effects::default();
-        let mut index = 0;
-        while index < router.middlewares.len() {
-            match apply_from_with_sources(&router.middlewares, index, &mut request, &self.chain, sources) {
-                ChainOutcome::Respond(reply) => {
-                    use pinghub_middleware::PolicyDenial;
-                    use pinghub_observe::ProtectionEvent;
-                    if let Some(denial) = reply.denial {
-                        self.metrics.record_scoped_protection(match denial {
-                            PolicyDenial::Rate => ProtectionEvent::RateLimit,
-                            PolicyDenial::InFlight => ProtectionEvent::RouteInFlightRequests,
-                            PolicyDenial::Ip => ProtectionEvent::IpPolicy,
-                        }, ctx.router.clone());
-                    }
-                    ctx.request = request;
-                    let reply = self.with_cached_encoding(session, reply);
-                    return answer_reply(session, &reply, &ctx.request_id).await.map(|_| true);
-                }
-                ChainOutcome::ForwardAuth { effects: part, next, address, headers } => {
-                    effects.absorb(part);
-                    forward::strip_identity(&mut request.headers, &headers);
-                    match forward::check(&address, &request, &headers).await {
-                        Ok(copied) => {
-                            if !copied.is_empty() {
-                                headers_rewritten = true;
-                            }
-                            for (name, value) in copied {
-                                set_request_header(&mut request.headers, &name, &value);
-                            }
-                            index = next;
-                        }
-                        Err(status) => {
-                            let mut reply = Reply {
-                                status,
-                                headers: Vec::new(),
-                                body: pinghub_middleware::static_body(b"authentication required"),
-                                cache_key: None,
-                                span: None,
-                                denial: None,
-                            };
-                            decorate_reply(&mut reply, &effects);
-                            self.chain.release(&mut effects);
-                            ctx.request = request;
-                            return answer_reply(session, &reply, &ctx.request_id).await.map(|_| true);
-                        }
-                    }
-                }
-                ChainOutcome::Continue(part) => {
-                    effects.absorb(part);
-                    break;
-                }
-            }
-        }
-        if effects.cache.is_some() {
-            let key = effects.cache.as_ref().expect("cache plan").key.clone();
-            if let Some(hit) = self.chain.cache.stale(&key) {
-                if matches!(self.chain.cache.join(&key), CacheSlot::Lead) {
-                    self.refresh_stale(snapshot.clone(), Arc::clone(&router.service), request.host.clone(), request.path.clone(), request.query.clone(), effects.cache.clone().expect("cache plan"));
-                }
-                self.chain.release(&mut effects);
-                let mut reply = cached_reply(hit, &request.method, &request.headers);
-                reply.cache_key = Some(key);
-                let reply = self.with_cached_encoding(session, reply);
-                ctx.request = request;
-                return answer_reply(session, &reply, &ctx.request_id).await.map(|_| true);
-            }
-            match self.chain.cache.join(&key) {
-                CacheSlot::Lead => ctx.cache_lead = Some(CacheLead { chain: Arc::clone(&self.chain), key }),
-                CacheSlot::Alone => {}
-                CacheSlot::Wait(wait) => {
-                    if let Some(hit) = self.chain.cache.wait_for(&key, wait).await {
-                        self.chain.release(&mut effects);
-                        let mut reply = cached_reply(hit, &request.method, &request.headers);
-                        reply.cache_key = Some(key.clone());
-                        let reply = self.with_cached_encoding(session, reply);
-                        ctx.request = request;
-                        return answer_reply(session, &reply, &ctx.request_id).await.map(|_| true);
-                    }
-                }
-            }
-        }
-        fire_mirrors(&request, &effects.mirrors);
-        ctx.wants_gzip = effects.compress;
-        if effects.compress {
-            ctx.accept_encoding = if let Some(value) = header_value(&request.headers, "accept-encoding") {
-                value.to_string()
-            } else if request.headers.is_empty() || !router.copy_all_headers {
-                session
-                    .as_downstream()
-                    .req_header()
-                    .headers
-                    .get("accept-encoding")
-                    .and_then(|value| value.to_str().ok())
-                    .unwrap_or("")
-                    .to_string()
-            } else {
-                String::new()
-            };
-        }
-        let mut response_headers = Vec::new();
-        if router.writes_response_headers {
-            apply_response_headers(router.middlewares.iter().map(|(_, item)| item), &request, &mut response_headers);
-        }
-        ctx.hide_response = hidden_response_headers(router.middlewares.iter().map(|(_, item)| item));
-        ctx.strip_request = stripped_request_headers(router.middlewares.iter().map(|(_, item)| item));
-        response_headers.append(&mut effects.response_headers);
-        ctx.response_headers = response_headers;
-        ctx.effects = effects;
-        let Some(service) = resolve_service(&snapshot, &router.service, &request.headers, &self.peers) else {
-            self.chain.release(&mut ctx.effects);
+        // Route authorization, traffic limits and framing checks above
+        // always run. Only build the suspended middleware state for routes
+        // with a chain. Context and effects start fresh on every request.
+        if router.middlewares.is_empty() {
+            ctx.headers_rewritten = router.rewrites_request_headers;
             ctx.request = request;
+        } else if Box::pin(self.run_chain(session, ctx, &snapshot, router, request, sources)).await? {
+            return Ok(true);
+        }
+        let Some(service) = resolve_service(&snapshot, &router.service, &ctx.request.headers, &self.peers) else {
+            self.chain.release(&mut ctx.effects);
             return answer_static(session, 503, &[("cache-control", "no-store")], b"service has no servers", &ctx.request_id).await.map(|_| true);
         };
         if ctx.retries_left == 0 {
@@ -847,10 +872,8 @@ impl ProxyHttp for Hub {
         ctx.response_limit = service.max_response_bytes;
         ctx.sticky_name = service.sticky_cookie.clone();
         if let Some(name) = &ctx.sticky_name {
-            ctx.sticky_token = cookie_value(&request.headers, name);
+            ctx.sticky_token = cookie_value(&ctx.request.headers, name);
         }
-        ctx.headers_rewritten = headers_rewritten;
-        ctx.request = request;
         ctx.conn_id = if ctx.lane == Lane::Http {
             self.metrics.open_connection(ctx.lane, "", ctx.client_ip, ctx.bytes_in, ctx.bytes_out)
         } else {
@@ -2224,6 +2247,12 @@ async fn answer_with(session: &mut Session, status: u16, headers: &[(&str, &str)
 }
 
 async fn answer_bytes(session: &mut Session, status: u16, headers: &[(&str, &str)], body: Bytes, request_id: &str) -> Result<()> {
+    // The normal forwarding path never synthesizes a response. Keep the
+    // header and body write state out of every pending request filter.
+    Box::pin(send_answer(session, status, headers, body, request_id)).await
+}
+
+async fn send_answer(session: &mut Session, status: u16, headers: &[(&str, &str)], body: Bytes, request_id: &str) -> Result<()> {
     let mut response = pingora::http::ResponseHeader::build(status, Some(headers.len() + 3))?;
     let _ = response.insert_header("content-length", body.len().to_string());
     let _ = response.insert_header("server", "pinghub");

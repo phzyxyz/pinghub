@@ -51,16 +51,8 @@ pub mod prelude {
     pub use crate::ResponseHeader;
 }
 
-/* an ordered header map to store the original case of each header name
-HMap({
-    "foo": ["Foo", "foO", "FoO"]
-})
-The order how HeaderMap iter over its items is "arbitrary, but consistent".
-Hopefully this property makes sure this map of header names always iterates in the
-same order of the map of header values.
-This idea is inspaired by hyper @nox
-*/
-type CaseMap = HMap<CaseHeaderName>;
+mod case_map;
+use case_map::CaseMap;
 
 pub enum HeaderNameVariant<'a> {
     Case(&'a CaseHeaderName),
@@ -248,6 +240,38 @@ impl RequestHeader {
         )
     }
 
+    /// Modified for Pinghub. On small requests, build the forwarding copy
+    /// once at its expected size. Leave duplicate chains and larger maps
+    /// to the ordinary clone implementation. Copy the original wire names
+    /// and values in precisely the same order, including sensitive flags.
+    #[doc(hidden)]
+    pub fn clone_for_forwarding(&self, extra: usize) -> Self {
+        let n = self.base.headers.len();
+        if extra == 0 || extra > 8 || n > 4 || n != self.base.headers.keys_len() {
+            return self.clone();
+        }
+        let mut copy = Self::new_no_case(Some(n + extra));
+        copy.base.method = self.base.method.clone();
+        copy.base.uri = self.base.uri.clone();
+        copy.base.version = self.base.version;
+        copy.base.extensions = self.base.extensions.clone();
+        copy.raw_target = self.raw_target.clone();
+        copy.send_end_stream = self.send_end_stream;
+        for (name, value) in &self.base.headers {
+            copy.base.headers.insert(name.clone(), value.clone());
+        }
+        if let Some(original) = &self.header_name_map {
+            let mut names = CaseMap::with_capacity(n + extra);
+            for (name, value) in original.iter() {
+                names
+                    .try_insert(name.clone(), value.clone())
+                    .expect("bounded header copy");
+            }
+            copy.header_name_map = Some(names);
+        }
+        copy
+    }
+
     /// Replace a fixed set of fields. Values must already be validated.
     /// Duplicate names are replaced in both maps, just as with insert_header.
     pub fn insert_static_fields<const N: usize>(
@@ -258,20 +282,26 @@ impl RequestHeader {
         // Tiny H1 requests commonly outgrow both cloned maps in one filter.
         // Leave large or replacement-heavy maps to the normal growth policy.
         if values.keys_len() <= 4 && N <= 8 {
-            values.try_reserve(N).or_err(InvalidHTTPHeader, "header capacity")?;
+            values
+                .try_reserve(N)
+                .or_err(InvalidHTTPHeader, "header capacity")?;
             if let Some(names) = &mut self.header_name_map {
-                names.try_reserve(N).or_err(InvalidHTTPHeader, "case capacity")?;
+                names
+                    .try_reserve(N)
+                    .or_err(InvalidHTTPHeader, "case capacity")?;
             }
         }
         for (name, value) in fields {
             if let Some(names) = &mut self.header_name_map {
                 names
-                    .try_insert(name.key.clone(), name.wire.into_case_header_name())
-                    .or_err(InvalidHTTPHeader, "header name map size overflows MAX_SIZE")?;
+                    .insert_field(values, name.key, name.wire.into_case_header_name(), value)
+                    .or_err(InvalidHTTPHeader, "header map size overflows MAX_SIZE")?;
+            } else {
+                values.try_insert(name.key, value).or_err(
+                    InvalidHTTPHeader,
+                    "header value map size overflows MAX_SIZE",
+                )?;
             }
-            values
-                .try_insert(name.key, value)
-                .or_err(InvalidHTTPHeader, "header value map size overflows MAX_SIZE")?;
         }
         Ok(())
     }
@@ -651,9 +681,9 @@ impl ResponseHeader {
         value: HeaderValue,
     ) -> Result<()> {
         if let Some(names) = &mut self.header_name_map {
-            names
-                .try_insert(key.clone(), wire)
-                .or_err(InvalidHTTPHeader, "header name map size overflows MAX_SIZE")?;
+            return names
+                .insert_field(&mut self.base.headers, key, wire, value)
+                .or_err(InvalidHTTPHeader, "header map size overflows MAX_SIZE");
         }
         self.base.headers.try_insert(key, value).or_err(
             InvalidHTTPHeader,
@@ -937,10 +967,14 @@ fn insert_header_value<T>(
         .try_into()
         .or_err(InvalidHTTPHeader, "invalid header name")?;
     if let Some(name_map) = name_map {
-        // store the original case in the map
-        name_map.insert(header_name.clone(), case_header_name);
+        return name_map
+            .insert_field(value_map, header_name, case_header_name, value)
+            .or_err(InvalidHTTPHeader, "header map size overflows MAX_SIZE");
     }
-    value_map.insert(header_name, value);
+    value_map.try_insert(header_name, value).or_err(
+        InvalidHTTPHeader,
+        "header value map size overflows MAX_SIZE",
+    )?;
     Ok(())
 }
 
@@ -957,7 +991,7 @@ where
     let removed = value_map.remove(name);
     if removed.is_some() {
         if let Some(name_map) = name_map {
-            name_map.remove(name);
+            name_map.remove(name, value_map);
         }
     }
     removed
@@ -1106,6 +1140,117 @@ mod tests {
     use super::*;
 
     #[test]
+    fn compact_case_map_matches_indexed_fields_after_removal_and_promotion() {
+        fn wire(req: &RequestHeader) -> Vec<u8> {
+            let mut out = Vec::new();
+            req.header_to_h1_wire(&mut out);
+            out
+        }
+        for removed in 0..12 {
+            let mut small = RequestHeader::build("GET", b"/", Some(0)).unwrap();
+            let mut large = RequestHeader::build("GET", b"/", Some(32)).unwrap();
+            for req in [&mut small, &mut large] {
+                for i in 0..12 {
+                    req.append_header(format!("X-FiELd-{i}"), format!("{i}"))
+                        .unwrap();
+                }
+                req.insert_header("X-field-3", "replaced").unwrap();
+                req.remove_header("absent");
+                let name = format!("x-field-{removed}");
+                assert!(req.remove_header(name.as_str()).is_some());
+                req.insert_header("New", "value").unwrap();
+            }
+            assert!(matches!(small.header_name_map, Some(CaseMap::Short(_))));
+            assert_eq!(wire(&small), wire(&large));
+            for req in [&mut small, &mut large] {
+                req.append_header("nEW", "second").unwrap();
+                req.append_header("new", "third").unwrap();
+                req.remove_header("x-field-4");
+            }
+            assert!(matches!(small.header_name_map, Some(CaseMap::Indexed(_))));
+            assert_eq!(wire(&small.clone()), wire(&large));
+            small.insert_header("NEW", "only").unwrap();
+            large.insert_header("NEW", "only").unwrap();
+            assert_eq!(wire(&small), wire(&large));
+        }
+    }
+
+    #[test]
+    fn compact_batch_replaces_in_place_across_the_index_boundary() {
+        for count in [0, 5, 10, 11, 12, 13] {
+            let mut small = RequestHeader::build("GET", b"/", Some(1)).unwrap();
+            let mut indexed = RequestHeader::build("GET", b"/", Some(16)).unwrap();
+            for req in [&mut small, &mut indexed] {
+                for i in 0..count {
+                    req.append_header(format!("X-{i}"), "test").unwrap();
+                }
+                req.insert_static_fields([
+                    (StaticName::new("via"), HeaderValue::from_static("one")),
+                    (StaticName::new("x-real-ip"), HeaderValue::from_static("local")),
+                    (StaticName::new("via"), HeaderValue::from_static("two")),
+                ])
+                .unwrap();
+                req.remove_header("x-0");
+                req.insert_header("Via", "final").unwrap();
+                assert_eq!(req.headers.get_all("via").iter().count(), 1);
+                assert_eq!(req.headers["via"], "final");
+            }
+            let (mut first, mut second) = (Vec::new(), Vec::new());
+            small.header_to_h1_wire(&mut first);
+            indexed.header_to_h1_wire(&mut second);
+            assert_eq!(first, second);
+        }
+    }
+
+    #[test]
+    fn compact_response_preserves_duplicate_cookies_and_falls_back_at_threshold() {
+        let mut response = ResponseHeader::build(200, Some(1)).unwrap();
+        for i in 0..13 {
+            response.append_header(format!("Key-{i}"), "ok").unwrap();
+        }
+        assert!(matches!(
+            response.header_name_map,
+            Some(CaseMap::Indexed(_))
+        ));
+        response.remove_header("key-2");
+        response.append_header("Set-Cookie", "a=1").unwrap();
+        response.append_header("set-COOKIE", "b=2").unwrap();
+        let mut wire = Vec::new();
+        response.header_to_h1_wire(&mut wire);
+        assert!(wire.ends_with(b"Set-Cookie: a=1\r\nset-COOKIE: b=2\r\n"));
+        assert_eq!(response.case_header_iter().count(), 14);
+    }
+
+    #[test]
+    fn forwarding_copy_preserves_wire_target_extensions_and_sensitive_values() {
+        for build in [RequestHeader::build, RequestHeader::build_no_case] {
+            let mut req = build("GET", b"http://example.org/a?q=1" as &[u8], Some(2)).unwrap();
+            req.set_send_end_stream(false);
+            req.base.extensions.insert(123u32);
+            let mut secret = HeaderValue::from_static("sensitive");
+            secret.set_sensitive(true);
+            req.append_header("AuthORization", secret).unwrap();
+            req.append_header("hOst", "example.org").unwrap();
+            for i in 0..3 {
+                let mut copy = req.clone_for_forwarding(7);
+                assert_eq!(copy.base.extensions.get::<u32>(), Some(&123));
+                assert!(!copy.send_end_stream);
+                assert!(copy.headers["authorization"].is_sensitive());
+                assert_eq!(copy.raw_path(), req.raw_path());
+                assert_eq!(copy.has_case(), req.has_case());
+                let (mut original, mut copied) = (Vec::new(), Vec::new());
+                req.header_to_h1_wire(&mut original);
+                copy.header_to_h1_wire(&mut copied);
+                assert_eq!(copied, original);
+                copy.remove_header("authorization");
+                assert!(req.headers.contains_key("authorization"));
+                req.append_header("X-Next", if i == 0 { "a" } else { "b" })
+                    .unwrap();
+            }
+        }
+    }
+
+    #[test]
     fn static_fields_replace_duplicate_values_without_losing_wire_case_or_raw_target() {
         const ID: StaticName = StaticName::new("x-request-id");
         const VIA: StaticName = StaticName::new("via");
@@ -1122,7 +1267,8 @@ mod tests {
             req.insert_static_fields([
                 (ID, HeaderValue::from_static("real")),
                 (VIA, HeaderValue::from_static("proxy")),
-            ]).unwrap();
+            ])
+            .unwrap();
             assert_eq!(req.headers, ordinary.headers);
             assert_eq!(req.headers.get_all("x-request-id").iter().count(), 1);
             assert_eq!(req.raw_path(), b"/a?b=c");
