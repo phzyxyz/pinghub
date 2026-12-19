@@ -60,8 +60,3 @@ pingora-core = { path = "crates/upstream/pingora-core" }
 pingora-http = { path = "crates/upstream/pingora-http" }
 pingora-pool = { path = "crates/upstream/pingora-pool" }
 pingora-proxy = { path = "crates/upstream/pingora-proxy" }
-
-# Optimize across the HTTP parser, proxy and policy crates without
-# requiring a particular host CPU or changing panic behavior.
-[profile.release]
-lto = "thin"
