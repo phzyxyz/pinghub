@@ -63,6 +63,44 @@ impl CaseHeaderName {
                 }
             };
         }
+        // Frequently forwarded extension fields have no standard http key.
+        // Each spelling is exact and its normalized token is checked at
+        // compile time. Never intern names supplied by a peer.
+        macro_rules! extensions {
+            ($($wire:literal => $lower:literal),* $(,)?) => {
+                match raw {
+                    $($wire => return Some((
+                        const {
+                            assert!($wire.eq_ignore_ascii_case($lower.as_bytes()));
+                            HeaderName::from_static($lower)
+                        },
+                        Self(Bytes::from_static($wire)),
+                    )),)*
+                    _ => {}
+                }
+            };
+        }
+        if matches!(raw.first(), Some(b'X' | b'x' | b'T' | b't' | b'F' | b'f')) {
+            extensions! {
+                b"X-Request-Id" => "x-request-id",
+                b"X-Request-ID" => "x-request-id",
+                b"x-request-id" => "x-request-id",
+                b"X-Forwarded-For" => "x-forwarded-for",
+                b"x-forwarded-for" => "x-forwarded-for",
+                b"X-Forwarded-Host" => "x-forwarded-host",
+                b"x-forwarded-host" => "x-forwarded-host",
+                b"X-Forwarded-Proto" => "x-forwarded-proto",
+                b"x-forwarded-proto" => "x-forwarded-proto",
+                b"X-Real-IP" => "x-real-ip",
+                b"x-real-ip" => "x-real-ip",
+                b"Forwarded" => "forwarded",
+                b"forwarded" => "forwarded",
+                b"Traceparent" => "traceparent",
+                b"traceparent" => "traceparent",
+                b"Tracestate" => "tracestate",
+                b"tracestate" => "tracestate",
+            }
+        }
         common! {
             HOST => b"Host", HOST => b"host",
             ACCEPT => b"Accept", ACCEPT => b"accept",

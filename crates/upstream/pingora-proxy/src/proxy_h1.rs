@@ -53,8 +53,20 @@ impl BulkTurn {
 // Check both sides of the request filters. A method rewrite or removal of
 // framing headers must never turn an upload or a tunnel into a serial exchange.
 fn simple_request(req: &RequestHeader) -> bool {
-    matches!(req.method, Method::GET | Method::HEAD)
-        && !req.headers.contains_key(header::EXPECT)
+    if !matches!(req.method, Method::GET | Method::HEAD) {
+        return false;
+    }
+    // Check normalized keys on both sides of the filters. One bounded
+    // walk avoids four negative hash probes on typical bodyless requests.
+    if req.headers.keys_len() <= 16 {
+        return !req.headers.keys().any(|key| {
+            matches!(
+                key.as_str(),
+                "expect" | "upgrade" | "transfer-encoding" | "content-length"
+            )
+        });
+    }
+    !req.headers.contains_key(header::EXPECT)
         && !req.headers.contains_key(header::UPGRADE)
         && !req.headers.contains_key(header::TRANSFER_ENCODING)
         && !req.headers.contains_key(header::CONTENT_LENGTH)

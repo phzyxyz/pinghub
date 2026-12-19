@@ -390,13 +390,8 @@ impl RequestHeader {
         let key_map = self.header_name_map.as_ref();
         let value_map = &self.base.headers;
 
-        if let Some(key_map) = key_map {
-            let iter = key_map.iter().zip(value_map.iter());
-            for ((header, case_header), (header2, val)) in iter {
-                if header != header2 {
-                    // in case the header iteration order changes in future versions of HMap
-                    panic!("header iter mismatch {}, {}", header, header2)
-                }
+        if key_map.is_some() {
+            for (case_header, val) in case_header_iter(key_map, value_map) {
                 f(HeaderNameVariant::Case(case_header), val)?;
             }
         } else {
@@ -795,13 +790,8 @@ impl ResponseHeader {
         let key_map = self.header_name_map.as_ref();
         let value_map = &self.base.headers;
 
-        if let Some(key_map) = key_map {
-            let iter = key_map.iter().zip(value_map.iter());
-            for ((header, case_header), (header2, val)) in iter {
-                if header != header2 {
-                    // in case the header iteration order changes in future versions of HMap
-                    panic!("header iter mismatch {}, {}", header, header2)
-                }
+        if key_map.is_some() {
+            for (case_header, val) in case_header_iter(key_map, value_map) {
                 f(HeaderNameVariant::Case(case_header), val)?;
             }
         } else {
@@ -1175,12 +1165,8 @@ fn header_to_h1_wire(key_map: Option<&CaseMap>, value_map: &HMap, buf: &mut impl
     if let Some(CaseMap::Short(names)) = key_map {
         // Parsed, distinct names already follow the header map's order.
         // Keep the same per-key invariant as the general casing iterator.
-        for ((expected, wire), (name, value)) in names.iter().zip(value_map) {
-            assert_eq!(
-                expected, name,
-                "header iter mismatch {}, {}",
-                expected, name
-            );
+        for (wire, (name, value)) in names.iter().zip(value_map) {
+            assert!(wire.matches(name), "header order changed");
             buf.put_slice(wire.as_slice());
             buf.put_slice(HEADER_KV_DELIMITER);
             buf.put_slice(value.as_ref());
@@ -1214,9 +1200,8 @@ fn case_header_iter<'a>(
         name_map
             .iter()
             .zip(value_map.iter())
-            .map(|((h1, name), (h2, value))| {
-                // in case the header iteration order changes in future versions of HMap
-                assert_eq!(h1, h2, "header iter mismatch {}, {}", h1, h2);
+            .map(|(name, (key, value))| {
+                assert!(name.matches(key), "header order changed");
                 (name, value)
             })
     })
@@ -1349,6 +1334,42 @@ mod tests {
     }
 
     #[test]
+    fn wire_spelling_survives_every_promotion_boundary() {
+        fn check(a: &RequestHeader, b: &RequestHeader) {
+            let (mut left, mut right) = (Vec::new(), Vec::new());
+            a.header_to_h1_wire(&mut left);
+            b.header_to_h1_wire(&mut right);
+            assert_eq!(left, right);
+            assert_eq!(a.case_header_iter().count(), a.headers.len());
+            assert_eq!(a.headers, b.headers);
+        }
+        for n in [1, 2, 16, 24, 25, 26, 31, 32, 33] {
+            for slot in 0..n {
+                let mut a = RequestHeader::build("POST", b"/", Some(0)).unwrap();
+                let mut b = RequestHeader::build("POST", b"/", Some(64)).unwrap();
+                for req in [&mut a, &mut b] {
+                    for i in 0..n {
+                        req.append_header(format!("X-FiElD-{i}"), i.to_string()).unwrap();
+                    }
+                    req.insert_header(format!("x-field-{slot}"), "changed").unwrap();
+                }
+                check(&a.clone_for_forwarding(7), &b);
+                for req in [&mut a, &mut b] {
+                    assert!(req.append_header(format!("X-FIELD-{slot}"), "again").unwrap());
+                    req.append_header("Set-Cookie", "first").unwrap();
+                    req.append_header("set-cookie", "second").unwrap();
+                }
+                check(&a, &b);
+                for req in [&mut a, &mut b] {
+                    req.remove_header(format!("x-field-{slot}").as_str()).unwrap();
+                    req.insert_header("Set-Cookie", "replacement").unwrap();
+                }
+                check(&a, &b);
+            }
+        }
+    }
+
+    #[test]
     fn compact_case_map_matches_indexed_fields_after_removal_and_promotion() {
         fn wire(req: &RequestHeader) -> Vec<u8> {
             let mut out = Vec::new();
@@ -1357,7 +1378,7 @@ mod tests {
         }
         for removed in 0..12 {
             let mut small = RequestHeader::build("GET", b"/", Some(0)).unwrap();
-            let mut large = RequestHeader::build("GET", b"/", Some(32)).unwrap();
+            let mut large = RequestHeader::build("GET", b"/", Some(case_map::SHORT + 1)).unwrap();
             for req in [&mut small, &mut large] {
                 for i in 0..12 {
                     req.append_header(format!("X-FiELd-{i}"), format!("{i}"))
@@ -1386,9 +1407,9 @@ mod tests {
 
     #[test]
     fn compact_batch_replaces_in_place_across_the_index_boundary() {
-        for count in [0, 5, 10, 11, 12, 13, 18, 19, 20, 21] {
+        for count in [0, 5, 10, 11, 12, 13, 18, 19, 20, 21, 30, 31, 32, 33] {
             let mut small = RequestHeader::build("GET", b"/", Some(1)).unwrap();
-            let mut indexed = RequestHeader::build("GET", b"/", Some(32)).unwrap();
+            let mut indexed = RequestHeader::build("GET", b"/", Some(case_map::SHORT + 1)).unwrap();
             for req in [&mut small, &mut indexed] {
                 for i in 0..count {
                     req.append_header(format!("X-{i}"), "test").unwrap();

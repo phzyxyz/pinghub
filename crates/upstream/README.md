@@ -96,9 +96,13 @@ when their capacity closely matches their contents. Extra bytes, retry
 state, short-body errors and filter decisions remain independent. An
 empty end marker finishes framing without writing a second empty chunk.
 
-The compact case table now accommodates up to 20 unique field names,
-including typical browser headers plus forwarding metadata. Duplicate
-appends still promote to the indexed representation.
+The compact case table stores only wire spellings for up to 32 distinct
+names. The value table owns the normalized keys. Promotion reconstructs
+the index from the validated keys on the first duplicate or overflow.
+Matching uses ASCII case folding and checks the order before sending.
+Common forwarding and tracing fields use compile-time validated static
+keys. Other extensions retain the full name parser. The serial request
+gate checks small key sets in a single pass before and after filters.
 
 For a filtered HTTP/1 header and an already available fixed-length body
 prefix, the writer rechecks final framing and offers both buffers to

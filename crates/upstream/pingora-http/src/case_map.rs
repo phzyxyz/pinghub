@@ -17,15 +17,23 @@
 use super::{CaseHeaderName, HMap, HeaderName};
 use http::header::{AsHeaderName, MaxSizeReached};
 
-// A browser request plus seven forwarding fields fits in this bound.
-// Capacity is still based on the observed field count, never preallocated
-// at the upper limit. Repeated keys promote regardless of count.
-pub(super) const SHORT: usize = 20;
+// The value map owns the normalized names. For distinct fields, store only
+// wire spellings, in the same order. Even 32 slots use less space than the
+// previous 20 pairs. Only reserve the field count we expect to use.
+pub(super) const SHORT: usize = 32;
 
 #[derive(Clone, Debug)]
 pub(super) enum CaseMap {
-    Short(Vec<(HeaderName, CaseHeaderName)>),
+    Short(Vec<CaseHeaderName>),
     Indexed(HMap<CaseHeaderName>),
+}
+
+impl CaseHeaderName {
+    #[inline]
+    pub(super) fn matches(&self, name: &HeaderName) -> bool {
+        self.as_slice()
+            .eq_ignore_ascii_case(name.as_str().as_bytes())
+    }
 }
 
 impl CaseMap {
@@ -37,13 +45,16 @@ impl CaseMap {
         }
     }
 
-    // Promote before a duplicate append. The ordinary map then manages
-    // repeated values, replacement and removal together with their order.
-    fn indexed(&mut self) -> &mut HMap<CaseHeaderName> {
+    // A duplicate needs the indexed map's per-key value chains. Clone
+    // normalized names only at promotion. keys() visits each key once,
+    // even when the triggering append has already added a second value.
+    fn indexed<T>(&mut self, values: &HMap<T>) -> &mut HMap<CaseHeaderName> {
         if let Self::Short(items) = self {
+            assert_eq!(items.len(), values.keys_len());
             let mut map = HMap::with_capacity(items.len() + 1);
-            for (key, spelling) in items.drain(..) {
-                map.insert(key, spelling);
+            for (key, wire) in values.keys().zip(items.drain(..)) {
+                assert!(wire.matches(key), "header order changed");
+                map.insert(key.clone(), wire);
             }
             *self = Self::Indexed(map);
         }
@@ -54,17 +65,15 @@ impl CaseMap {
     }
 
     pub(super) fn try_reserve(&mut self, extra: usize) -> Result<(), MaxSizeReached> {
-        if let Self::Short(items) = self {
-            if extra <= SHORT - items.len() {
-                items.reserve_exact(extra);
-                return Ok(());
+        match self {
+            Self::Short(items) => {
+                items.reserve_exact(extra.min(SHORT - items.len()));
+                Ok(())
             }
+            Self::Indexed(map) => map.try_reserve(extra),
         }
-        self.indexed().try_reserve(extra)
     }
 
-    // Use the value map's occupied flag. New keys require no second
-    // linear search. Promote a repeated name before adding its spelling.
     #[inline]
     pub(super) fn append_field<T>(
         &mut self,
@@ -73,20 +82,26 @@ impl CaseMap {
         wire: CaseHeaderName,
         value: T,
     ) -> Result<bool, MaxSizeReached> {
-        let repeated = values.try_append(name.clone(), value)?;
         if let Self::Short(items) = self {
-            if !repeated && items.len() < SHORT {
-                items.push((name, wire));
-                return Ok(false);
+            if items.len() < SHORT {
+                if !values.try_append(name, value)? {
+                    items.push(wire);
+                    return Ok(false);
+                }
+                let key = values
+                    .keys()
+                    .find(|key| wire.matches(key))
+                    .expect("just appended a duplicate field");
+                self.indexed(values).try_append(key.clone(), wire)?;
+                return Ok(true);
             }
         }
-        self.indexed().try_append(name, wire)?;
+        let names = self.indexed(values);
+        let repeated = values.try_append(name.clone(), value)?;
+        names.try_append(name, wire)?;
         Ok(repeated)
     }
 
-    // On small maps the value table already distinguishes insertion from
-    // replacement. Avoid scanning the spellings for every new field. Keep
-    // the normal fallible path for promotions and indexed maps.
     #[inline]
     pub(super) fn insert_field<T>(
         &mut self,
@@ -97,40 +112,25 @@ impl CaseMap {
     ) -> Result<(), MaxSizeReached> {
         if let Self::Short(items) = self {
             if items.len() < SHORT {
-                if values.try_insert(name.clone(), value)?.is_none() {
-                    items.push((name, wire));
+                if values.try_insert(name, value)?.is_none() {
+                    items.push(wire);
                 } else {
-                    self.try_insert(name, wire)?;
+                    let old = items
+                        .iter_mut()
+                        .find(|old| old.as_slice().eq_ignore_ascii_case(wire.as_slice()))
+                        .expect("just replaced an existing field");
+                    *old = wire;
                 }
                 return Ok(());
             }
         }
-        self.try_insert(name.clone(), wire)?;
+        self.indexed(values).try_insert(name.clone(), wire)?;
         values.try_insert(name, value)?;
         Ok(())
     }
 
-    pub(super) fn try_insert(
-        &mut self,
-        name: HeaderName,
-        wire: CaseHeaderName,
-    ) -> Result<(), MaxSizeReached> {
-        if let Self::Short(items) = self {
-            if let Some((_, old)) = items.iter_mut().find(|(k, _)| k == &name) {
-                *old = wire;
-                return Ok(());
-            }
-            if items.len() < SHORT {
-                items.push((name, wire));
-                return Ok(());
-            }
-        }
-        self.indexed().try_insert(name, wire).map(|_| ())
-    }
-
-    // Called only after a successful value removal. HeaderMap 1.5 swaps
-    // the last key into the vacated slot. Match that slot, retaining the
-    // key checks performed when serializing. Never scan more than SHORT.
+    // HeaderMap 1.5 fills a removed slot with the final key. Scan at most
+    // SHORT entries and keep checking every key when writing to the wire.
     pub(super) fn remove<'a, T, N: ?Sized>(&mut self, name: &'a N, values: &HMap<T>)
     where
         &'a N: 'a + AsHeaderName,
@@ -140,7 +140,7 @@ impl CaseMap {
                 let slot = items
                     .iter()
                     .zip(values.keys())
-                    .position(|((before, _), after)| before != after)
+                    .position(|(wire, after)| !wire.matches(after))
                     .unwrap_or(values.keys_len());
                 items.swap_remove(slot);
             }
@@ -150,13 +150,12 @@ impl CaseMap {
         }
     }
 
-    pub(super) fn iter(&self) -> impl Iterator<Item = (&HeaderName, &CaseHeaderName)> {
+    pub(super) fn iter(&self) -> impl Iterator<Item = &CaseHeaderName> {
         let (flat, indexed) = match self {
             Self::Short(items) => (items.as_slice(), None),
             Self::Indexed(map) => (&[][..], Some(map)),
         };
         flat.iter()
-            .map(|(name, wire)| (name, wire))
-            .chain(indexed.into_iter().flat_map(|m| m.iter()))
+            .chain(indexed.into_iter().flat_map(|m| m.values()))
     }
 }
