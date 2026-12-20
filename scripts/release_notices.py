@@ -101,7 +101,7 @@ def npm_notices(ui, files):
 
 
 def local_pingora_notices(packages, files):
-    # Cargo gives path dependencies a null source. Keep the four vendored
+    # Cargo gives path dependencies a null source. Keep the five vendored
     # dependencies visible and fail if a registry update bypassed a patch.
     by_id = {p["id"]: p for p in packages["packages"]}
     resolved = {n["id"]: set(n["dependencies"]) for n in packages["resolve"]["nodes"]}
