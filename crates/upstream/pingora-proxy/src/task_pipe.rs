@@ -28,6 +28,16 @@ struct Queue {
 }
 
 impl Queue {
+    // closed() also parks the sender here. A reader freeing space only
+    // needs to wake a sender that could actually have blocked on capacity.
+    fn releasing_capacity(&mut self) -> Option<Waker> {
+        if self.full() {
+            self.writer.take()
+        } else {
+            None
+        }
+    }
+
     fn pop(&mut self) -> Option<HttpTask> {
         if self.len == 0 {
             return None;
@@ -243,8 +253,8 @@ impl Drop for Permit<'_> {
     fn drop(&mut self) {
         if let Some(pipe) = self.0.take() {
             let mut q = pipe.0.lock().unwrap();
+            let writer = q.releasing_capacity();
             q.reserved -= 1;
-            let writer = q.writer.take();
             drop(q);
             wake(writer);
         }
@@ -268,6 +278,21 @@ impl Batch {
         }
     }
 
+    pub(super) fn truncate(&mut self, len: usize) {
+        match self {
+            Self::One(_) if len == 0 => *self = Self::Many(Vec::new()),
+            Self::Pair(pair) if len < 2 => {
+                *self = if len == 1 {
+                    Self::One(std::mem::replace(&mut pair[0], HttpTask::Done))
+                } else {
+                    Self::Many(Vec::new())
+                };
+            }
+            Self::Many(tasks) => tasks.truncate(len),
+            _ => {}
+        }
+    }
+
     pub(super) fn into_vec(self) -> Vec<HttpTask> {
         match self {
             Self::One(task) => vec![task],
@@ -279,6 +304,13 @@ impl Batch {
 
 impl Receiver<'_> {
     pub(super) async fn recv(&mut self) -> Option<HttpTask> {
+        self.recv_head().await.map(|(task, _)| task)
+    }
+
+    // Snapshot the presence of a tail while holding the lock. A newly
+    // arriving frame can always wait for the next receive. Never carry
+    // this hint across a buffered task or a cache operation.
+    pub(super) async fn recv_head(&mut self) -> Option<(HttpTask, bool)> {
         poll_fn(|cx| {
             let budget = std::task::ready!(poll_proceed(cx));
             let mut q = self.pipe.0.lock().unwrap();
@@ -287,12 +319,14 @@ impl Receiver<'_> {
                 // same turn. It needs no follow-up poll for that delivery.
                 delivery.store(false, Ordering::Relaxed);
             }
-            if let Some(task) = q.pop() {
-                let writer = q.writer.take();
+            if q.len != 0 {
+                let writer = q.releasing_capacity();
+                let task = q.pop().expect("nonempty queue");
+                let more = q.len != 0;
                 drop(q);
                 budget.made_progress();
                 wake(writer);
-                Poll::Ready(Some(task))
+                Poll::Ready(Some((task, more)))
             } else if q.sender_done {
                 Poll::Ready(None)
             } else {
@@ -307,10 +341,6 @@ impl Receiver<'_> {
 
     // Snapshot the batch before any filter can yield. The first task may
     // have been buffered separately while a cache write was pending.
-    pub(super) fn batch(&mut self, first: HttpTask) -> Vec<HttpTask> {
-        self.batch_or_one(first).into_vec()
-    }
-
     pub(super) fn batch_or_one(&mut self, first: HttpTask) -> Batch {
         let mut q = self.pipe.0.lock().unwrap();
         if q.len == 0 {
@@ -319,15 +349,15 @@ impl Receiver<'_> {
         // Match the serial relay when the first payload is already queued.
         // Do not wait for a body or delay a streaming response to form a pair.
         if q.len == 1 {
+            let writer = q.releasing_capacity();
             let next = q.pop().expect("one queued task");
-            let writer = q.writer.take();
             drop(q);
             wake(writer);
             return Batch::Pair([first, next]);
         }
         let mut batch = Vec::with_capacity(1 + q.len);
         batch.push(first);
-        let writer = q.writer.take();
+        let writer = q.releasing_capacity();
         while let Some(task) = q.pop() {
             batch.push(task);
         }
@@ -382,6 +412,54 @@ mod tests {
             HttpTask::Body(Some(data), false) => data[0],
             _ => panic!("unexpected task"),
         }
+    }
+
+    #[tokio::test]
+    async fn draining_one_frame_wakes_capacity_only_when_full() {
+        use std::sync::{atomic::AtomicUsize, Arc};
+        use std::task::{Context, Wake};
+        struct Counter(AtomicUsize);
+        impl Wake for Counter {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        let count = Arc::new(Counter(AtomicUsize::new(0)));
+        let waker = Waker::from(count.clone());
+        let mut cx = Context::from_waker(&waker);
+        let mut pipe = Pipe::default();
+        let (tx, mut rx) = pipe.split();
+        let closing = tx.closed();
+        tokio::pin!(closing);
+        assert!(closing.as_mut().poll(&mut cx).is_pending());
+        tx.send(piece(1)).await.unwrap();
+        let (one, more) = rx.recv_head().await.unwrap();
+        assert_eq!(value(one), 1);
+        assert!(!more);
+        assert_eq!(count.0.load(Ordering::Relaxed), 0);
+        drop(rx);
+        assert_eq!(count.0.load(Ordering::Relaxed), 1);
+        assert!(closing.as_mut().poll(&mut cx).is_ready());
+
+        let mut pipe = Pipe::default();
+        let (tx, mut rx) = pipe.split();
+        for _ in 0..TASK_BUFFER_SIZE {
+            tx.send(piece(2)).await.unwrap();
+        }
+        let reserve = tx.reserve();
+        tokio::pin!(reserve);
+        assert!(reserve.as_mut().poll(&mut cx).is_pending());
+        assert!(rx.recv_head().await.unwrap().1);
+        assert_eq!(count.0.load(Ordering::Relaxed), 2);
+        assert!(reserve.as_mut().poll(&mut cx).is_ready());
+    }
+
+    #[test]
+    fn filtered_pair_keeps_only_the_first_task() {
+        let mut batch = Batch::Pair([piece(10), piece(11)]);
+        batch.truncate(1);
+        assert_eq!(batch.tasks().len(), 1);
+        assert_eq!(value(batch.into_vec().pop().unwrap()), 10);
     }
 
     #[tokio::test]
@@ -519,7 +597,7 @@ mod tests {
         for i in 1..=TASK_BUFFER_SIZE {
             tx.send(piece(i as u8)).await.unwrap();
         }
-        let tasks = rx.batch(piece(0));
+        let tasks = rx.batch_or_one(piece(0)).into_vec();
         assert_eq!(
             tasks.into_iter().map(value).collect::<Vec<_>>(),
             (0..=TASK_BUFFER_SIZE as u8).collect::<Vec<_>>()

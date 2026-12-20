@@ -10,7 +10,7 @@ import tomllib
 
 ROOT = Path(__file__).resolve().parent.parent
 REGISTRY = "registry+https://github.com/rust-lang/crates.io-index"
-LOCAL_PINGORA = {"pingora-core", "pingora-http", "pingora-pool", "pingora-proxy"}
+LOCAL_PINGORA = {"pingora-core", "pingora-http", "pingora-pool", "pingora-proxy", "pingora-timeout"}
 PREFIXES = ("LICENSE", "LICENCE", "COPYING", "UNLICENSE", "NOTICE", "COPYRIGHT", "AUTHORS")
 # These packages offer Apache-2.0 but omit the text from their published crates.
 APACHE = {

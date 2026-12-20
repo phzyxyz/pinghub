@@ -5,6 +5,7 @@ members = [
     "crates/upstream/pingora-proxy",
     "crates/upstream/pingora-http",
     "crates/upstream/pingora-pool",
+    "crates/upstream/pingora-timeout",
     "crates/pinghub-config",
     "crates/pinghub-match",
     "crates/pinghub-middleware",
@@ -59,4 +60,5 @@ x509-parser = "0.16"
 pingora-core = { path = "crates/upstream/pingora-core" }
 pingora-http = { path = "crates/upstream/pingora-http" }
 pingora-pool = { path = "crates/upstream/pingora-pool" }
+pingora-timeout = { path = "crates/upstream/pingora-timeout" }
 pingora-proxy = { path = "crates/upstream/pingora-proxy" }

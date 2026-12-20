@@ -305,7 +305,12 @@ where
 
         /* read downstream body and upstream response at the same time */
 
+        // Poll the bounded response producer before its consumer so an
+        // available frame can be forwarded in this poll. Both halves are
+        // still polled on every pending turn, with normal Tokio budgets.
         let ret = tokio::try_join!(
+            biased;
+            pipe_up_to_down_response(client_session, tx, &pipe_state),
             self.bidirection_down_to_up(
                 session,
                 &mut client_body,
@@ -315,8 +320,7 @@ where
                 &mut downstream_custom_message_writer,
                 &mut downstream_custom_message_reader,
                 &pipe_state,
-            ),
-            pipe_up_to_down_response(client_session, tx, &pipe_state)
+            )
         );
 
         if let Some(custom_session) = session.downstream_session.as_custom_mut() {
@@ -341,7 +345,7 @@ where
         }
 
         match ret {
-            Ok((downstream_can_reuse, _upstream)) => (downstream_can_reuse, None),
+            Ok((_upstream, downstream_can_reuse)) => (downstream_can_reuse, None),
             Err(e) => {
                 let upstream_read_timeout =
                     e.esource == ErrorSource::Upstream && matches!(e.etype, ReadTimedout);
@@ -424,9 +428,9 @@ where
             return Ok(None);
         }
 
-        let mut tasks = rx.batch(initial_task);
+        let mut tasks = rx.batch_or_one(initial_task);
         let mut filtered = 0;
-        for slot in &mut tasks {
+        for slot in tasks.tasks() {
             let mut t = std::mem::replace(slot, HttpTask::Done);
             if self.revalidate_or_stale(session, &mut t, ctx).await {
                 serve_from_cache.enable();
@@ -465,7 +469,7 @@ where
         }
 
         tasks.truncate(filtered);
-        let response_done = session.write_response_tasks(tasks).await?;
+        let response_done = session.write_response_batch(tasks).await?;
 
         Ok(Some(response_done))
     }

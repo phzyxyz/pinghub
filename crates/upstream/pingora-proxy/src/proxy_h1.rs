@@ -632,7 +632,7 @@ where
         session: &mut Session,
         ctx: &mut SV::CTX,
         initial_task: HttpTask,
-        rx: &mut task_pipe::Receiver<'_>,
+        tail: Option<&mut task_pipe::Receiver<'_>>,
         serve_from_cache: &mut ServeFromCache,
         range_body_filter: &mut proxy_cache::range_filter::RangeBodyFilter,
         response_state: &mut ResponseStateMachine,
@@ -651,7 +651,10 @@ where
         self.filter_h1_batch(
             session,
             ctx,
-            rx.batch_or_one(initial_task),
+            match tail {
+                Some(rx) => rx.batch_or_one(initial_task),
+                None => Batch::One(initial_task),
+            },
             serve_from_cache,
             range_body_filter,
             response_state,
@@ -712,16 +715,7 @@ where
             return Ok(None);
         }
 
-        match &mut tasks {
-            Batch::One(_) if filtered == 0 => tasks = Batch::Many(Vec::new()),
-            Batch::Pair(_) if filtered < 2 => {
-                let mut list = tasks.into_vec();
-                list.truncate(filtered);
-                tasks = Batch::Many(list);
-            }
-            Batch::Many(list) => list.truncate(filtered),
-            _ => {}
-        }
+        tasks.truncate(filtered);
         let response_done = session.write_response_batch(tasks).await?;
 
         Ok(Some(response_done))
@@ -911,7 +905,7 @@ where
                             session,
                             ctx,
                             t,
-                            &mut rx,
+                            Some(&mut rx),
                             &mut serve_from_cache,
                             &mut range_body_filter,
                             &mut response_state,
@@ -928,15 +922,15 @@ where
                     }
                 },
 
-                task = rx.recv(), if !response_state.upstream_done() && next_upstream_task.is_none() => {
+                task = rx.recv_head(), if !response_state.upstream_done() && next_upstream_task.is_none() => {
                     debug!("upstream event: {:?}", task);
-                    if let Some(t) = task {
+                    if let Some((t, more)) = task {
                         let upgraded = session.was_upgraded();
                         let Some(response_done) = self.process_upstream_tasks(
                             session,
                             ctx,
                             t,
-                            &mut rx,
+                            more.then_some(&mut rx),
                             &mut serve_from_cache,
                             &mut range_body_filter,
                             &mut response_state,

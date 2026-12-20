@@ -40,7 +40,7 @@ license = "Apache-2.0"
 repository = "https://github.com/cloudflare/pingora"
 
 [features]
-any_tls = []
+any_tls = ["dep:tokio-util"]
 boringssl = [
     "pingora-boringssl",
     "openssl_derived",
@@ -333,3 +333,8 @@ package = "tikv-jemallocator"
 [target."cfg(windows)".dependencies.windows-sys]
 version = "0.59.0"
 features = ["Win32_Networking_WinSock"]
+
+[dependencies.tokio-util]
+version = "0.7.12"
+features = ["rt"]
+optional = true
