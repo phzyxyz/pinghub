@@ -9,7 +9,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 const PARALLEL: usize = 4;
 const QUEUE: usize = 16;
 const MAX_WAIT: Duration = Duration::from_millis(4);
-const ACTIVITY_US: u64 = 8_000;
+pub(super) const ACTIVITY_US: u64 = 8_000;
 
 pub(super) struct Fairness {
     epoch: Instant,
@@ -63,6 +63,9 @@ impl Fairness {
         // No spawned tasks. Both cancellation and expiry unlink the waiter.
         // Only the scheduling hint expires. Policy and peer limits still apply.
         let _position = self.waiting.try_acquire().ok()?;
+        // A contested permit is only a sample if this poll actually
+        // suspends. A full queue still bypasses scheduling immediately.
+        super::ready::mark(super::ready::Kind::Queued);
         tokio::time::timeout(left, self.turns.clone().acquire_owned())
             .await
             .ok()?

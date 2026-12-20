@@ -2878,6 +2878,7 @@ dependencies = [
  "httparse",
  "ipnet",
  "nix",
+ "pin-project-lite",
  "pinghub-acme",
  "pinghub-config",
  "pinghub-match",
