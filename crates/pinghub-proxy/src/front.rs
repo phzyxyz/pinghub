@@ -1178,26 +1178,14 @@ mod tests {
             .expect("the queued connection was not served after a slot freed")
             .expect("queued connection task");
         assert!(queued_body.ends_with(b"\r\n\r\nok"), "{queued_body:?}");
-        let mut reopened = false;
-        for _ in 0..30 {
-            if let Ok(mut socket) = TcpStream::connect(listen_addr).await {
-                if socket
-                    .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
-                    .await
-                    .is_ok()
-                {
-                    let mut buf = vec![0u8; 1024];
-                    if let Ok(Ok(n)) = tokio::time::timeout(Duration::from_secs(2), socket.read(&mut buf)).await {
-                        if std::str::from_utf8(&buf[..n]).unwrap_or("").contains("ok") {
-                            reopened = true;
-                            break;
-                        }
-                    }
-                }
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-        assert!(reopened, "a connection was not accepted after the first one closed");
+        // The listener is still bound. Check one new connection and its
+        // entire framed reply, even when the body arrives in a later read.
+        tokio::time::timeout(Duration::from_secs(2), async {
+            let mut socket = TcpStream::connect(listen_addr).await.expect("reopen listener");
+            socket.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+                .await.expect("write on reopened connection");
+            assert_eq!(fixture_body(&mut socket).await, "ok");
+        }).await.expect("listener did not serve a new connection after the queued reply");
         let _ = stop.send(true);
         let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
     }
