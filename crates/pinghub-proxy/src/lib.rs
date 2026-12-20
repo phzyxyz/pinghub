@@ -4,6 +4,8 @@
 mod admit;
 #[cfg(target_os = "linux")]
 mod fairness;
+#[cfg(target_os = "linux")]
+mod ready;
 mod forward;
 mod front;
 #[cfg(target_os = "linux")]
@@ -521,6 +523,10 @@ impl Hub {
 // connection state. The smaller filter futures are dispatched inline.
 impl Hub {
     async fn filter_request(&self, session: &mut Session, ctx: &mut Ctx) -> Result<bool> {
+        #[cfg(target_os = "linux")]
+        if self.fairness.is_some() {
+            ready::mark(ready::Kind::Other);
+        }
         ctx.protocol.http = Some(match session.as_downstream().req_header().version {
             http::Version::HTTP_10 => HttpVersion::Http10,
             http::Version::HTTP_11 if http3::is_bridge() => HttpVersion::Http3,
@@ -849,6 +855,7 @@ impl Hub {
                     && !req.headers.contains_key(http::header::UPGRADE)
                     && !req.headers.contains_key(http::header::TRANSFER_ENCODING)
                 {
+                    ready::mark(ready::Kind::Ordinary);
                     ctx.turn = Box::pin(fairness.turn(ctx.started)).await;
                 }
             }
@@ -1500,9 +1507,16 @@ impl ProxyHttp for Hub {
         let mime = media_type(kind);
         #[cfg(target_os = "linux")]
         {
-            ctx.interactive = (ctx.websocket && status == 101)
-                || (status == 200 && (is_native_grpc(mime)
-                    || mime.eq_ignore_ascii_case("text/event-stream")));
+            let switched = ctx.websocket && status == 101;
+            let grpc = status == 200 && is_native_grpc(mime);
+            ctx.interactive = switched || grpc
+                || (status == 200 && mime.eq_ignore_ascii_case("text/event-stream"));
+            // An accepted upgrade and a native H2 response own their task
+            // until close. A reusable H1 response must not acquire this hint.
+            if self.fairness.is_some() && ctx.interactive {
+                let dedicated = switched || (grpc && ctx.protocol.http == Some(HttpVersion::Http2));
+                ready::mark(if dedicated { ready::Kind::Accepted } else { ready::Kind::Other });
+            }
         }
         if is_native_grpc(mime) {
             ctx.protocol.grpc = Some(grpc_outcome(&upstream.headers));
@@ -1712,6 +1726,12 @@ impl ProxyHttp for Hub {
                 plain.arm(true);
                 ctx.coalescing = true;
             }
+        }
+        #[cfg(target_os = "linux")]
+        if ctx.interactive && !ctx.stream_started && !_end_of_stream
+            && body.as_ref().is_some_and(|b| !b.is_empty())
+        {
+            ready::stream_data();
         }
         if let Some((meter, chunk)) = ctx.live.as_ref()
             .and_then(|live| live.meter.as_ref()).zip(body.as_ref())

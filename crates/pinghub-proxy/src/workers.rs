@@ -1,6 +1,7 @@
 //! Linux connection locality. Each active worker owns a reactor for both
 //! directions of a TCP session. Keep the proxy, its global idle limit and
 //! every admission, routing and telemetry object shared across workers.
+use crate::ready::Ready;
 use std::cell::OnceCell;
 use std::future::Future;
 use std::io;
@@ -46,6 +47,7 @@ where
 pub(super) struct Multiplexed {
     proxy: Arc<HttpProxy<crate::Hub>>,
     slots: Weak<[Slot]>,
+    ready: Option<Ready>,
 }
 
 impl Multiplexed {
@@ -53,6 +55,7 @@ impl Multiplexed {
         Arc::new(Self {
             proxy: proxy.clone(),
             slots: Arc::downgrade(&workers.0),
+            ready: workers.1.clone(),
         })
     }
 }
@@ -157,7 +160,13 @@ impl HttpServerApp for Multiplexed {
     }
 
     fn spawn_h2<F: Future<Output = ()> + Send + 'static>(&self, task: F) {
-        drop(dispatch_stream(&self.slots, task));
+        if let Some(ready) = &self.ready {
+            // The single-worker path has no placement slots. Wrap only
+            // the handler, leaving the connection driver free to run.
+            drop(tokio::spawn(ready.clone().run(task)));
+        } else {
+            drop(dispatch_stream(&self.slots, task));
+        }
     }
 }
 
@@ -268,13 +277,15 @@ impl Drop for Held {
 }
 
 #[derive(Clone)]
-pub(super) struct Workers(Arc<[Slot]>);
+pub(super) struct Workers(Arc<[Slot]>, Option<Ready>);
 
 impl Workers {
     pub(super) fn new(workers: usize) -> Self {
         // With a single CPU all sockets already run on one service worker.
         let n = if workers <= 1 { 0 } else { workers.min(32) };
-        Self((0..n).map(|_| Slot::default()).collect())
+        let ready = (n == 0 && std::thread::available_parallelism().is_ok_and(|n| n.get() == 1))
+            .then(Ready::default);
+        Self((0..n).map(|_| Slot::default()).collect(), ready)
     }
 
     pub(super) async fn dispatch<F, Fut>(&self, socket: TcpStream, serve: F)
@@ -285,7 +296,11 @@ impl Workers {
         // Balance once at accept, never on the request path. Favor an
         // already started worker on ties to avoid growing at low load.
         let Some((index, slot)) = self.0.iter().enumerate().min_by_key(|(_, s)| s.load()) else {
-            tokio::spawn(serve(socket));
+            if let Some(ready) = &self.1 {
+                tokio::spawn(ready.clone().run(serve(socket)));
+            } else {
+                tokio::spawn(serve(socket));
+            }
             return;
         };
         let held = Held::take(&slot.active, 1);
