@@ -425,7 +425,11 @@ impl Hub {
                 }
                 ChainOutcome::ForwardAuth { effects: part, next, address, headers } => {
                     effects.absorb(part);
-                    forward::strip_identity(&mut request.headers, &headers);
+                    forward::strip_identity(
+                        session.as_downstream_mut().req_header_mut(),
+                        &mut request.headers,
+                        &headers,
+                    );
                     match forward::check(&address, &request, &headers).await {
                         Ok(copied) => {
                             if !copied.is_empty() {
