@@ -2,8 +2,20 @@
 //! handshakes read a published map and never talk to the ACME client.
 
 mod admit;
+#[cfg(target_os = "linux")]
+mod fairness;
+#[cfg(target_os = "linux")]
+mod ready;
 mod forward;
 mod front;
+#[cfg(target_os = "linux")]
+mod workers;
+#[cfg(target_os = "linux")]
+use workers::blocking;
+#[cfg(not(target_os = "linux"))]
+use tokio::task::spawn_blocking as blocking;
+#[cfg(any(target_os = "linux", windows))]
+mod plain;
 mod health;
 mod http3;
 mod inherit;
@@ -46,6 +58,29 @@ use pingora_rustls::ResolvesServerCert;
 
 pub use health::HealthLoop;
 
+// The request and middleware own mutable strings. Reuse the small
+// allocations only after logging has finished. Never retain a request,
+// query, value slice or connection. One pair per thread at most.
+thread_local! {
+    static ROUTE_TEXT: std::cell::Cell<(String, String)> =
+        const { std::cell::Cell::new((String::new(), String::new())) };
+}
+
+fn route_text(host: &str, path: &str) -> (String, String) {
+    let (mut h, mut p) = ROUTE_TEXT.try_with(std::cell::Cell::take).unwrap_or_default();
+    h.push_str(host);
+    p.push_str(path);
+    (h, p)
+}
+
+fn return_route_text(mut host: String, mut path: String) {
+    if host.capacity() <= 256 && path.capacity() <= 256 && !path.is_empty() {
+        host.clear();
+        path.clear();
+        let _ = ROUTE_TEXT.try_with(|slot| slot.set((host, path)));
+    }
+}
+
 fn shared_name() -> Arc<str> {
     static EMPTY: std::sync::OnceLock<Arc<str>> = std::sync::OnceLock::new();
     Arc::clone(EMPTY.get_or_init(|| Arc::from("")))
@@ -58,7 +93,7 @@ fn dash_router() -> Arc<str> {
 pub use issuer::IssuerLoop;
 pub use peers::PeerTable;
 pub use tls::CertResolver;
-pub use front::{serve_http, serve_http_shared, serve_http_when_applied, serve_http_with_metrics};
+pub use front::{serve_http, serve_http_shared, serve_http_when_applied, serve_http_with_metrics, serve_http_on_workers};
 pub use inherit::ListenerShare;
 #[cfg(unix)]
 pub use inherit::close_inherited;
@@ -140,6 +175,8 @@ pub struct Hub {
     pub logs: Arc<LogHub>,
     pub traces: Arc<TraceHub>,
     admission: Arc<Admission>,
+    #[cfg(target_os = "linux")]
+    fairness: Option<fairness::Fairness>,
     upstream_tls: Arc<arc_swap::ArcSwap<upstream_tls::Book>>,
 }
 
@@ -199,10 +236,16 @@ pub struct Ctx {
     lane: Lane,
     conn_id: u64,
     live: Option<LiveConn>,
+    #[cfg(target_os = "linux")]
+    turn: Option<tokio::sync::OwnedSemaphorePermit>,
+    #[cfg(target_os = "linux")]
+    interactive: bool,
+    #[cfg(target_os = "linux")]
+    stream_started: bool,
     sized_in: bool,
     sized_out: bool,
-    #[cfg(target_os = "linux")]
-    corked: bool,
+    #[cfg(any(target_os = "linux", windows))]
+    coalescing: bool,
     headers_rewritten: bool,
     accept_encoding: String,
     listen_port: u16,
@@ -281,6 +324,9 @@ impl Hub {
             logs,
             traces,
             admission: Admission::new(),
+            #[cfg(target_os = "linux")]
+            fairness: std::thread::available_parallelism().is_ok_and(|n| n.get() == 1)
+                .then(fairness::Fairness::new),
             upstream_tls: Arc::new(upstream_tls::book()),
         }
     }
@@ -341,99 +387,150 @@ impl Hub {
     }
 
     fn release_peer(&self, ctx: &mut Ctx) {
+        #[cfg(target_os = "linux")]
+        ctx.turn.take();
         ctx.held_peer.take();
     }
 }
 
-#[async_trait]
-impl ProxyHttp for Hub {
-    type CTX = Ctx;
-
-    fn new_ctx(&self) -> Self::CTX {
-        let snapshot = self.snapshot.load();
-        let limit = pinghub_config::TrafficLimit::resolve(
-            snapshot.config.traffic_protection.in_flight_requests, snapshot.config.observe.max_in_flight,
-        );
-        Ctx {
-            permit: self.admission.try_acquire(limit),
-            started: Instant::now(),
-            client_ip: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
-            host: String::new(),
-            path: String::new(),
-            query: String::new(),
-            method: Cow::Borrowed(""),
-            scheme: Cow::Borrowed(""),
-            entry: shared_name(),
-            router: shared_name(),
-            service: shared_name(),
-            request: RequestMut {
-                generation: 0,
-                route: shared_name(),
-                method: Cow::Borrowed(""),
-                host: String::new(),
-                path: String::new(),
-                query: String::new(),
-                scheme: Cow::Borrowed(""),
-                client_ip: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
-                headers: Vec::new(),
-            },
-            response_headers: Vec::new(),
-            hide_response: Vec::new(),
-            strip_request: Vec::new(),
-            effects: Effects::default(),
-            pass_host: true,
-            sticky_name: None,
-            sticky_token: None,
-            retries_left: 0,
-            retry_statuses: gateway_statuses(),
-            allow_any_method_retry: false,
-            tried: Vec::new(),
-            slot: None,
-            held_peer: None,
-            wants_gzip: false,
-            gzip: false,
-            encoding: None,
-            gzip_stream: None,
-            cache_key: None,
-            cache_ttl: 0,
-            cache_max: 0,
-            cache_entries: 0,
-            cache_status: 0,
-            cache_headers: Vec::new(),
-            cache_buf: Vec::new(),
-            cache_drop: false,
-            cache_lead: None,
-            error_body: Bytes::new(),
-            error_replace: false,
-            upstream_url: shared_name(),
-            bytes_in: 0,
-            bytes_out: 0,
-            protocol: RequestProtocol::default(),
-            body_limit: Some(32 * 1024 * 1024),
-            response_limit: 0,
-            response_seen: 0,
-            request_id: ReqId::default(),
-            trace_id: String::new(),
-            span_id: String::new(),
-            parent_span_id: String::new(),
-            trace_sampled: false,
-            websocket: false,
-            lane: Lane::Http,
-            conn_id: 0,
-            live: None,
-            sized_in: false,
-            sized_out: false,
-            #[cfg(target_os = "linux")]
-            corked: false,
-            headers_rewritten: false,
-            accept_encoding: String::new(),
-            listen_port: 0,
-            h3_port: 0,
-            applied: None,
+impl Hub {
+    // A true result means the chain produced the final response.
+    async fn run_chain(
+        &self,
+        session: &mut Session,
+        ctx: &mut Ctx,
+        snapshot: &Arc<CompiledSnapshot>,
+        router: &pinghub_config::CompiledRouter,
+        mut request: RequestMut,
+        sources: Option<SourceAddresses>,
+    ) -> Result<bool> {
+        let mut headers_rewritten = router.rewrites_request_headers;
+        let mut effects = Effects::default();
+        let mut index = 0;
+        while index < router.middlewares.len() {
+            match apply_from_with_sources(&router.middlewares, index, &mut request, &self.chain, sources) {
+                ChainOutcome::Respond(reply) => {
+                    use pinghub_middleware::PolicyDenial;
+                    use pinghub_observe::ProtectionEvent;
+                    if let Some(denial) = reply.denial {
+                        self.metrics.record_scoped_protection(match denial {
+                            PolicyDenial::Rate => ProtectionEvent::RateLimit,
+                            PolicyDenial::InFlight => ProtectionEvent::RouteInFlightRequests,
+                            PolicyDenial::Ip => ProtectionEvent::IpPolicy,
+                        }, ctx.router.clone());
+                    }
+                    ctx.request = request;
+                    let reply = self.with_cached_encoding(session, reply);
+                    return answer_reply(session, &reply, &ctx.request_id).await.map(|_| true);
+                }
+                ChainOutcome::ForwardAuth { effects: part, next, address, headers } => {
+                    effects.absorb(part);
+                    forward::strip_identity(
+                        session.as_downstream_mut().req_header_mut(),
+                        &mut request.headers,
+                        &headers,
+                    );
+                    match forward::check(&address, &request, &headers).await {
+                        Ok(copied) => {
+                            if !copied.is_empty() {
+                                headers_rewritten = true;
+                            }
+                            for (name, value) in copied {
+                                set_request_header(&mut request.headers, &name, &value);
+                            }
+                            index = next;
+                        }
+                        Err(status) => {
+                            let mut reply = Reply {
+                                status,
+                                headers: Vec::new(),
+                                body: pinghub_middleware::static_body(b"authentication required"),
+                                cache_key: None,
+                                span: None,
+                                denial: None,
+                            };
+                            decorate_reply(&mut reply, &effects);
+                            self.chain.release(&mut effects);
+                            ctx.request = request;
+                            return answer_reply(session, &reply, &ctx.request_id).await.map(|_| true);
+                        }
+                    }
+                }
+                ChainOutcome::Continue(part) => {
+                    effects.absorb(part);
+                    break;
+                }
+            }
         }
+        if effects.cache.is_some() {
+            let key = effects.cache.as_ref().expect("cache plan").key.clone();
+            if let Some(hit) = self.chain.cache.stale(&key) {
+                if matches!(self.chain.cache.join(&key), CacheSlot::Lead) {
+                    self.refresh_stale(Arc::clone(snapshot), Arc::clone(&router.service), request.host.clone(), request.path.clone(), request.query.clone(), effects.cache.clone().expect("cache plan"));
+                }
+                self.chain.release(&mut effects);
+                let mut reply = cached_reply(hit, &request.method, &request.headers);
+                reply.cache_key = Some(key);
+                let reply = self.with_cached_encoding(session, reply);
+                ctx.request = request;
+                return answer_reply(session, &reply, &ctx.request_id).await.map(|_| true);
+            }
+            match self.chain.cache.join(&key) {
+                CacheSlot::Lead => ctx.cache_lead = Some(CacheLead { chain: Arc::clone(&self.chain), key }),
+                CacheSlot::Alone => {}
+                CacheSlot::Wait(wait) => {
+                    if let Some(hit) = self.chain.cache.wait_for(&key, wait).await {
+                        self.chain.release(&mut effects);
+                        let mut reply = cached_reply(hit, &request.method, &request.headers);
+                        reply.cache_key = Some(key.clone());
+                        let reply = self.with_cached_encoding(session, reply);
+                        ctx.request = request;
+                        return answer_reply(session, &reply, &ctx.request_id).await.map(|_| true);
+                    }
+                }
+            }
+        }
+        fire_mirrors(&request, &effects.mirrors);
+        ctx.wants_gzip = effects.compress;
+        if effects.compress {
+            ctx.accept_encoding = if let Some(value) = header_value(&request.headers, "accept-encoding") {
+                value.to_string()
+            } else if request.headers.is_empty() || !router.copy_all_headers {
+                session
+                    .as_downstream()
+                    .req_header()
+                    .headers
+                    .get("accept-encoding")
+                    .and_then(|value| value.to_str().ok())
+                    .unwrap_or("")
+                    .to_string()
+            } else {
+                String::new()
+            };
+        }
+        let mut response_headers = Vec::new();
+        if router.writes_response_headers {
+            apply_response_headers(router.middlewares.iter().map(|(_, item)| item), &request, &mut response_headers);
+        }
+        ctx.hide_response = hidden_response_headers(router.middlewares.iter().map(|(_, item)| item));
+        ctx.strip_request = stripped_request_headers(router.middlewares.iter().map(|(_, item)| item));
+        response_headers.append(&mut effects.response_headers);
+        ctx.response_headers = response_headers;
+        ctx.effects = effects;
+        ctx.headers_rewritten = headers_rewritten;
+        ctx.request = request;
+        Ok(false)
     }
+}
 
-    async fn request_filter(&self, session: &mut Session, ctx: &mut Self::CTX) -> Result<bool> {
+// Keep infrequent awaits and the large routing futures out of the
+// connection state. The smaller filter futures are dispatched inline.
+impl Hub {
+    async fn filter_request(&self, session: &mut Session, ctx: &mut Ctx) -> Result<bool> {
+        #[cfg(target_os = "linux")]
+        if self.fairness.is_some() {
+            ready::mark(ready::Kind::Other);
+        }
         ctx.protocol.http = Some(match session.as_downstream().req_header().version {
             http::Version::HTTP_10 => HttpVersion::Http10,
             http::Version::HTTP_11 if http3::is_bridge() => HttpVersion::Http3,
@@ -490,17 +587,19 @@ impl ProxyHttp for Hub {
             if scan.bytes.saturating_add(target_len) > HEADER_BUDGET || scan.count > HEADER_COUNT {
                 None
             } else {
+                let host = if downstream.version == http::Version::HTTP_2 {
+                    downstream.uri.authority().map(|authority| authority.as_str()).or(scan.host)
+                } else {
+                    scan.host
+                };
+                let (host, path) = route_text(host.unwrap_or_default(), downstream.uri.path());
                 Some((
-                downstream.uri.path().to_string(),
+                    path,
                     downstream.uri.query().map(str::to_string).unwrap_or_default(),
                     static_method(downstream.method.as_str()),
                     scan.smuggled(),
                     scan.content_length(),
-                    if downstream.version == http::Version::HTTP_2 {
-                        downstream.uri.authority().map(|authority| authority.as_str()).or(scan.host)
-                    } else {
-                        scan.host
-                    }.unwrap_or("").to_string(),
+                    host,
                     scan.websocket,
                     scan.request_id
                         .filter(|value| !value.is_empty() && value.len() <= 80 && value.bytes().all(|byte| byte.is_ascii_graphic()))
@@ -538,7 +637,9 @@ impl ProxyHttp for Hub {
         ctx.method = method;
         ctx.scheme = borrowed_scheme(scheme == "https");
         ctx.entry = entry.map(|item| Arc::clone(&item.name)).unwrap_or_else(shared_name);
-        ctx.h3_port = h3_port(&snapshot.entry_points, ctx.entry.as_ref(), ctx.listen_port, scheme).unwrap_or(0);
+        // find_entry already resolved the exact listener (including
+        // wildcard binds). Never advertise QUIC on a client-CA listener.
+        ctx.h3_port = h3_port(entry, ctx.listen_port).unwrap_or(0);
         let mut path = path;
         if pinghub_match::normalize_path_buf(&mut path).is_err() {
             ctx.path = path;
@@ -692,8 +793,7 @@ impl ProxyHttp for Hub {
         } else {
             sources
         };
-        let mut headers_rewritten = router.rewrites_request_headers;
-        let mut request = RequestMut {
+        let request = RequestMut {
             generation: snapshot.version,
             route: router.name.clone(),
             method: std::mem::take(&mut ctx.method),
@@ -710,117 +810,17 @@ impl ProxyHttp for Hub {
                 named_header_pairs(session.as_downstream().req_header(), &router.header_names)
             },
         };
-        let mut effects = Effects::default();
-        let mut index = 0;
-        loop {
-            match apply_from_with_sources(&router.middlewares, index, &mut request, &self.chain, sources) {
-                ChainOutcome::Respond(reply) => {
-                    use pinghub_middleware::PolicyDenial;
-                    use pinghub_observe::ProtectionEvent;
-                    if let Some(denial) = reply.denial {
-                        self.metrics.record_scoped_protection(match denial {
-                            PolicyDenial::Rate => ProtectionEvent::RateLimit,
-                            PolicyDenial::InFlight => ProtectionEvent::RouteInFlightRequests,
-                            PolicyDenial::Ip => ProtectionEvent::IpPolicy,
-                        }, ctx.router.clone());
-                    }
-                    ctx.request = request;
-                    let reply = self.with_cached_encoding(session, reply);
-                    return answer_reply(session, &reply, &ctx.request_id).await.map(|_| true);
-                }
-                ChainOutcome::ForwardAuth { effects: part, next, address, headers } => {
-                    effects.absorb(part);
-                    forward::strip_identity(&mut request.headers, &headers);
-                    match forward::check(&address, &request, &headers).await {
-                        Ok(copied) => {
-                            if !copied.is_empty() {
-                                headers_rewritten = true;
-                            }
-                            for (name, value) in copied {
-                                set_request_header(&mut request.headers, &name, &value);
-                            }
-                            index = next;
-                        }
-                        Err(status) => {
-                            let mut reply = Reply {
-                                status,
-                                headers: Vec::new(),
-                                body: pinghub_middleware::static_body(b"authentication required"),
-                                cache_key: None,
-                                span: None,
-                                denial: None,
-                            };
-                            decorate_reply(&mut reply, &effects);
-                            self.chain.release(&mut effects);
-                            ctx.request = request;
-                            return answer_reply(session, &reply, &ctx.request_id).await.map(|_| true);
-                        }
-                    }
-                }
-                ChainOutcome::Continue(part) => {
-                    effects.absorb(part);
-                    break;
-                }
-            }
-        }
-        if effects.cache.is_some() {
-            let key = effects.cache.as_ref().expect("cache plan").key.clone();
-            if let Some(hit) = self.chain.cache.stale(&key) {
-                if matches!(self.chain.cache.join(&key), CacheSlot::Lead) {
-                    self.refresh_stale(snapshot.clone(), Arc::clone(&router.service), request.host.clone(), request.path.clone(), request.query.clone(), effects.cache.clone().expect("cache plan"));
-                }
-                self.chain.release(&mut effects);
-                let mut reply = cached_reply(hit, &request.method, &request.headers);
-                reply.cache_key = Some(key);
-                let reply = self.with_cached_encoding(session, reply);
-                ctx.request = request;
-                return answer_reply(session, &reply, &ctx.request_id).await.map(|_| true);
-            }
-            match self.chain.cache.join(&key) {
-                CacheSlot::Lead => ctx.cache_lead = Some(CacheLead { chain: Arc::clone(&self.chain), key }),
-                CacheSlot::Alone => {}
-                CacheSlot::Wait(wait) => {
-                    if let Some(hit) = self.chain.cache.wait_for(&key, wait).await {
-                        self.chain.release(&mut effects);
-                        let mut reply = cached_reply(hit, &request.method, &request.headers);
-                        reply.cache_key = Some(key.clone());
-                        let reply = self.with_cached_encoding(session, reply);
-                        ctx.request = request;
-                        return answer_reply(session, &reply, &ctx.request_id).await.map(|_| true);
-                    }
-                }
-            }
-        }
-        fire_mirrors(&request, &effects.mirrors);
-        ctx.wants_gzip = effects.compress;
-        if effects.compress {
-            ctx.accept_encoding = if let Some(value) = header_value(&request.headers, "accept-encoding") {
-                value.to_string()
-            } else if request.headers.is_empty() || !router.copy_all_headers {
-                session
-                    .as_downstream()
-                    .req_header()
-                    .headers
-                    .get("accept-encoding")
-                    .and_then(|value| value.to_str().ok())
-                    .unwrap_or("")
-                    .to_string()
-            } else {
-                String::new()
-            };
-        }
-        let mut response_headers = Vec::new();
-        if router.writes_response_headers {
-            apply_response_headers(router.middlewares.iter().map(|(_, item)| item), &request, &mut response_headers);
-        }
-        ctx.hide_response = hidden_response_headers(router.middlewares.iter().map(|(_, item)| item));
-        ctx.strip_request = stripped_request_headers(router.middlewares.iter().map(|(_, item)| item));
-        response_headers.append(&mut effects.response_headers);
-        ctx.response_headers = response_headers;
-        ctx.effects = effects;
-        let Some(service) = resolve_service(&snapshot, &router.service, &request.headers, &self.peers) else {
-            self.chain.release(&mut ctx.effects);
+        // Route authorization, traffic limits and framing checks above
+        // always run. Only build the suspended middleware state for routes
+        // with a chain. Context and effects start fresh on every request.
+        if router.middlewares.is_empty() {
+            ctx.headers_rewritten = router.rewrites_request_headers;
             ctx.request = request;
+        } else if Box::pin(self.run_chain(session, ctx, &snapshot, router, request, sources)).await? {
+            return Ok(true);
+        }
+        let Some(service) = resolve_service(&snapshot, &router.service, &ctx.request.headers, &self.peers) else {
+            self.chain.release(&mut ctx.effects);
             return answer_static(session, 503, &[("cache-control", "no-store")], b"service has no servers", &ctx.request_id).await.map(|_| true);
         };
         if ctx.retries_left == 0 {
@@ -831,10 +831,8 @@ impl ProxyHttp for Hub {
         ctx.response_limit = service.max_response_bytes;
         ctx.sticky_name = service.sticky_cookie.clone();
         if let Some(name) = &ctx.sticky_name {
-            ctx.sticky_token = cookie_value(&request.headers, name);
+            ctx.sticky_token = cookie_value(&ctx.request.headers, name);
         }
-        ctx.headers_rewritten = headers_rewritten;
-        ctx.request = request;
         ctx.conn_id = if ctx.lane == Lane::Http {
             self.metrics.open_connection(ctx.lane, "", ctx.client_ip, ctx.bytes_in, ctx.bytes_out)
         } else {
@@ -847,19 +845,38 @@ impl ProxyHttp for Hub {
             bytes_in: ctx.bytes_in,
             bytes_out: ctx.bytes_out,
         });
+        // Only pace admitted, bounded HTTP/1 exchanges before choosing a
+        // peer. Never hold up upgrades, streaming uploads or 100 Continue.
+        #[cfg(target_os = "linux")]
+        if let Some(fairness) = &self.fairness {
+            if fairness.busy(ctx.started) && ctx.lane == Lane::Http
+                && matches!(ctx.protocol.http, Some(HttpVersion::Http10 | HttpVersion::Http11))
+                && ctx.bytes_in <= 8192
+            {
+                let req = session.as_downstream().req_header();
+                if req.method != http::Method::CONNECT
+                    && !req.headers.contains_key(http::header::EXPECT)
+                    && !req.headers.contains_key(http::header::UPGRADE)
+                    && !req.headers.contains_key(http::header::TRANSFER_ENCODING)
+                {
+                    ready::mark(ready::Kind::Ordinary);
+                    ctx.turn = Box::pin(fairness.turn(ctx.started)).await;
+                }
+            }
+        }
         if expects_continue(session.as_downstream().req_header()) {
             session.as_downstream_mut().write_continue_response().await?;
         }
         Ok(false)
     }
 
-    async fn upstream_peer(&self, session: &mut Session, ctx: &mut Self::CTX) -> Result<Box<HttpPeer>> {
-        let snapshot = ctx.applied.clone().unwrap_or_else(|| self.snapshot.load_full());
+    async fn select_peer(&self, session: &mut Session, ctx: &mut Ctx) -> Result<Box<HttpPeer>> {
+        let snapshot = ctx.applied.get_or_insert_with(|| self.snapshot.load_full());
         let Some(service) = snapshot.services.get(ctx.service.as_ref()) else {
             return Err(Error::explain(ErrorType::HTTPStatus(503), "unknown service"));
         };
         let upstream_material = if service.upstream_tls.is_some() {
-            match upstream_tls::material_for(&self.upstream_tls, &snapshot, &service.name) {
+            match upstream_tls::material_for(&self.upstream_tls, snapshot, &service.name) {
                 Ok(material) => material,
                 Err(()) => return Err(Error::explain(ErrorType::HTTPStatus(503), "upstream certificate could not be read")),
             }
@@ -913,7 +930,9 @@ impl ProxyHttp for Hub {
         };
         ctx.held_peer = Some(peers::HeldPeer::new(Arc::clone(&self.peers), Arc::clone(&slot)));
         ctx.upstream_url = Arc::clone(&slot.url);
-        if ctx.retries_left > 0 {
+        // The applied service is pinned across retries. A single peer has
+        // no alternative to prefer, so never allocate its exclusion list.
+        if ctx.retries_left > 0 && service.servers.len() > 1 {
             ctx.tried.push(Arc::clone(&slot.url));
         }
         let Some(address) = self.peers.resolve_slot(&slot).await else {
@@ -944,7 +963,172 @@ impl ProxyHttp for Hub {
         bound_dial(&mut peer, service.dial_timeout);
         let read = if ctx.lane.streams() { service.stream_timeout } else { service.response_timeout };
         tune_upstream(&mut peer, read, ctx.lane, slot.target.tls);
+        // Keep plain H1 sockets on their owning reactor. All groups still
+        // share one bounded Pingora pool. Never mix worker IDs into client
+        // identity keys, mTLS material or multiplexed upstream connections.
+        #[cfg(target_os = "linux")]
+        if !service.proxy_protocol && service.upstream_tls.is_none() {
+            localize_pool(&mut peer, workers::group());
+        }
         Ok(Box::new(peer))
+    }
+
+    async fn send_proxy_error(&self, session: &mut Session, error: &Error, ctx: &mut Ctx) -> FailToProxy {
+        let code = proxy_error_status(error);
+        if code > 0 && session.as_downstream().response_written().is_some() {
+            return FailToProxy { error_code: code, can_reuse_downstream: false };
+        }
+        if code > 0 {
+            let page = ctx.effects.error_page.as_ref().and_then(|plan| {
+                status_matches(&plan.ranges, code).then(|| render_error(&plan.body, code))
+            });
+            let written = if let Some(page) = page {
+                answer(
+                    session,
+                    code,
+                    &[("content-type", "text/html; charset=utf-8"), ("cache-control", "no-store")],
+                    page.as_bytes(),
+                    &ctx.request_id,
+                )
+                .await
+            } else if let Some(hit) = ctx.effects.cache.as_ref().and_then(|plan| self.chain.cache.stale(&plan.key)) {
+                let mut reply = cached_reply(hit, shown_method(ctx), &ctx.request.headers);
+                reply.cache_key = ctx.effects.cache.as_ref().map(|plan| plan.key.clone());
+                let reply = self.with_cached_encoding(session, reply);
+                answer_reply(session, &reply, &ctx.request_id).await
+            } else {
+                match code {
+                    413 => answer_static(session, code, &[("cache-control", "no-store")], b"request body is too large", &ctx.request_id).await,
+                    502 => answer_static(session, code, &[("cache-control", "no-store"), ("retry-after", "1")], b"upstream error 502", &ctx.request_id).await,
+                    503 => answer_static(session, code, &[("cache-control", "no-store"), ("retry-after", "1")], b"upstream error 503", &ctx.request_id).await,
+                    504 => answer_static(session, code, &[("cache-control", "no-store"), ("retry-after", "1")], b"upstream error 504", &ctx.request_id).await,
+                    _ => {
+                        let text = format!("upstream error {code}");
+                        answer(session, code, &[("cache-control", "no-store")], text.as_bytes(), &ctx.request_id).await
+                    }
+                }
+            };
+            if let Err(err) = written {
+                tracing::debug!("error response was not written: {err}");
+            }
+        }
+        FailToProxy { error_code: code, can_reuse_downstream: false }
+    }
+}
+
+impl ProxyHttp for Hub {
+    type CTX = Ctx;
+
+    // Compression and caching are handled by Hub's own policy-aware filters.
+    // Do not construct a disabled Pingora compressor on every downstream request.
+    fn init_downstream_modules(&self, _modules: &mut pingora::modules::http::HttpModules) {}
+
+    fn allow_serial_h1(&self) -> bool {
+        true
+    }
+
+    // No downstream modules. The body filter meters and enforces the
+    // configured limit without rewriting bytes or changing framing.
+    fn allow_buffered_h1(&self) -> bool {
+        true
+    }
+
+    fn new_ctx(&self) -> Self::CTX {
+        let snapshot = self.snapshot.load();
+        let limit = pinghub_config::TrafficLimit::resolve(
+            snapshot.config.traffic_protection.in_flight_requests, snapshot.config.observe.max_in_flight,
+        );
+        Ctx {
+            permit: self.admission.try_acquire(limit),
+            started: Instant::now(),
+            client_ip: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            host: String::new(),
+            path: String::new(),
+            query: String::new(),
+            method: Cow::Borrowed(""),
+            scheme: Cow::Borrowed(""),
+            entry: shared_name(),
+            router: shared_name(),
+            service: shared_name(),
+            request: RequestMut {
+                generation: 0,
+                route: shared_name(),
+                method: Cow::Borrowed(""),
+                host: String::new(),
+                path: String::new(),
+                query: String::new(),
+                scheme: Cow::Borrowed(""),
+                client_ip: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+                headers: Vec::new(),
+            },
+            response_headers: Vec::new(),
+            hide_response: Vec::new(),
+            strip_request: Vec::new(),
+            effects: Effects::default(),
+            pass_host: true,
+            sticky_name: None,
+            sticky_token: None,
+            retries_left: 0,
+            retry_statuses: gateway_statuses(),
+            allow_any_method_retry: false,
+            tried: Vec::new(),
+            slot: None,
+            held_peer: None,
+            wants_gzip: false,
+            gzip: false,
+            encoding: None,
+            gzip_stream: None,
+            cache_key: None,
+            cache_ttl: 0,
+            cache_max: 0,
+            cache_entries: 0,
+            cache_status: 0,
+            cache_headers: Vec::new(),
+            cache_buf: Vec::new(),
+            cache_drop: false,
+            cache_lead: None,
+            error_body: Bytes::new(),
+            error_replace: false,
+            upstream_url: shared_name(),
+            bytes_in: 0,
+            bytes_out: 0,
+            protocol: RequestProtocol::default(),
+            body_limit: Some(32 * 1024 * 1024),
+            response_limit: 0,
+            response_seen: 0,
+            request_id: ReqId::default(),
+            trace_id: String::new(),
+            span_id: String::new(),
+            parent_span_id: String::new(),
+            trace_sampled: false,
+            websocket: false,
+            lane: Lane::Http,
+            conn_id: 0,
+            live: None,
+            #[cfg(target_os = "linux")]
+            turn: None,
+            #[cfg(target_os = "linux")]
+            interactive: false,
+            #[cfg(target_os = "linux")]
+            stream_started: false,
+            sized_in: false,
+            sized_out: false,
+            #[cfg(any(target_os = "linux", windows))]
+            coalescing: false,
+            headers_rewritten: false,
+            accept_encoding: String::new(),
+            listen_port: 0,
+            h3_port: 0,
+            applied: None,
+        }
+    }
+
+    fn request_filter(&self, session: &mut Session, ctx: &mut Self::CTX) -> impl std::future::Future<Output = Result<bool>> + Send {
+        Box::pin(self.filter_request(session, ctx))
+    }
+
+    fn upstream_peer(&self, session: &mut Session, ctx: &mut Self::CTX) -> impl std::future::Future<Output = Result<Box<HttpPeer>>> + Send {
+        Box::pin(self.select_peer(session, ctx))
     }
 
     fn fail_to_connect(
@@ -1003,6 +1187,29 @@ impl ProxyHttp for Hub {
         error
     }
 
+    // Opt in only when the full filter below would add exactly the seven
+    // identity fields. Any edits, client identity or tracing use that filter.
+    fn append_only_h1(
+        &self,
+        session: &Session,
+        ctx: &Self::CTX,
+    ) -> Result<Option<pingora::http::H1Forwarding>> {
+        let req = session.as_downstream().req_header();
+        if ctx.headers_rewritten
+            || !ctx.strip_request.is_empty()
+            || ctx.websocket
+            || !ctx.pass_host
+            || !ctx.span_id.is_empty()
+            || req.uri.path() != ctx.request.path
+            || req.uri.query().unwrap_or_default() != ctx.request.query
+            || session.as_downstream().digest().and_then(|d| d.ssl_digest.as_ref())
+                .is_some_and(|ssl| !ssl.cert_digest.is_empty())
+        {
+            return Ok(None);
+        }
+        forwarding_fields(ctx, &req.headers).map(Some)
+    }
+
     async fn upstream_request_filter(
         &self,
         session: &mut Session,
@@ -1035,7 +1242,6 @@ impl ProxyHttp for Hub {
         } else {
             drop_spoofed_request_headers(upstream);
         }
-        let _ = upstream.insert_header("x-request-id", ctx.request_id.as_str());
         if ctx.websocket {
             let upgrade = header_value(&ctx.request.headers, "upgrade").unwrap_or("websocket");
             let _ = upstream.insert_header("upgrade", upgrade);
@@ -1058,23 +1264,7 @@ impl ProxyHttp for Hub {
             }
         }
         }
-        let mut ip_buf = [0u8; 64];
-        let client = format_ip(ctx.client_ip, &mut ip_buf);
-        let _ = upstream.insert_header("x-forwarded-for", client);
-        let _ = upstream.insert_header("x-forwarded-proto", shown_scheme(ctx));
-        let _ = upstream.insert_header("x-forwarded-host", shown_host(ctx));
-        let _ = upstream.insert_header("x-real-ip", client);
-        let via = stamp_via(&upstream.headers);
-        upstream.remove_header("via");
-        let _ = upstream.insert_header("via", via.as_ref());
-        upstream.remove_header("forwarded");
-        let mut forwarded_buf = [0u8; 512];
-        if let Some(text) = write_forwarded(ctx.client_ip, shown_scheme(ctx), shown_host(ctx), &mut forwarded_buf) {
-            let _ = upstream.insert_header("forwarded", text);
-        } else {
-            let owned = forwarded_header(ctx.client_ip, shown_scheme(ctx), shown_host(ctx));
-            let _ = upstream.insert_header("forwarded", owned.as_str());
-        }
+        forwarding_fields(ctx, &upstream.headers)?.apply(upstream)?;
         if let Some(ssl) = session.as_downstream().digest().and_then(|item| item.ssl_digest.as_ref()) {
             if !ssl.cert_digest.is_empty() {
                 let mut hex = [0u8; 64];
@@ -1107,6 +1297,10 @@ impl ProxyHttp for Hub {
         ctx: &mut Self::CTX,
     ) -> Result<()> {
         let status = upstream.status.as_u16();
+        #[cfg(target_os = "linux")]
+        if status == 101 || status >= 200 {
+            ctx.turn.take();
+        }
         match upstream_status_action(status, can_retry_status(ctx), &ctx.retry_statuses) {
             StatusAction::Recover => {
                 if let Some(slot) = &ctx.slot {
@@ -1315,6 +1509,19 @@ impl ProxyHttp for Hub {
             }
         }
         let mime = media_type(kind);
+        #[cfg(target_os = "linux")]
+        {
+            let switched = ctx.websocket && status == 101;
+            let grpc = status == 200 && is_native_grpc(mime);
+            ctx.interactive = switched || grpc
+                || (status == 200 && mime.eq_ignore_ascii_case("text/event-stream"));
+            // An accepted upgrade and a native H2 response own their task
+            // until close. A reusable H1 response must not acquire this hint.
+            if self.fairness.is_some() && ctx.interactive {
+                let dedicated = switched || (grpc && ctx.protocol.http == Some(HttpVersion::Http2));
+                ready::mark(if dedicated { ready::Kind::Accepted } else { ready::Kind::Other });
+            }
+        }
         if is_native_grpc(mime) {
             ctx.protocol.grpc = Some(grpc_outcome(&upstream.headers));
         }
@@ -1358,41 +1565,46 @@ impl ProxyHttp for Hub {
                 }
             }
         }
-        let accepts = accepted_encoding(ctx);
-        let encoding = chosen_encoding(&accepts);
-        if let Some(encoding) = encoding {
-            if !ctx.error_replace && ctx.wants_gzip && !already && compressible(mime, ctx.lane, length) {
+        if ctx.wants_gzip && !ctx.error_replace && !already && compressible(mime, ctx.lane, length) {
+            if let Some(encoding) = chosen_encoding(accepted_encoding(ctx)) {
                 ctx.encoding = Some(encoding);
-            ctx.gzip = true;
+                ctx.gzip = true;
                 ctx.bytes_out = 0;
                 ctx.sized_out = false;
-            upstream.remove_header("content-length");
+                upstream.remove_header("content-length");
                 let _ = upstream.insert_header("content-encoding", encoding_name(encoding));
                 weaken_response_etag(upstream);
-            let _ = upstream.insert_header("vary", "accept-encoding");
-        }
-        }
-        let _ = upstream.insert_header("x-request-id", ctx.request_id.as_str());
-        if ctx.h3_port != 0 {
-            let mut buf = [0u8; 32];
-            if let Some(value) = write_alt_svc(ctx.h3_port, &mut buf) {
-                let _ = upstream.insert_header("alt-svc", value);
+                let _ = upstream.insert_header("vary", "accept-encoding");
             }
         }
-        if let Some(slot) = &ctx.slot {
-            if let Some(location) = upstream.headers.get("location").and_then(|value| value.to_str().ok()) {
+        if let Ok(value) = http::HeaderValue::from_str(ctx.request_id.as_str()) {
+            upstream.insert_static(const { pingora::http::StaticName::new("x-request-id") }, value)?;
+        }
+        if ctx.h3_port != 0 {
+            if let Some(value) = alt_svc_value(ctx.h3_port) {
+                let _ = upstream.insert_static(const { pingora::http::StaticName::new("alt-svc") }, value);
+            }
+        }
+        // Examine the final field names, including middleware and cached
+        // replacements. Never infer that the incoming scan is still current.
+        let ordinary = ordinary_response_fields(&upstream.headers);
+        if let Some(slot) = ctx.slot.as_ref().filter(|_| !ordinary) {
+            if let Some(location) = upstream.headers.get(http::header::LOCATION).and_then(|value| value.to_str().ok()) {
                 if let Some(rewritten) = rewrite_location(location, &slot.target.host, slot.target.port, shown_scheme(ctx), shown_host(ctx)) {
                     let _ = upstream.insert_header("location", rewritten);
                 }
             }
             rewrite_cookie_domains(upstream, &slot.target.host, shown_host(ctx), shown_scheme(ctx).eq_ignore_ascii_case("https"));
         }
-        strip_response_hops(upstream);
-        hide_origin_identity(upstream);
+        if ordinary {
+            stamp_server(upstream);
+        } else {
+            strip_response_hops(upstream);
+            hide_origin_identity(upstream);
+        }
         add_hsts(upstream, shown_scheme(ctx), shown_host(ctx));
-        let via = stamp_via(&upstream.headers);
-        upstream.remove_header("via");
-        let _ = upstream.insert_header("via", via.as_ref());
+        let via = if ordinary { http::HeaderValue::from_static("1.1 pinghub") } else { stamp_via(&upstream.headers) };
+        upstream.insert_static(const { pingora::http::StaticName::new("via") }, via)?;
         Ok(())
     }
 
@@ -1507,19 +1719,37 @@ impl ProxyHttp for Hub {
         // Pingora filters a batch before writing it. Only coalesce a complete
         // small reply when its header is still in that same batch. Never wait
         // for another upstream read or hold back a streaming response.
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         if _end_of_stream && ctx.lane == Lane::Http && !ctx.websocket
-            && ctx.sized_out && (1..=1024).contains(&ctx.bytes_out)
+            && ctx.sized_out && (1..=65536).contains(&ctx.bytes_out)
             && body.as_ref().is_some_and(|b| b.len() as u64 == ctx.bytes_out)
             && _session.as_downstream().response_written().is_none()
             && _session.as_downstream_mut().is_body_done()
         {
-            ctx.corked = front::set_cork(_session, true);
+            if let Some(plain) = front::plain_stream(_session) {
+                plain.arm(true);
+                ctx.coalescing = true;
+            }
+        }
+        #[cfg(target_os = "linux")]
+        if ctx.interactive && !ctx.stream_started && !_end_of_stream
+            && body.as_ref().is_some_and(|b| !b.is_empty())
+        {
+            ready::stream_data();
         }
         if let Some((meter, chunk)) = ctx.live.as_ref()
             .and_then(|live| live.meter.as_ref()).zip(body.as_ref())
         {
             meter.add_outbound(chunk.len() as u64);
+            #[cfg(target_os = "linux")]
+            if ctx.interactive && !chunk.is_empty() {
+                if ctx.stream_started {
+                    if let Some(fairness) = &self.fairness {
+                        fairness.progress(Instant::now());
+                    }
+                }
+                ctx.stream_started = true;
+            }
         }
         Ok(None)
     }
@@ -1537,9 +1767,11 @@ impl ProxyHttp for Hub {
     }
 
     async fn logging(&self, session: &mut Session, error: Option<&Error>, ctx: &mut Self::CTX) {
-        #[cfg(target_os = "linux")]
-        if ctx.corked && !front::set_cork(session, false) {
-            session.as_downstream_mut().set_keepalive(None);
+        #[cfg(any(target_os = "linux", windows))]
+        if ctx.coalescing {
+            if let Some(plain) = front::plain_stream(session) {
+                plain.arm(false);
+            }
         }
         self.end_cache_lead(ctx);
         if let Some(mut live) = ctx.live.take() {
@@ -1614,49 +1846,16 @@ impl ProxyHttp for Hub {
             bytes_in: ctx.bytes_in,
             bytes_out: ctx.bytes_out,
         });
+        } else {
+            return_route_text(
+                std::mem::take(&mut ctx.request.host),
+                std::mem::take(&mut ctx.request.path),
+            );
         }
     }
 
-    async fn fail_to_proxy(&self, session: &mut Session, error: &Error, ctx: &mut Self::CTX) -> FailToProxy {
-        let code = proxy_error_status(error);
-        if code > 0 && session.as_downstream().response_written().is_some() {
-            return FailToProxy { error_code: code, can_reuse_downstream: false };
-        }
-        if code > 0 {
-            let page = ctx.effects.error_page.as_ref().and_then(|plan| {
-                status_matches(&plan.ranges, code).then(|| render_error(&plan.body, code))
-            });
-            let written = if let Some(page) = page {
-                answer(
-                    session,
-                    code,
-                    &[("content-type", "text/html; charset=utf-8"), ("cache-control", "no-store")],
-                    page.as_bytes(),
-                    &ctx.request_id,
-                )
-                .await
-            } else if let Some(hit) = ctx.effects.cache.as_ref().and_then(|plan| self.chain.cache.stale(&plan.key)) {
-                let mut reply = cached_reply(hit, shown_method(ctx), &ctx.request.headers);
-                reply.cache_key = ctx.effects.cache.as_ref().map(|plan| plan.key.clone());
-                let reply = self.with_cached_encoding(session, reply);
-                answer_reply(session, &reply, &ctx.request_id).await
-            } else {
-                match code {
-                    413 => answer_static(session, code, &[("cache-control", "no-store")], b"request body is too large", &ctx.request_id).await,
-                    502 => answer_static(session, code, &[("cache-control", "no-store"), ("retry-after", "1")], b"upstream error 502", &ctx.request_id).await,
-                    503 => answer_static(session, code, &[("cache-control", "no-store"), ("retry-after", "1")], b"upstream error 503", &ctx.request_id).await,
-                    504 => answer_static(session, code, &[("cache-control", "no-store"), ("retry-after", "1")], b"upstream error 504", &ctx.request_id).await,
-                    _ => {
-                        let text = format!("upstream error {code}");
-                        answer(session, code, &[("cache-control", "no-store")], text.as_bytes(), &ctx.request_id).await
-                    }
-                }
-            };
-            if let Err(err) = written {
-                tracing::debug!("error response was not written: {err}");
-            }
-        }
-        FailToProxy { error_code: code, can_reuse_downstream: false }
+    fn fail_to_proxy(&self, session: &mut Session, error: &Error, ctx: &mut Self::CTX) -> impl std::future::Future<Output = FailToProxy> + Send {
+        Box::pin(self.send_proxy_error(session, error, ctx))
     }
 }
 
@@ -1853,7 +2052,9 @@ impl std::io::Write for GzipSink {
 
 enum Encoder {
     Gzip(GzEncoder<GzipSink>),
-    Brotli(brotli::CompressorWriter<GzipSink>),
+    // The Brotli writer alone is over 5 KiB on x86-64. Keep that storage
+    // out of every request until Brotli is actually selected.
+    Brotli(Box<brotli::CompressorWriter<GzipSink>>),
     Zstd(zstd::stream::write::Encoder<'static, GzipSink>),
 }
 
@@ -1881,7 +2082,8 @@ impl StreamingGzip {
     }
 
     fn brotli() -> Self {
-        Self { encoder: Some(Encoder::Brotli(brotli::CompressorWriter::new(prepared_sink(), 4096, 4, 18))) }
+        let writer = brotli::CompressorWriter::new(prepared_sink(), 4096, 4, 18);
+        Self { encoder: Some(Encoder::Brotli(Box::new(writer))) }
     }
 
     fn zstd() -> Self {
@@ -2178,6 +2380,12 @@ async fn answer_with(session: &mut Session, status: u16, headers: &[(&str, &str)
 }
 
 async fn answer_bytes(session: &mut Session, status: u16, headers: &[(&str, &str)], body: Bytes, request_id: &str) -> Result<()> {
+    // The normal forwarding path never synthesizes a response. Keep the
+    // header and body write state out of every pending request filter.
+    Box::pin(send_answer(session, status, headers, body, request_id)).await
+}
+
+async fn send_answer(session: &mut Session, status: u16, headers: &[(&str, &str)], body: Bytes, request_id: &str) -> Result<()> {
     let mut response = pingora::http::ResponseHeader::build(status, Some(headers.len() + 3))?;
     let _ = response.insert_header("content-length", body.len().to_string());
     let _ = response.insert_header("server", "pinghub");
@@ -2416,9 +2624,72 @@ fn write_port(port: u16, buf: &mut [u8]) -> Option<usize> {
     Some(digits.len())
 }
 
-fn write_forwarded<'a>(ip: IpAddr, proto: &str, host: &str, buf: &'a mut [u8]) -> Option<&'a str> {
+// The four fields have the same lifetime. Share one immutable payload
+// across them, but validate each value before replacing any inbound field.
+// Shared by the mutable filter and the append-only HTTP/1 writer.
+fn forwarding_fields(ctx: &Ctx, headers: &http::HeaderMap) -> Result<pingora::http::H1Forwarding> {
     let mut ip_buf = [0u8; 64];
-    let rendered = format_ip(ip, &mut ip_buf);
+    let client = format_ip(ctx.client_ip, &mut ip_buf);
+    let scheme = shown_scheme(ctx);
+    let host = shown_host(ctx);
+    let mut forwarded_buf = [0u8; 512];
+    let long;
+    let forwarded = match write_forwarded(client, scheme, host, &mut forwarded_buf) {
+        Some(value) => value,
+        None => {
+            long = forwarded_header(ctx.client_ip, scheme, host);
+            &long
+        }
+    };
+    let [id, address, public_host, forwarded] =
+        identity_headers(ctx.request_id.as_str(), client, host, forwarded)?;
+    let proto = match scheme {
+        "http" => http::HeaderValue::from_static("http"),
+        "https" => http::HeaderValue::from_static("https"),
+        other => http::HeaderValue::from_str(other)
+            .map_err(|_| Error::explain(ErrorType::HTTPStatus(400), "invalid forwarding scheme"))?,
+    };
+    let via = stamp_via(headers);
+    Ok(pingora::http::H1Forwarding {
+        id,
+        client: address.clone(),
+        real_ip: address,
+        proto,
+        host: public_host,
+        via,
+        forwarded,
+    })
+}
+
+fn identity_headers(id: &str, ip: &str, host: &str, forwarded: &str) -> Result<[http::HeaderValue; 4]> {
+    let mut buf = Vec::with_capacity(id.len() + ip.len() + host.len() + forwarded.len());
+    for part in [id, ip, host, forwarded] {
+        buf.extend_from_slice(part.as_bytes());
+    }
+    let mut data = Bytes::from(buf);
+    let field = |bytes| http::HeaderValue::from_maybe_shared(bytes)
+        .map_err(|_| Error::explain(ErrorType::HTTPStatus(400), "invalid forwarding header"));
+    Ok([
+        field(data.split_to(id.len()))?,
+        field(data.split_to(ip.len()))?,
+        field(data.split_to(host.len()))?,
+        field(data)?,
+    ])
+}
+
+#[test]
+fn identity_fields_keep_exact_boundaries_and_reject_invalid_input() {
+    for host in ["", "site.test", "[::1]:8443", &"a".repeat(750)] {
+        let ip = "2001:db8::1";
+        let forwarded = forwarded_header(ip.parse().unwrap(), "https", host);
+        let values = identity_headers("r1", ip, host, &forwarded).unwrap();
+        assert_eq!(values.map(|v| v.to_str().unwrap().to_owned()), ["r1", ip, host, &forwarded]);
+    }
+    assert!(identity_headers("r1", "::1", "a\r\nb", "for=test").is_err());
+    assert!(identity_headers("r1", "::1", "example.org", "bad\0value").is_err());
+}
+
+fn write_forwarded<'a>(rendered: &str, proto: &str, host: &str, buf: &'a mut [u8]) -> Option<&'a str> {
     if rendered.is_empty() {
         return None;
     }
@@ -2427,7 +2698,7 @@ fn write_forwarded<'a>(ip: IpAddr, proto: &str, host: &str, buf: &'a mut [u8]) -
     if !put_bytes(buf, &mut len, b"for=") {
         return None;
     }
-    if matches!(ip, IpAddr::V6(_)) {
+    if rendered.contains(':') {
         if !put_bytes(buf, &mut len, b"\"[") || !put_bytes(buf, &mut len, rendered.as_bytes()) || !put_bytes(buf, &mut len, b"]\"") {
             return None;
         }
@@ -2650,35 +2921,35 @@ fn scan_request<'a>(header: &'a pingora::http::RequestHeader, byte_limit: usize)
     for (name, value) in header.headers.iter() {
         scan.count += 1;
         scan.bytes = scan.bytes.saturating_add(name.as_str().len() + value.len());
-        let name = name.as_str();
-        if name.eq_ignore_ascii_case("content-length") {
-            scan.lengths = scan.lengths.saturating_add(1);
-            if scan.lengths == 1 {
-                scan.length = value.to_str().ok().and_then(|text| text.parse().ok());
+        // HeaderMap already normalized field names. Only inspect text for
+        // fields we consume. Every field counts toward both limits above.
+        match name.as_str() {
+            "content-length" => {
+                scan.lengths = scan.lengths.saturating_add(1);
+                if scan.lengths == 1 {
+                    scan.length = value.to_str().ok().and_then(|text| text.parse().ok());
+                }
             }
-        } else if name.eq_ignore_ascii_case("transfer-encoding") {
-            scan.transfer = true;
-        } else if let Ok(text) = value.to_str() {
-            if scan.host.is_none() && name.eq_ignore_ascii_case("host") {
-                scan.host = Some(text);
-            } else if !saw_upgrade && name.eq_ignore_ascii_case("upgrade") {
-                saw_upgrade = true;
-                scan.websocket = text.eq_ignore_ascii_case("websocket");
-            } else if scan.request_id.is_none() && name.eq_ignore_ascii_case("x-request-id") {
-                scan.request_id = Some(text);
-            } else if scan.traceparent.is_none() && name.eq_ignore_ascii_case("traceparent") {
-                scan.traceparent = Some(text);
-            } else if scan.forwarded_for.is_none() && name.eq_ignore_ascii_case("x-forwarded-for") {
-                scan.forwarded_for = Some(text);
-            } else if scan.content_type.is_none() && name.eq_ignore_ascii_case("content-type") {
-                scan.content_type = Some(text);
-            } else if scan.accept.is_none() && name.eq_ignore_ascii_case("accept") {
-                scan.accept = Some(text);
-            } else if name.eq_ignore_ascii_case("last-event-id") {
-                scan.last_event = true;
-            } else if name.eq_ignore_ascii_case("via") {
-                scan.via += text.split(',').filter(|part| !part.trim().is_empty()).count();
+            "transfer-encoding" => scan.transfer = true,
+            "host" if scan.host.is_none() => scan.host = value.to_str().ok(),
+            "upgrade" if !saw_upgrade => {
+                if let Ok(text) = value.to_str() {
+                    saw_upgrade = true;
+                    scan.websocket = text.eq_ignore_ascii_case("websocket");
+                }
             }
+            "x-request-id" if scan.request_id.is_none() => scan.request_id = value.to_str().ok(),
+            "traceparent" if scan.traceparent.is_none() => scan.traceparent = value.to_str().ok(),
+            "x-forwarded-for" if scan.forwarded_for.is_none() => scan.forwarded_for = value.to_str().ok(),
+            "content-type" if scan.content_type.is_none() => scan.content_type = value.to_str().ok(),
+            "accept" if scan.accept.is_none() => scan.accept = value.to_str().ok(),
+            "last-event-id" => scan.last_event |= value.to_str().is_ok(),
+            "via" => {
+                if let Ok(text) = value.to_str() {
+                    scan.via += text.split(',').filter(|part| !part.trim().is_empty()).count();
+                }
+            }
+            _ => {}
         }
         if scan.bytes > byte_limit || scan.count > HEADER_COUNT {
             break;
@@ -2723,16 +2994,33 @@ fn header_block_len(header: &pingora::http::RequestHeader, limit: usize) -> usiz
     header_block(header, limit).0
 }
 
-fn h3_port(entries: &std::collections::HashMap<String, pinghub_config::CompiledEntry>, entry: &str, port: u16, scheme: &str) -> Option<u16> {
-    if scheme != "https" || port == 0 {
+fn h3_port(entry: Option<&CompiledEntry>, port: u16) -> Option<u16> {
+    let entry = entry?;
+    (entry.tls && entry.client_ca_pem.is_empty() && port != 0 && entry.listen.port() == port)
+        .then_some(port)
+}
+
+fn alt_svc_value(port: u16) -> Option<http::HeaderValue> {
+    // Only the validated listener port varies. Cache at most one uncommon
+    // port per worker. Eligibility is checked anew on every request.
+    if port == 0 {
         return None;
     }
-    let found = if entry.is_empty() {
-        entries.values().find(|item| item.listen.port() == port)
-        } else {
-        entries.get(entry).filter(|item| item.listen.port() == port)
-    }?;
-    found.client_ca_pem.is_empty().then_some(port)
+    if port == 443 {
+        return Some(http::HeaderValue::from_static(r#"h3=":443"; ma=2592000"#));
+    }
+    thread_local! {
+        static LAST: std::cell::RefCell<Option<(u16, http::HeaderValue)>> = const { std::cell::RefCell::new(None) };
+    }
+    LAST.with(|last| {
+        if let Some((_, field)) = last.borrow().as_ref().filter(|(p, _)| *p == port) {
+            return Some(field.clone());
+        }
+        let mut buf = [0u8; 32];
+        let value = http::HeaderValue::from_str(write_alt_svc(port, &mut buf)?).ok()?;
+        *last.borrow_mut() = Some((port, value.clone()));
+        Some(value)
+    })
 }
 
 fn write_alt_svc(port: u16, buf: &mut [u8]) -> Option<&str> {
@@ -2921,20 +3209,20 @@ fn scan_response(header: &pingora::http::ResponseHeader, byte_limit: usize) -> R
         scan.count += 1;
         scan.bytes = scan.bytes.saturating_add(name.as_str().len() + value.len());
         let name = name.as_str();
-        if name.eq_ignore_ascii_case("content-length") {
+        if name == "content-length" {
             scan.lengths = scan.lengths.saturating_add(1);
             if scan.lengths == 1 {
                 scan.length = value.to_str().ok().and_then(|text| text.parse().ok());
             } else {
                 scan.length = None;
             }
-        } else if name.eq_ignore_ascii_case("transfer-encoding") {
+        } else if name == "transfer-encoding" {
             scan.transfer = true;
-        } else if name.eq_ignore_ascii_case("content-encoding") {
+        } else if name == "content-encoding" {
             scan.encoding = true;
-        } else if name.eq_ignore_ascii_case("set-cookie") {
+        } else if name == "set-cookie" {
             scan.set_cookie = true;
-        } else if scan.content_type_state == 0 && name.eq_ignore_ascii_case("content-type") {
+        } else if scan.content_type_state == 0 && name == "content-type" {
             if let Ok(text) = value.to_str() {
                 if text.len() <= scan.content_type.len() {
                     scan.content_type[..text.len()].copy_from_slice(text.as_bytes());
@@ -2968,6 +3256,14 @@ fn bound_downstream(session: &mut Session, streaming: bool) {
 fn bound_dial(peer: &mut HttpPeer, dial: Duration) {
     peer.options.connection_timeout = Some(dial);
     peer.options.total_connection_timeout = Some(dial);
+}
+
+#[cfg(target_os = "linux")]
+fn localize_pool(peer: &mut HttpPeer, group: u64) {
+    // Groups 1..=32 cannot overlap the PROXY client groups below.
+    if peer.group_key == 0 && !peer.is_tls() && peer.options.alpn == ALPN::H1 {
+        peer.group_key = group;
+    }
 }
 
 fn tune_upstream(peer: &mut HttpPeer, read: Duration, lane: Lane, tls: bool) {
@@ -3134,9 +3430,14 @@ fn client_cert_header(name: &str) -> bool {
 }
 
 fn drop_spoofed_request_headers(upstream: &mut pingora::http::RequestHeader) {
-    upstream.remove_header("expect");
-    upstream.remove_header("x-client-cert-sha256");
-    upstream.remove_header("x-client-cert-subject");
+    const UNTRUSTED: [&str; 3] = ["expect", "x-client-cert-sha256", "x-client-cert-subject"];
+    // HeaderMap keys are canonical lower case. Skip negative lookups in
+    // both maps when none of the fields are present.
+    if upstream.headers.keys().any(|name| UNTRUSTED.contains(&name.as_str())) {
+        for name in UNTRUSTED {
+            upstream.remove_header(name);
+        }
+    }
 }
 
 fn scrub_forwarded_request(upstream: &mut pingora::http::RequestHeader, websocket: bool) {
@@ -3252,7 +3553,7 @@ fn sticky_cookie<'a>(buf: &'a mut [u8], name: &str, token: &str) -> Cow<'a, str>
     Cow::Borrowed(std::str::from_utf8(&buf[..len]).unwrap_or(""))
 }
 
-fn stamp_via(headers: &http::HeaderMap) -> std::borrow::Cow<'static, str> {
+fn stamp_via(headers: &http::HeaderMap) -> http::HeaderValue {
     let mut combined = String::new();
     for value in headers.get_all("via") {
         let Ok(text) = value.to_str() else { continue };
@@ -3268,10 +3569,10 @@ fn stamp_via(headers: &http::HeaderMap) -> std::borrow::Cow<'static, str> {
         }
     }
     if combined.is_empty() {
-        std::borrow::Cow::Borrowed("1.1 pinghub")
+        http::HeaderValue::from_static("1.1 pinghub")
     } else {
         combined.push_str(", 1.1 pinghub");
-        std::borrow::Cow::Owned(combined)
+        http::HeaderValue::try_from(combined).unwrap_or_else(|_| http::HeaderValue::from_static("1.1 pinghub"))
     }
 }
 
@@ -3394,10 +3695,10 @@ fn add_hsts(header: &mut pingora::http::ResponseHeader, scheme: &str, host: &str
     if !scheme.eq_ignore_ascii_case("https") || !public_https_host(host) {
         return;
     }
-    if header.headers.get("strict-transport-security").is_some() {
+    if header.headers.contains_key(http::header::STRICT_TRANSPORT_SECURITY) {
         return;
     }
-    let _ = header.insert_header("strict-transport-security", "max-age=15552000");
+    let _ = header.insert_static(const { pingora::http::StaticName::new("strict-transport-security") }, http::HeaderValue::from_static("max-age=15552000"));
 }
 
 fn public_https_host(host: &str) -> bool {
@@ -3411,23 +3712,42 @@ fn public_https_host(host: &str) -> bool {
         && !host.ends_with(".internal")
 }
 
+const ORIGIN_IDENTITY: [&str; 3] = ["x-powered-by", "x-aspnet-version", "x-aspnetmvc-version"];
+const RESPONSE_HOPS: [&str; 5] = ["keep-alive", "proxy-connection", "te", "proxy-authenticate", "proxy-authorization"];
+
+fn ordinary_response_fields(headers: &http::HeaderMap) -> bool {
+    // Connection can nominate arbitrary fields, even fields added locally.
+    headers.keys().all(|key| {
+        let name = key.as_str();
+        !matches!(name, "connection" | "location" | "set-cookie" | "via")
+            && !RESPONSE_HOPS.contains(&name)
+            && !ORIGIN_IDENTITY.contains(&name)
+    })
+}
+
 fn hide_origin_identity(header: &mut pingora::http::ResponseHeader) {
-    header.remove_header("server");
-    header.remove_header("x-powered-by");
-    header.remove_header("x-aspnet-version");
-    header.remove_header("x-aspnetmvc-version");
-    let _ = header.insert_header("server", "pinghub");
+    for name in ORIGIN_IDENTITY {
+        header.remove_header(name);
+    }
+    stamp_server(header);
+}
+
+fn stamp_server(header: &mut pingora::http::ResponseHeader) {
+    let _ = header.insert_static(const { pingora::http::StaticName::new("server") }, http::HeaderValue::from_static("pinghub"));
 }
 
 fn strip_response_hops(header: &mut pingora::http::ResponseHeader) {
     if header.status.as_u16() == 101 {
         return;
     }
-    header.remove_header("keep-alive");
-    header.remove_header("proxy-connection");
-    header.remove_header("te");
-    header.remove_header("proxy-authenticate");
-    header.remove_header("proxy-authorization");
+    if header.headers.keys().any(|name| RESPONSE_HOPS.contains(&name.as_str())) {
+        for name in RESPONSE_HOPS {
+            header.remove_header(name);
+        }
+    }
+    if !header.headers.contains_key(http::header::CONNECTION) {
+        return;
+    }
     let mut stack = [[0u8; 64]; 4];
     let mut lens = [0u8; 4];
     let mut used = 0usize;
@@ -3500,23 +3820,27 @@ fn cookie_value(headers: &[(String, String)], name: &str) -> Option<String> {
 
 #[cfg(test)]
 mod header_tests {
-    use super::{adopt_rewritten, bound_dial, bound_downstream, classify_lane, clear_response_headers, find_entry, forwarded_target, h3_port, hex_encode, keep_for_upstream, named_header_pairs, new_request_id, remember_cache_chunk, resolve_client_ip, shared_bytes, sticky_cookie, tune_upstream, write_alt_svc, write_rate_headers, SharedBody};
+    use super::{adopt_rewritten, bound_dial, bound_downstream, classify_lane, clear_response_headers, find_entry, forwarded_target, h3_port, alt_svc_value, hex_encode, keep_for_upstream, named_header_pairs, new_request_id, remember_cache_chunk, resolve_client_ip, shared_bytes, sticky_cookie, tune_upstream, write_alt_svc, write_rate_headers, SharedBody};
 
     #[test]
     fn https_without_a_client_certificate_offers_http3() {
-        let mut entries = std::collections::HashMap::new();
-        entries.insert("web".into(), entry("web", 443, ""));
-        entries.insert("locked".into(), entry("locked", 8443, "ca"));
-        assert_eq!(h3_port(&entries, "web", 443, "https"), Some(443));
-        assert_eq!(h3_port(&entries, "locked", 8443, "https"), None);
-        assert_eq!(h3_port(&entries, "", 443, "https"), Some(443));
-        assert_eq!(h3_port(&entries, "", 8443, "https"), None);
-        assert_eq!(h3_port(&entries, "web", 443, "http"), None);
+        let mut web = entry("web", 443, "");
+        let locked = entry("locked", 8443, "ca");
+        assert_eq!(h3_port(Some(&web), 443), Some(443));
+        assert_eq!(h3_port(Some(&locked), 8443), None);
+        assert_eq!(h3_port(Some(&web), 8443), None);
+        assert_eq!(h3_port(None, 443), None);
+        assert_eq!(h3_port(Some(&web), 0), None);
+        web.tls = false;
+        assert_eq!(h3_port(Some(&web), 443), None);
+        assert!(alt_svc_value(0).is_none());
+        for port in [443, 8443, 8443, 65535, 443, 8443] {
+            assert_eq!(alt_svc_value(port).unwrap(), format!(r#"h3=":{port}"; ma=2592000"#));
+        }
         let mut buf = [0u8; 32];
         assert_eq!(write_alt_svc(443, &mut buf), Some("h3=\":443\"; ma=2592000"));
         assert_eq!(write_alt_svc(65535, &mut buf), Some("h3=\":65535\"; ma=2592000"));
         assert!(write_alt_svc(443, &mut [0u8; 8]).is_none());
-        assert_eq!(h3_port(&entries, "web", 0, "https"), None);
     }
 
     fn entry(name: &str, port: u16, ca: &str) -> pinghub_config::CompiledEntry {
@@ -3781,6 +4105,19 @@ mod header_tests {
     }
 
     #[test]
+    fn route_text_keeps_only_two_small_empty_allocations() {
+        let (a, b) = super::route_text("previous.example", "/private");
+        super::return_route_text(a, b);
+        let (a, b) = super::route_text("", "/a");
+        assert!(a.is_empty());
+        assert_eq!(b, "/a");
+        super::return_route_text(a, "x".repeat(257));
+        assert_eq!(super::ROUTE_TEXT.take().1.capacity(), 0);
+        let (a, b) = super::route_text("other.test", "/b");
+        assert_eq!((a.as_str(), b.as_str()), ("other.test", "/b"));
+    }
+
+    #[test]
     fn an_upstream_connection_is_reused_and_does_not_wait_forever() {
         let mut peer = HttpPeer::new("127.0.0.1:9", false, String::new());
         tune_upstream(&mut peer, Duration::from_secs(1), Lane::Http, false);
@@ -3939,6 +4276,50 @@ mod header_tests {
     }
 
     #[test]
+    fn idle_request_context_stays_compact() {
+        let bytes = std::mem::size_of::<super::Ctx>();
+        assert!(bytes <= 2048, "request context grew to {bytes} bytes");
+    }
+
+    #[test]
+    fn ordinary_response_checks_final_names_before_skipping_rewrites() {
+        let mut h = pingora::http::ResponseHeader::build(200, None).unwrap();
+        h.insert_header("Server", "untrusted").unwrap();
+        h.insert_header("Content-Type", "text/plain").unwrap();
+        assert!(super::ordinary_response_fields(&h.headers));
+        super::stamp_server(&mut h);
+        assert_eq!(h.headers["server"], "pinghub");
+        for name in super::RESPONSE_HOPS.into_iter().chain(super::ORIGIN_IDENTITY)
+            .chain(["Connection", "Via", "Location", "Set-Cookie"]) {
+            h.append_header(name, "one").unwrap();
+            h.append_header(name, "two").unwrap();
+            assert!(!super::ordinary_response_fields(&h.headers), "{name}");
+            h.remove_header(name);
+        }
+        h.insert_header("connection", "x-added").unwrap();
+        h.insert_header("x-added", "secret").unwrap();
+        assert!(!super::ordinary_response_fields(&h.headers));
+        super::strip_response_hops(&mut h);
+        assert!(!h.headers.contains_key("x-added"));
+    }
+
+    #[test]
+    fn replacing_identity_and_via_collapses_all_prior_values() {
+        let mut h = pingora::http::ResponseHeader::build(200, None).unwrap();
+        for value in ["first", "second"] {
+            h.append_header("Server", value).unwrap();
+            h.append_header("Via", value).unwrap();
+        }
+        super::hide_origin_identity(&mut h);
+        let via = super::stamp_via(&h.headers);
+        h.insert_header("via", via).unwrap();
+        for (name, expected) in [("server", "pinghub"), ("via", "first, second, 1.1 pinghub")] {
+            assert_eq!(h.headers.get_all(name).iter().count(), 1);
+            assert_eq!(h.headers[name], expected);
+        }
+    }
+
+    #[test]
     fn a_forwarded_header_names_the_client_without_taking_the_clients_word() {
         let v4 = std::net::IpAddr::V4(std::net::Ipv4Addr::new(203, 0, 113, 9));
         assert_eq!(
@@ -3946,10 +4327,11 @@ mod header_tests {
             "for=203.0.113.9;proto=https;host=\"app.test\""
         );
         let mut buf = [0u8; 512];
-        assert_eq!(super::write_forwarded(v4, "HTTPS", "app.test", &mut buf), Some("for=203.0.113.9;proto=https;host=\"app.test\""));
-        assert!(super::write_forwarded(v4, "HTTPS", "app.test", &mut [0u8; 8]).is_none());
+        assert_eq!(super::write_forwarded("203.0.113.9", "HTTPS", "app.test", &mut buf), Some("for=203.0.113.9;proto=https;host=\"app.test\""));
+        assert!(super::write_forwarded("203.0.113.9", "HTTPS", "app.test", &mut [0u8; 8]).is_none());
         let v6 = std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST);
         let quoted = super::forwarded_header(v6, "http", "a\"b");
+        assert_eq!(super::write_forwarded("::1", "http", "a\"b", &mut buf), Some(quoted.as_str()));
         assert!(quoted.contains("for=\"[::1]\""));
         assert!(quoted.contains("host=\"a\\\"b\""));
         assert!(!quoted.contains('\n'));
@@ -4090,6 +4472,25 @@ mod header_tests {
         assert!(!scan.smuggled());
         assert_eq!(scan.via, 2);
         assert_eq!(super::lane_from_parts(false, "", scan.accept.unwrap_or(""), false), super::Lane::Sse);
+    }
+
+    #[test]
+    fn shop_browser_fields_keep_framing_limits_and_the_first_valid_value() {
+        let mut req = pingora::http::RequestHeader::build("GET", b"/api/v2/orders", None).unwrap();
+        let opaque = http::HeaderValue::from_bytes(&[0x80]).unwrap();
+        req.append_header("X-Request-ID", opaque.clone()).unwrap();
+        req.append_header("X-Request-ID", "first").unwrap();
+        req.append_header("X-Request-ID", "second").unwrap();
+        req.append_header("Cookie", opaque).unwrap();
+        req.append_header("Content-Length", "12").unwrap();
+        req.append_header("Transfer-Encoding", "chunked").unwrap();
+        let scan = super::scan_request(&req, 4096);
+        assert_eq!(scan.count, 6);
+        assert_eq!(scan.request_id, Some("first"));
+        assert!(scan.smuggled());
+        let wire_size: usize = req.headers.iter().map(|(k, v)| k.as_str().len() + v.len()).sum();
+        assert_eq!(scan.bytes, wire_size);
+        assert!(super::scan_request(&req, wire_size - 1).bytes > wire_size - 1);
     }
 
     #[test]
@@ -4249,7 +4650,7 @@ mod header_tests {
         assert!(super::hop_by_hop("Keep-Alive"));
         assert!(!super::hop_by_hop("X-Request-Id"));
         let fresh = super::stamp_via(&http::HeaderMap::new());
-        assert!(matches!(fresh, std::borrow::Cow::Borrowed("1.1 pinghub")));
+        assert_eq!(fresh, "1.1 pinghub");
         let mut prior = http::HeaderMap::new();
         prior.append("via", "1.1 edge".parse().unwrap());
         assert_eq!(super::stamp_via(&prior), "1.1 edge, 1.1 pinghub");

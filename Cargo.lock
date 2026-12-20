@@ -2875,7 +2875,10 @@ dependencies = [
  "h3",
  "h3-quinn",
  "http",
+ "httparse",
  "ipnet",
+ "nix",
+ "pin-project-lite",
  "pinghub-acme",
  "pinghub-config",
  "pinghub-match",
@@ -3004,8 +3007,6 @@ dependencies = [
 [[package]]
 name = "pingora-core"
 version = "0.9.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a535f47f65fdcb003f9e1df04cd18e614c128dfe9388acce3f211ae38ac14d68"
 dependencies = [
  "ahash",
  "async-trait",
@@ -3043,12 +3044,14 @@ dependencies = [
  "serde",
  "serde_yaml",
  "sfv",
+ "smallvec",
  "socket2",
  "strum",
  "strum_macros",
  "tokio",
  "tokio-stream",
  "tokio-test",
+ "tokio-util",
  "unicase",
  "windows-sys 0.59.0",
  "x509-parser 0.16.0",
@@ -3080,8 +3083,6 @@ dependencies = [
 [[package]]
 name = "pingora-http"
 version = "0.9.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3f38e9e519d53fab09eb320f7be2cd27ef9e66f755eba3bd84cc68852108d841"
 dependencies = [
  "bytes",
  "http",
@@ -3139,8 +3140,6 @@ dependencies = [
 [[package]]
 name = "pingora-pool"
 version = "0.9.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ecda093a10bad5e887d73286f052dd0fc78ad0d6c7654235e507ed0f85b64af1"
 dependencies = [
  "crossbeam-queue",
  "dashmap",
@@ -3150,13 +3149,12 @@ dependencies = [
  "parking_lot 0.12.5",
  "pingora-timeout",
  "tokio",
+ "tokio-test",
 ]
 
 [[package]]
 name = "pingora-proxy"
 version = "0.9.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8e3d5670490740405ecc8c6f75c3fcbce4d24f7adaffb355ca44550e7918e358"
 dependencies = [
  "async-trait",
  "bytes",
@@ -3173,6 +3171,7 @@ dependencies = [
  "rand 0.8.8",
  "regex",
  "tokio",
+ "tokio-test",
 ]
 
 [[package]]
@@ -3209,8 +3208,6 @@ dependencies = [
 [[package]]
 name = "pingora-timeout"
 version = "0.9.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d58d029af71f7694815494c681f1bb93aa06d83b6fa6a6b42e7154ee0e8e43e4"
 dependencies = [
  "once_cell",
  "parking_lot 0.12.5",
@@ -4605,6 +4602,7 @@ dependencies = [
  "bytes",
  "futures-core",
  "futures-sink",
+ "futures-util",
  "libc",
  "pin-project-lite",
  "tokio",

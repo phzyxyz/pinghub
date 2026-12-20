@@ -13,7 +13,7 @@ use arc_swap::ArcSwap;
 use pinghub_config::CompiledSnapshot;
 use pinghub_observe::{ConnectEvent, Lane, Metrics, ProtectionEvent, SessionBytes};
 use pingora_rustls::{install_default_crypto_provider, ResolvesServerCert, ServerConfig, TlsAcceptor};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
 use tokio::sync::{oneshot, watch};
 
@@ -332,6 +332,8 @@ async fn serve_shared(
                 let target = tunnel.target;
                 let name = Arc::clone(&tunnel.name);
                 let metrics = tunnel.metrics.clone();
+                // Keep both sockets on the tunnel service. One readiness pass
+                // can serve many small replies without waking HTTP workers.
                 tokio::spawn(async move {
                     let _slot = slot;
                     let _holds = holds;
@@ -359,24 +361,19 @@ async fn bridge(
     };
     let upstream = TcpStream::connect(target).await?;
     crate::front::prepare_socket(&upstream);
-    let (client_read, client_write) = tokio::io::split(live.client(tls));
-    let (upstream_read, upstream_write) = tokio::io::split(live.upstream(upstream));
-    tokio::join!(pipe(client_read, upstream_write), pipe(upstream_read, client_write));
-    Ok(())
+    relay(live, tls, upstream).await
 }
 
-async fn pipe<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(mut reader: R, mut writer: W) {
-    let mut buf = vec![0u8; 16 * 1024];
-    loop {
-        let n = match reader.read(&mut buf).await {
-            Ok(0) | Err(_) => break,
-            Ok(n) => n,
-        };
-        if writer.write_all(&buf[..n]).await.is_err() {
-            break;
-        }
-    }
-    let _ = writer.shutdown().await;
+// One task owns both streams. Tokio drains pending writes and propagates
+// half-closes while the reverse direction stays open. Keep the meters on
+// successful writes, including partial transfers before a connection error.
+async fn relay<C, U>(live: &TunnelLive<'_>, client: C, upstream: U) -> std::io::Result<()>
+where
+    C: AsyncRead + AsyncWrite + Unpin,
+    U: AsyncRead + AsyncWrite + Unpin,
+{
+    tokio::io::copy_bidirectional(&mut live.client(client), &mut live.upstream(upstream)).await?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -402,6 +399,55 @@ mod tests {
         assert_eq!(metrics.connections().0.tcp, 1);
         drop(live);
         assert_eq!(metrics.connections().0.tcp, 0);
+    }
+
+    #[tokio::test]
+    async fn relay_drains_a_delayed_reply_after_a_half_close_and_counts_partial_writes() {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let metrics = Metrics::new();
+            let live = TunnelLive::open(&metrics, Lane::Tcp, Arc::from("db"), "127.0.0.1".parse().unwrap());
+            let (mut client, from_client) = tokio::io::duplex(61);
+            let (mut store, to_store) = tokio::io::duplex(103);
+            let request = vec![21; 24683];
+            let response = vec![42; 33851];
+            let send = async {
+                client.write_all(&request).await.unwrap();
+                client.shutdown().await.unwrap();
+                let mut reply = Vec::new();
+                client.read_to_end(&mut reply).await.unwrap();
+                assert_eq!(reply, response);
+            };
+            let receive = async {
+                let mut received = Vec::new();
+                store.read_to_end(&mut received).await.unwrap();
+                assert_eq!(received, request);
+                store.write_all(&response).await.unwrap();
+                store.shutdown().await.unwrap();
+            };
+            let (result, (), ()) = tokio::join!(relay(&live, from_client, to_store), send, receive);
+            result.unwrap();
+            assert_eq!(live.bytes.counts(), (request.len() as u64, response.len() as u64));
+        }).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn relay_returns_on_a_failed_write_without_losing_partial_counts() {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let metrics = Metrics::new();
+            let live = TunnelLive::open(&metrics, Lane::Tcp, Arc::from("db"), "127.0.0.1".parse().unwrap());
+            let (mut client, from_client) = tokio::io::duplex(32);
+            let (mut store, to_store) = tokio::io::duplex(3);
+            client.write_all(b"abcdef").await.unwrap();
+            let disconnect = async move {
+                let mut buf = [0; 3];
+                store.read_exact(&mut buf).await.unwrap();
+                assert_eq!(&buf, b"abc");
+                drop(store);
+            };
+            let (result, ()) = tokio::join!(relay(&live, from_client, to_store), disconnect);
+            assert!(result.is_err());
+            assert_eq!(live.bytes.counts(), (3, 0));
+        }).await.unwrap();
     }
 
     #[tokio::test]

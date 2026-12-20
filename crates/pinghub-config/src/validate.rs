@@ -498,6 +498,20 @@ fn validate_middleware(
             if !(forward_auth.address.starts_with("http://") && forward_auth.address.contains('/')) {
                 errors.push(err(&path, "forwardAuth address must be an http:// URL"));
             }
+            // These names are stripped from the client and may be replaced
+            // by auth responses. Never give an identity provider control of
+            // routing, protocol negotiation or request framing.
+            for name in &forward_auth.auth_response_headers {
+                let allowed = http::HeaderName::from_bytes(name.as_bytes()).is_ok_and(|header| {
+                    !matches!(header.as_str(),
+                        "host" | "content-length" | "transfer-encoding" | "connection" |
+                        "keep-alive" | "proxy-connection" | "upgrade" | "te" | "trailer" |
+                        "expect" | "proxy-authenticate" | "proxy-authorization")
+                });
+                if !allowed {
+                    errors.push(err(&path, "forwardAuth.authResponseHeaders must contain valid end-to-end headers other than Host, Content-Length or Expect"));
+                }
+            }
         }
         Middleware::ResponseCache { response_cache } => {
             if response_cache.max_object_bytes == 0 || response_cache.max_entries == 0 {
@@ -821,6 +835,17 @@ http:
     fn accepts_the_sample() {
         let config = load_yaml(OK).unwrap();
         assert_eq!(config.http.routers["app"].service, "app");
+    }
+
+    #[test]
+    fn forward_auth_may_replace_identity_but_not_request_framing() {
+        let config = |name: &str| OK.replace("  routers:", &format!(
+            "  middlewares:\n    auth:\n      forwardAuth:\n        address: http://localhost/check\n        authResponseHeaders: ['{name}']\n  routers:"
+        ));
+        load_yaml(&config("X-Team")).unwrap();
+        for name in ["Host", "Content-Length", "TRANSFER-encoding", "Connection", "Upgrade", "bad name"] {
+            assert!(load_yaml(&config(name)).is_err(), "{name}");
+        }
     }
 
     #[test]

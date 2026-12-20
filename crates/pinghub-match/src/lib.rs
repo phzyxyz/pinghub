@@ -165,8 +165,10 @@ fn walk_explain<H: HeaderLookup + ?Sized>(expr: &Expr, request: &Request<'_, H>,
 /// A `*` label matches one DNS label. `*.example.com` matches `a.example.com`
 /// and does not match `example.com` or `a.b.example.com`.
 fn host_matches(host: &str, expected: &str) -> bool {
+    // The request and compiled literal are normally already normalized.
+    // Keep literal wildcard input on the label-by-label path.
     if !expected.as_bytes().contains(&b'*') {
-        return host.eq_ignore_ascii_case(expected);
+        return host == expected || host.eq_ignore_ascii_case(expected);
     }
     let mut host_labels = host.split('.');
     let mut expected_labels = expected.split('.');

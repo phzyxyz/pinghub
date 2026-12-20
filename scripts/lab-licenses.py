@@ -35,7 +35,9 @@ class Notices(unittest.TestCase):
         with (ROOT / "Cargo.lock").open("rb") as f:
             expected = {(p["name"], p["version"]) for p in tomllib.load(f)["package"] if "source" in p}
         crates = {(p["name"], p["version"]) for p in self.packages if p["ecosystem"] == "cargo"}
-        self.assertEqual(crates, expected)
+        local = {("pingora-core", "0.9.1"), ("pingora-http", "0.9.1"), ("pingora-pool", "0.9.1"), ("pingora-proxy", "0.9.1"), ("pingora-timeout", "0.9.1")}
+        self.assertEqual({(p["name"], p["version"]) for p in self.packages if p.get("modified")}, local)
+        self.assertEqual(crates, expected | local)
         runtime = [p for p in self.packages if p["ecosystem"] == "npm" and not p["dev"]]
         self.assertEqual({p["name"] for p in runtime}, {"react", "react-dom", "scheduler"})
         for p in self.packages:

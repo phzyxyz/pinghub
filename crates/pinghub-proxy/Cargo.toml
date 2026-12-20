@@ -17,6 +17,7 @@ flate2.workspace = true
 h3 = "0.0.8"
 h3-quinn = "0.0.10"
 http.workspace = true
+httparse = "1"
 ipnet.workspace = true
 quinn = "0.11"
 pingora = { workspace = true, features = ["proxy", "rustls"] }
@@ -33,6 +34,10 @@ socket2 = { version = "0.6", features = ["all"] }
 tokio.workspace = true
 x509-parser.workspace = true
 tracing.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+nix = { version = "0.31", default-features = false, features = ["sched", "feature"] }
+pin-project-lite = "0.2"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = ["Win32_Networking_WinSock"] }

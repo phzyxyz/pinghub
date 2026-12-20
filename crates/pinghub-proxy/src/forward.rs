@@ -63,7 +63,16 @@ const IDENTITY: &[&str] = &[
     "x-auth-request-groups",
 ];
 
-pub fn strip_identity(headers: &mut Vec<(String, String)>, extra: &[String]) {
+pub fn strip_identity(
+    downstream: &mut pingora::http::RequestHeader,
+    headers: &mut Vec<(String, String)>,
+    extra: &[String],
+) {
+    // Both the normal proxy and the append-only HTTP/1 path start from
+    // the wire headers. An auth approval can omit any or all identity fields.
+    for name in IDENTITY.iter().copied().chain(extra.iter().map(String::as_str)) {
+        downstream.remove_header(name);
+    }
     headers.retain(|(name, _)| !identity(name, extra));
 }
 
@@ -80,7 +89,7 @@ pub async fn check(address: &str, request: &RequestMut, copy: &[String]) -> Resu
     let scheme = request.scheme.clone();
     let headers = request.headers.clone();
     let copy = copy.to_vec();
-    tokio::task::spawn_blocking(move || check_blocking(&address, &method, &path, &host, &scheme, &headers, &copy))
+    crate::blocking(move || check_blocking(&address, &method, &path, &host, &scheme, &headers, &copy))
         .await
         .unwrap_or(Err(502))
 }
@@ -275,7 +284,15 @@ mod tests {
         assert_eq!(status, 200);
         assert_eq!(headers[0].1, "ada");
         let mut inbound = vec![("remote-user".into(), "forged".into()), ("accept".into(), "text/html".into())];
-        strip_identity(&mut inbound, &[]);
+        let mut wire = pingora::http::RequestHeader::build("GET", b"/", None).unwrap();
+        wire.append_header("Remote-User", "untrusted").unwrap();
+        wire.append_header("remote-user", "duplicate").unwrap();
+        wire.append_header("X-Team", "untrusted").unwrap();
+        wire.append_header("Accept", "text/html").unwrap();
+        inbound.push(("x-team".into(), "untrusted".into()));
+        strip_identity(&mut wire, &mut inbound, &["X-Team".into()]);
+        assert_eq!(wire.headers.len(), 1);
+        assert_eq!(wire.headers["accept"], "text/html");
         assert_eq!(inbound, vec![("accept".into(), "text/html".into())]);
     }
 

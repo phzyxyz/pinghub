@@ -1,0 +1,116 @@
+# Modified for Pinghub. Keep the published library and its unit tests.
+
+[package]
+publish = false
+edition = "2021"
+rust-version = "1.85"
+name = "pingora-proxy"
+version = "0.9.1"
+authors = ["Yuchen Wu <yuchen@cloudflare.com>"]
+build = false
+exclude = ["tests/*"]
+autolib = false
+autobins = false
+autoexamples = false
+autotests = false
+autobenches = false
+description = """
+Pingora HTTP proxy APIs and traits.
+"""
+readme = false
+keywords = [
+    "async",
+    "http",
+    "proxy",
+    "pingora",
+]
+categories = [
+    "asynchronous",
+    "network-programming",
+]
+license = "Apache-2.0"
+repository = "https://github.com/cloudflare/pingora"
+
+[package.metadata.docs.rs]
+rustdoc-args = [
+    "--cfg",
+    "doc_async_trait",
+]
+
+# Pinghub builds this non-publishable patch with rustls. Keep alternate
+# TLS backends, Sentry and optional cache tracers outside its lockfile.
+[features]
+any_tls = []
+default = []
+connection_filter = ["pingora-core/connection_filter"]
+patched_http1 = ["pingora-core/patched_http1"]
+rustls = ["pingora-core/rustls", "pingora-cache/rustls", "any_tls"]
+upstream_modules = []
+
+[lib]
+name = "pingora_proxy"
+path = "src/lib.rs"
+
+[dependencies.async-trait]
+version = "0.1.42"
+
+[dependencies.bytes]
+version = "1.0"
+
+[dependencies.clap]
+version = "4"
+features = ["derive"]
+
+[dependencies.futures]
+version = "0.3"
+
+[dependencies.h2]
+version = ">=0.4.16"
+
+[dependencies.http]
+version = "1"
+
+[dependencies.log]
+version = "0.4"
+
+[dependencies.once_cell]
+version = "1"
+
+[dependencies.pingora-cache]
+version = "0.9.1"
+default-features = false
+
+[dependencies.pingora-core]
+version = "0.9.1"
+default-features = false
+
+[dependencies.pingora-error]
+version = "0.9.1"
+
+[dependencies.pingora-http]
+version = "0.9.1"
+
+[dependencies.rand]
+version = "0.8"
+
+[dependencies.regex]
+version = "1"
+
+[dependencies.tokio]
+version = "1.53.3"
+features = [
+    "macros",
+    "net",
+]
+
+[dev-dependencies.tokio-test]
+version = "0.4"
+
+[dev-dependencies.tokio]
+version = "1"
+features = ["rt-multi-thread", "test-util"]
+
+[lints.rust.unexpected_cfgs]
+level = "warn"
+priority = 0
+check-cfg = ["cfg(doc_async_trait)"]

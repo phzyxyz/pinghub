@@ -1,0 +1,21 @@
+{
+  "backports": {
+    "10a83456fae0455e0b6a9f8b164b0aa90e5505ea": "Ignore empty chunk writes",
+    "1889a636d63ee7b7fe5e69869b4e849cecd2a573": "Validate multipart framing",
+    "18cf8ddb31ff9919869b1598cc07cd9f8dda585f": "Close the timer registration race",
+    "298e06a4b382cd43eb424862bfb184747d6f4f65": "Isolate strict ALPN pools",
+    "4487f7b2ab50f159e4a2cf4f6a6b813f61bb6e19": "Cancel detached TLS handshakes",
+    "a554e713d03b7fc909fc6ca7a67a8c2b637028c7": "Trace arbitrary response bytes safely"
+  },
+  "base": "f86ffda5d3ae5c3baf5125682138b33b26c01b08",
+  "commit": "22889490d3ba87dfc2840a7feb79cfd0f8826b53",
+  "reference": "ebf4bd67ca1a0c70caed46c83cfccef9a13ec046",
+  "reviewed": "34bda86c92b486ed09f8fc8b37719b7fdbcaff7d",
+  "sha256": {
+    "pingora-core": "daf50dcd4d47492f06b69341e6f028277913c7358ae6ce340a3f70cc2047e414",
+    "pingora-http": "b50ea93b47b525183c6dc923a2a699fd1277ef2b634c13dfd8360f3b06b6cc51",
+    "pingora-pool": "d5578bbe8e19f129bc4fd9822a9bc7689e9debe042855fec47b6f6789737d054",
+    "pingora-proxy": "74494f69f89371c4737447b8f7e804125793196ce86613350c2bc00d12848227",
+    "pingora-timeout": "097701e10a13a55f0b4b298aa9603f108c70fbad1bd326ff0b86fe0e0efe4d22"
+  }
+}

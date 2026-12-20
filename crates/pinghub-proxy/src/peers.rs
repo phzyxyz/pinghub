@@ -847,7 +847,7 @@ async fn run_lookup<F>(lookup: F, host: String, port: u16) -> Vec<SocketAddr>
 where
     F: Fn(&str, u16) -> Vec<SocketAddr> + Copy + Send + 'static,
 {
-    let task = tokio::task::spawn_blocking(move || lookup(&host, port));
+    let task = crate::blocking(move || lookup(&host, port));
     match tokio::time::timeout(Duration::from_secs(5), task).await {
         Ok(Ok(addrs)) => addrs,
         _ => Vec::new(),

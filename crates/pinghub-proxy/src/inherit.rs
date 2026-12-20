@@ -11,6 +11,9 @@ use std::sync::{Arc, Mutex};
 use tokio::net::TcpListener;
 
 pub struct ListenerShare {
+    // Share HTTP reactors across listeners. Tunnels stay on their own runtime.
+    #[cfg(target_os = "linux")]
+    pub(crate) workers: std::sync::OnceLock<crate::workers::Workers>,
     pending: Mutex<HashMap<SocketAddr, std::net::TcpListener>>,
     live: Mutex<Vec<LiveSocket>>,
     ready_file: Mutex<Option<std::path::PathBuf>>,
@@ -27,6 +30,8 @@ struct LiveSocket {
 impl ListenerShare {
     pub fn new() -> Self {
         Self {
+            #[cfg(target_os = "linux")]
+            workers: std::sync::OnceLock::new(),
             pending: Mutex::new(HashMap::new()),
             live: Mutex::new(Vec::new()),
             ready_file: Mutex::new(None),

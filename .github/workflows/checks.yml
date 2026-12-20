@@ -51,6 +51,9 @@ jobs:
         with:
           python-version: '3.14'
 
+      - name: Verify the pinned Pingora source and licenses
+        run: python scripts/pingora_snapshot.py check
+
       - name: Confirm the Windows Server edition
         if: runner.os == 'Windows'
         shell: pwsh

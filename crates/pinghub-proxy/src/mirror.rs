@@ -95,7 +95,7 @@ pub async fn send(address: &str, method: &str, path: &str, headers: &[(String, S
     let method = method.to_string();
     let path = path.to_string();
     let headers = headers.to_vec();
-    let _ = tokio::task::spawn_blocking(move || send_blocking(&address, &method, &path, &headers)).await;
+    let _ = crate::blocking(move || send_blocking(&address, &method, &path, &headers)).await;
 }
 
 pub fn should_send(headers: &[(String, String)], method: &str, include_body: bool) -> bool {

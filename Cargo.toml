@@ -1,6 +1,11 @@
 [workspace]
+exclude = ["crates/upstream/pingora-core"]
 resolver = "2"
 members = [
+    "crates/upstream/pingora-proxy",
+    "crates/upstream/pingora-http",
+    "crates/upstream/pingora-pool",
+    "crates/upstream/pingora-timeout",
     "crates/pinghub-config",
     "crates/pinghub-match",
     "crates/pinghub-middleware",
@@ -49,3 +54,11 @@ tokio = { version = "1.53.3", features = ["rt-multi-thread", "macros", "net", "t
 tower-http = { version = "0.6", features = ["fs", "trace"] }
 tracing = "0.1"
 x509-parser = "0.16"
+
+# The four source patches and their original checksums are in crates/upstream.
+[patch.crates-io]
+pingora-core = { path = "crates/upstream/pingora-core" }
+pingora-http = { path = "crates/upstream/pingora-http" }
+pingora-pool = { path = "crates/upstream/pingora-pool" }
+pingora-timeout = { path = "crates/upstream/pingora-timeout" }
+pingora-proxy = { path = "crates/upstream/pingora-proxy" }

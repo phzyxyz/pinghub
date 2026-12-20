@@ -1,0 +1,71 @@
+# Modified for Pinghub. Keep the published library and its unit tests.
+
+[package]
+publish = false
+edition = "2021"
+name = "pingora-pool"
+version = "0.9.1"
+authors = ["Yuchen Wu <yuchen@cloudflare.com>"]
+build = false
+autolib = false
+autobins = false
+autoexamples = false
+autotests = false
+autobenches = false
+description = """
+A connection pool system for connection reuse.
+"""
+readme = false
+keywords = [
+    "async",
+    "pooling",
+    "pingora",
+]
+categories = ["network-programming"]
+license = "Apache-2.0"
+repository = "https://github.com/cloudflare/pingora"
+
+[lib]
+name = "pingora_pool"
+path = "src/lib.rs"
+
+[dependencies.crossbeam-queue]
+version = "0.3"
+
+[dependencies.dashmap]
+version = "5"
+
+[dependencies.futures]
+version = "0.3"
+
+[dependencies.log]
+version = "0.4"
+
+[dependencies.lru]
+version = "0.18.2"
+
+[dependencies.parking_lot]
+version = "0.12"
+
+[dependencies.pingora-timeout]
+version = "0.9.1"
+
+[dependencies.tokio]
+version = "1"
+features = [
+    "sync",
+    "io-util",
+    "time",
+]
+
+[dev-dependencies.tokio]
+version = "1"
+features = ["test-util", "macros", "rt-multi-thread"]
+
+[dev-dependencies.tokio-test]
+version = "0.4"
+
+[lints.rust.unexpected_cfgs]
+level = "warn"
+priority = 0
+check-cfg = ["cfg(tokio_unstable)"]

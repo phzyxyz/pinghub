@@ -4,6 +4,11 @@ Pinghub's own code is available under the [Apache License 2.0](LICENSE).
 Dependencies retain their own terms. The [project notice](NOTICE) and
 [branding guidelines](TRADEMARKS.md) accompany native archives and images.
 
+This branch includes modified versions of Cloudflare's Apache-2.0
+[Pingora core, HTTP, proxy, connection pool and timeout crates](crates/upstream/README.md).
+Their original copyright and license notices are retained. The dependency
+inventory identifies each with `modified: true`.
+
 ## Finding the license for a dependency
 
 Open `dependencies.json` in an unpacked release, or look under
