@@ -165,6 +165,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn maintained_yaml_preserves_existing_configs_and_rejects_ambiguous_input() {
+        for text in [include_str!("../../../config.example.yaml"), include_str!("../../../config.server.yaml")] {
+            let original: Config = serde_yaml::from_str(text).unwrap();
+            let encoded = serde_yaml::to_string(&original).unwrap();
+            assert_eq!(serde_yaml::from_str::<Config>(&encoded).unwrap(), original);
+        }
+        for invalid in [
+            "admin: {}\nadmin: {}",
+            "trustedProxies: [",
+            "unknownSetting: true",
+            "admin: {}\n---\nadmin: {}",
+            "trustedProxies: *unresolved",
+        ] {
+            assert!(serde_yaml::from_str::<Config>(invalid).is_err(), "{invalid}");
+        }
+    }
+
+    #[test]
     fn traffic_protection_round_trips_inherited_custom_and_disabled_values() {
         let config = crate::load_yaml(r#"
 entryPoints:

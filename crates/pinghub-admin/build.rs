@@ -7,7 +7,7 @@ fn main() {
     let lock = include_str!("../../Cargo.lock");
     let pingora = lock
         .split("[[package]]")
-        .find(|entry| entry.lines().any(|line| line == "name = \"pingora\""))
+        .find(|entry| entry.lines().any(|line| line == "name = \"pingora-core\""))
         .and_then(|entry| {
             entry.lines().find_map(|line| {
                 line.strip_prefix("version = \"")

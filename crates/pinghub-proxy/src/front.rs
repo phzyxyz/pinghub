@@ -14,12 +14,12 @@ use ipnet::IpNet;
 use arc_swap::ArcSwap;
 use pinghub_config::{CompiledSnapshot, SourceAddresses};
 use pinghub_observe::{ConnectEvent, Lane, Metrics, ProtectionEvent};
-use pingora::apps::ServerApp;
-use pingora::listeners::tls::TlsSettings;
-use pingora::protocols::l4::stream::Stream as Transport;
-use pingora::protocols::raw_connect::ProxyDigest;
-use pingora::protocols::{GetProxyDigest, GetSocketDigest, Stream};
-use pingora::proxy::HttpProxy;
+use pingora_core::apps::ServerApp;
+use pingora_core::listeners::tls::TlsSettings;
+use pingora_core::protocols::l4::stream::Stream as Transport;
+use pingora_core::protocols::raw_connect::ProxyDigest;
+use pingora_core::protocols::{GetProxyDigest, GetSocketDigest, Stream};
+use pingora_proxy::HttpProxy;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::watch;
@@ -240,7 +240,7 @@ fn sync_listeners(
     running: &mut HashMap<String, Running>,
     snapshot: &Arc<ArcSwap<CompiledSnapshot>>,
     proxy: &Arc<HttpProxy<Hub>>,
-    acceptor: &Arc<pingora::listeners::tls::Acceptor>,
+    acceptor: &Arc<pingora_core::listeners::tls::Acceptor>,
     resolver: &Arc<CertResolver>,
     shutdown: &watch::Receiver<bool>,
     book: &Arc<Book>,
@@ -504,7 +504,7 @@ async fn serve_one(
     listen: SocketAddr,
     tls: bool,
     trusted: Arc<Vec<IpNet>>,
-    acceptor: Arc<pingora::listeners::tls::Acceptor>,
+    acceptor: Arc<pingora_core::listeners::tls::Acceptor>,
     resolver: Arc<CertResolver>,
     client_ca: String,
     proxy: Arc<HttpProxy<Hub>>,
@@ -670,7 +670,7 @@ async fn serve_one(
                         Box::new(transport)
                     };
                     #[cfg(target_os = "linux")]
-                    if matches!(io.selected_alpn_proto(), Some(pingora::protocols::ALPN::H2)) {
+                    if matches!(io.selected_alpn_proto(), Some(pingora_core::protocols::ALPN::H2)) {
                         if let Some(streams) = streams {
                             let _ = ServerApp::process_new(&streams, io, &shutdown).await;
                             return;
@@ -703,7 +703,7 @@ pub(crate) fn prepare_socket(socket: &TcpStream) {
 }
 
 #[cfg(any(target_os = "linux", windows))]
-pub(super) fn plain_stream(session: &pingora::proxy::Session) -> Option<&Plain> {
+pub(super) fn plain_stream(session: &pingora_proxy::Session) -> Option<&Plain> {
     session.as_downstream().stream()?.as_ref().as_any().downcast_ref::<Plain>()
 }
 
@@ -826,20 +826,20 @@ fn address_block(family: u8, body: &[u8]) -> Option<SocketAddr> {
 
 // Only the listener sets this metadata. Incoming headers cannot set it.
 pub(crate) fn set_source_addresses(transport: &mut impl GetProxyDigest, addresses: SourceAddresses) {
-    let response = pingora::http::ResponseHeader::build(200, None).expect("valid status");
+    let response = pingora_http::ResponseHeader::build(200, None).expect("valid status");
     transport.set_proxy_digest(ProxyDigest::new(Box::new(response), Some(Box::new(addresses))));
 }
 
-fn socket_digest(stream: &TcpStream, peer: SocketAddr, local: SocketAddr) -> pingora::protocols::SocketDigest {
+fn socket_digest(stream: &TcpStream, peer: SocketAddr, local: SocketAddr) -> pingora_core::protocols::SocketDigest {
     #[cfg(unix)]
     let digest = {
         use std::os::unix::io::AsRawFd;
-        pingora::protocols::SocketDigest::from_raw_fd(stream.as_raw_fd())
+        pingora_core::protocols::SocketDigest::from_raw_fd(stream.as_raw_fd())
     };
     #[cfg(windows)]
     let digest = {
         use std::os::windows::io::AsRawSocket;
-        pingora::protocols::SocketDigest::from_raw_socket(stream.as_raw_socket())
+        pingora_core::protocols::SocketDigest::from_raw_socket(stream.as_raw_socket())
     };
     let _ = digest.peer_addr.set(Some(peer.into()));
     let _ = digest.local_addr.set(Some(local.into()));
@@ -856,8 +856,8 @@ mod tests {
     use pinghub_acme::ChallengeStore;
     use pinghub_middleware::ChainEnv;
     use pinghub_observe::{LogHub, Metrics};
-    use pingora::proxy::http_proxy;
-    use pingora::server::configuration::ServerConf;
+    use pingora_proxy::http_proxy;
+    use pingora_core::server::configuration::ServerConf;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
     use tokio::sync::watch;
@@ -892,7 +892,7 @@ mod tests {
     #[cfg(any(target_os = "linux", windows))]
     #[tokio::test]
     async fn only_complete_small_replies_arm_a_single_vectored_write() {
-        use pingora::proxy::{ProxyHttp, Session};
+        use pingora_proxy::{ProxyHttp, Session};
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let mut client = TcpStream::connect(addr).await.unwrap();
@@ -1488,12 +1488,11 @@ http:
 
     #[tokio::test]
     async fn a_tls_listener_requires_a_client_certificate_and_forwards_its_fingerprint() {
-        use std::io::Cursor;
 
         use pinghub_acme::{ca_pem, issue_local, CertStore};
         use pingora_rustls::{ClientConfig, RootCertStore, ServerName, TlsConnector};
         use rcgen::{BasicConstraints, CertificateParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair, KeyUsagePurpose};
-        use rustls_pemfile::{certs, private_key};
+        use rustls_pki_types::pem::PemObject;
         use sha2::{Digest, Sha256};
 
         let dir = std::env::temp_dir().join(format!("pinghub-mtls-{}", std::process::id()));
@@ -1522,7 +1521,7 @@ http:
         params.distinguished_name = client_dn;
         let client = params.signed_by(&client_key, &issuer).unwrap();
         let client_pem = client.pem();
-        let client_der = certs(&mut Cursor::new(client_pem.as_bytes())).next().unwrap().unwrap();
+        let client_der = rustls_pki_types::CertificateDer::pem_slice_iter(client_pem.as_bytes()).next().unwrap().unwrap();
         let fingerprint = Sha256::digest(client_der.as_ref()).iter().map(|byte| format!("{byte:02x}")).collect::<String>();
 
         let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1590,11 +1589,11 @@ http:
         ));
 
         let mut server_roots = RootCertStore::empty();
-        for cert in certs(&mut Cursor::new(ca_pem(&store).unwrap().as_bytes())) {
+        for cert in rustls_pki_types::CertificateDer::pem_slice_iter(ca_pem(&store).unwrap().as_bytes()) {
             server_roots.add(cert.unwrap()).unwrap();
         }
-        let client_chain = certs(&mut Cursor::new(client_pem.as_bytes())).collect::<Result<Vec<_>, _>>().unwrap();
-        let client_private = private_key(&mut Cursor::new(client_key.serialize_pem().as_bytes())).unwrap().unwrap();
+        let client_chain = rustls_pki_types::CertificateDer::pem_slice_iter(client_pem.as_bytes()).collect::<Result<Vec<_>, _>>().unwrap();
+        let client_private = rustls_pki_types::PrivateKeyDer::from_pem_slice(client_key.serialize_pem().as_bytes()).unwrap();
         let mut with_cert = ClientConfig::builder()
             .with_root_certificates(server_roots.clone())
             .with_client_auth_cert(client_chain, client_private)

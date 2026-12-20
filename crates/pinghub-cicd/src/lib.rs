@@ -17,7 +17,6 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::Arc;
 
-    use chrono::TimeZone;
     use serde_json::json;
 
     use super::*;
@@ -348,8 +347,8 @@ workflows:
         mac
     }
 
-    fn local_at(y: i32, m: u32, d: u32, h: u32, min: u32) -> chrono::DateTime<chrono::Local> {
-        chrono::Local.with_ymd_and_hms(y, m, d, h, min, 0).single().expect("local time")
+    fn local_at(y: i16, m: i8, d: i8, h: i8, min: i8) -> jiff::civil::DateTime {
+        jiff::civil::datetime(y, m, d, h, min, 0, 0)
     }
 
     #[allow(dead_code)]

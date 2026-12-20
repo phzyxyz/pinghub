@@ -1,6 +1,14 @@
 # Release notes
 
-## 0.1.2 (unreleased)
+## 0.1.3 (unreleased)
+
+- Give ready WebSocket and gRPC streams a turn during sustained HTTP contention on single-core Linux. Preserve socket ownership and avoid idle wake tracking.
+- Reduce HTTP header copies and idle allocations. Keep early CONNECT bytes and reject unsolicited protocol switches.
+- Strip client-supplied identity values when using forward authentication. Reject unsafe routing, connection and framing headers in the trusted response list.
+- Resolve overlapping routes by score and use the router name only to break ties. Review [overlapping routes and trusted headers](docs/operations.md#check-overlapping-routes-before-upgrading) before upgrading.
+- Update YAML parsing, local schedules, log timestamps and TLS certificate loading. Retain existing configuration and log formats.
+
+## 0.1.2
 
 - Build native Linux packages against glibc 2.34 and check all three binaries before packaging. See [Linux compatibility](docs/releases.md#linux-compatibility).
 - Offer [local HTTPS trust](docs/local-https.md) with consent during a fresh interactive demo. Inspect or remove client trust with `pinghubctl trust` and `pinghubctl untrust`. Renew legacy local site certificates for strict TLS clients while retaining the original CA.

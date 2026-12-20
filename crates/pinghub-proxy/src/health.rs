@@ -9,8 +9,8 @@ use std::time::{Duration, Instant};
 use arc_swap::ArcSwap;
 use pinghub_config::CompiledSnapshot;
 use pinghub_observe::{Metrics, UpstreamStat};
-use pingora::server::ShutdownWatch;
-use pingora::services::background::BackgroundService;
+use pingora_core::server::ShutdownWatch;
+use pingora_core::services::background::BackgroundService;
 use pingora_rustls::{install_default_crypto_provider, ClientConfig, RootCertStore, ServerName, TlsConnector};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -432,7 +432,7 @@ mod tests {
     #[tokio::test]
     async fn a_config_apply_drops_a_removed_service_without_waiting() {
         use pinghub_config::{compile, Config, LoadBalancer, Service};
-        use pingora::services::background::BackgroundService;
+        use pingora_core::services::background::BackgroundService;
         let mut both = Config::default();
         both.http.services.insert("stay".into(), Service { load_balancer: LoadBalancer::default(), weighted: None });
         both.http.services.insert("gone".into(), Service { load_balancer: LoadBalancer::default(), weighted: None });

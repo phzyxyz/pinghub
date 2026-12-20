@@ -18,10 +18,10 @@ use pinghub_proxy::{limit_keepalive, prepare_upstream_tls, serve_http_on_workers
 use pinghub_host::{serve as serve_host, Host};
 use pinghub_cicd::Hub as CicdHub;
 use pinghub_supervisor::Supervisor;
-use pingora::proxy::http_proxy;
-use pingora::server::{Server, ShutdownWatch};
-use pingora::services::background::{background_service, BackgroundService};
-use pingora::services::Service;
+use pingora_proxy::http_proxy;
+use pingora_core::server::{Server, ShutdownWatch};
+use pingora_core::services::background::{background_service, BackgroundService};
+use pingora_core::services::Service;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
@@ -384,9 +384,9 @@ mod tests {
     }
 }
 
-fn server_conf(workers: usize) -> pingora::server::configuration::ServerConf {
+fn server_conf(workers: usize) -> pingora_core::server::configuration::ServerConf {
     let workers = workers.max(1);
-    let mut conf = pingora::server::configuration::ServerConf::default();
+    let mut conf = pingora_core::server::configuration::ServerConf::default();
     conf.threads = 1;
     conf.listener_tasks_per_fd = workers;
     conf.work_stealing = true;
@@ -443,7 +443,7 @@ fn worker_threads_from(cores: usize) -> usize {
 
 struct HttpService {
     snapshot: Arc<ArcSwap<pinghub_config::CompiledSnapshot>>,
-    proxy: Arc<pingora::proxy::HttpProxy<Hub>>,
+    proxy: Arc<pingora_proxy::HttpProxy<Hub>>,
     resolver: Arc<CertResolver>,
     publish: Arc<dyn Fn(Vec<(String, bool)>) + Send + Sync>,
     workers: usize,
@@ -456,7 +456,7 @@ struct HttpService {
 impl Service for HttpService {
     async fn start_service(
         &mut self,
-        #[cfg(unix)] _fds: Option<pingora::server::ListenFds>,
+        #[cfg(unix)] _fds: Option<pingora_core::server::ListenFds>,
         shutdown: ShutdownWatch,
         _listeners_per_fd: usize,
     ) {

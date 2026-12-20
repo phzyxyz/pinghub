@@ -1,6 +1,7 @@
 //! OTLP/HTTP traces. A full queue drops the span. The request path never waits
 //! on the collector.
 
+use rustls_pki_types::pem::PemObject;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -300,7 +301,7 @@ fn roots_from_pem(pem: &str) -> Option<RootCertStore> {
     let _ = rustls::crypto::ring::default_provider().install_default();
     let mut roots = RootCertStore::empty();
     let mut added = false;
-    for cert in rustls_pemfile::certs(&mut std::io::Cursor::new(pem.as_bytes())) {
+    for cert in rustls_pki_types::CertificateDer::pem_slice_iter(pem.as_bytes()) {
         let cert = cert.ok()?;
         roots.add(cert).ok()?;
         added = true;
@@ -530,10 +531,10 @@ mod tests {
     }
 
     fn rustls_pemfile_cert(pem: String) -> rustls::pki_types::CertificateDer<'static> {
-        rustls_pemfile::certs(&mut std::io::Cursor::new(pem.into_bytes())).next().unwrap().unwrap()
+        rustls_pki_types::CertificateDer::pem_slice_iter(pem.as_bytes()).next().unwrap().unwrap()
     }
 
     fn rustls_pemfile_key(pem: String) -> rustls::pki_types::PrivateKeyDer<'static> {
-        rustls_pemfile::private_key(&mut std::io::Cursor::new(pem.into_bytes())).unwrap().unwrap()
+        rustls_pki_types::PrivateKeyDer::from_pem_slice(pem.as_bytes()).unwrap()
     }
 }

@@ -617,11 +617,10 @@ mod tests {
 
     #[test]
     fn an_https_ocsp_responder_is_fetched() {
-        use std::io::Cursor;
         use std::net::Ipv4Addr;
         use pingora_rustls::{CertificateDer, ServerConfig, TlsAcceptor};
         use rcgen::{ExtendedKeyUsagePurpose, SanType};
-        use rustls_pemfile::{certs, private_key};
+        use rustls_pki_types::pem::PemObject;
 
         install_default_crypto_provider();
         let ca_key = KeyPair::generate().unwrap();
@@ -642,9 +641,9 @@ mod tests {
         server_dn.push(DnType::CommonName, "127.0.0.1");
         params.distinguished_name = server_dn;
         let server = params.signed_by(&server_key, &issuer).unwrap();
-        let mut chain: Vec<CertificateDer> = certs(&mut Cursor::new(server.pem().as_bytes())).map(|item| item.unwrap()).collect();
-        chain.extend(certs(&mut Cursor::new(ca.pem().as_bytes())).map(|item| item.unwrap()));
-        let key = private_key(&mut Cursor::new(server_key.serialize_pem().as_bytes())).unwrap().unwrap();
+        let mut chain: Vec<CertificateDer> = rustls_pki_types::CertificateDer::pem_slice_iter(server.pem().as_bytes()).map(|item| item.unwrap()).collect();
+        chain.extend(rustls_pki_types::CertificateDer::pem_slice_iter(ca.pem().as_bytes()).map(|item| item.unwrap()));
+        let key = rustls_pki_types::PrivateKeyDer::from_pem_slice(server_key.serialize_pem().as_bytes()).unwrap();
         let config = ServerConfig::builder().with_no_client_auth().with_single_cert(chain, key).unwrap();
         let acceptor = TlsAcceptor::from(Arc::new(config));
         let (port_tx, port_rx) = std::sync::mpsc::channel();
@@ -661,7 +660,7 @@ mod tests {
         });
         let port = port_rx.recv_timeout(Duration::from_secs(2)).unwrap();
         let mut roots = RootCertStore::empty();
-        for cert in certs(&mut Cursor::new(ca.pem().as_bytes())) {
+        for cert in rustls_pki_types::CertificateDer::pem_slice_iter(ca.pem().as_bytes()) {
             roots.add(cert.unwrap()).unwrap();
         }
         let url = format!("https://127.0.0.1:{port}/ocsp");
@@ -673,12 +672,11 @@ mod tests {
 
     #[test]
     fn one_fetch_covers_every_name_and_a_second_refresh_waits() {
-        use std::io::Cursor;
         use std::sync::atomic::AtomicU32;
 
         use pingora_rustls::sign::CertifiedKey;
         use pingora_rustls::CryptoProvider;
-        use rustls_pemfile::private_key;
+        use rustls_pki_types::pem::PemObject;
 
         let hits = Arc::new(AtomicU32::new(0));
         let seen = hits.clone();
@@ -693,7 +691,7 @@ mod tests {
         let url = format!("http://127.0.0.1:{port}/ocsp");
         let (leaf_der, ca_der, key_pem) = issued(&url);
         pingora_rustls::install_default_crypto_provider();
-        let key = private_key(&mut Cursor::new(key_pem.into_bytes())).unwrap().unwrap();
+        let key = rustls_pki_types::PrivateKeyDer::from_pem_slice(key_pem.as_bytes()).unwrap();
         let signing = CryptoProvider::get_default().unwrap().key_provider.load_private_key(key).unwrap();
         let certified = Arc::new(CertifiedKey::new(vec![leaf_der.into(), ca_der.into()], signing));
         let mut book = HashMap::new();
@@ -719,12 +717,11 @@ mod tests {
 
     #[test]
     fn a_failed_fetch_does_not_retry_immediately() {
-        use std::io::Cursor;
         use std::sync::atomic::AtomicU32;
 
         use pingora_rustls::sign::CertifiedKey;
         use pingora_rustls::CryptoProvider;
-        use rustls_pemfile::private_key;
+        use rustls_pki_types::pem::PemObject;
 
         let hits = Arc::new(AtomicU32::new(0));
         let seen = hits.clone();
@@ -739,7 +736,7 @@ mod tests {
         let url = format!("http://127.0.0.1:{port}/ocsp");
         let (leaf_der, ca_der, key_pem) = issued(&url);
         pingora_rustls::install_default_crypto_provider();
-        let key = private_key(&mut Cursor::new(key_pem.into_bytes())).unwrap().unwrap();
+        let key = rustls_pki_types::PrivateKeyDer::from_pem_slice(key_pem.as_bytes()).unwrap();
         let signing = CryptoProvider::get_default().unwrap().key_provider.load_private_key(key).unwrap();
         let certified = Arc::new(CertifiedKey::new(vec![leaf_der.into(), ca_der.into()], signing));
         let mut book = HashMap::new();

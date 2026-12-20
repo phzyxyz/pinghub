@@ -64,7 +64,7 @@ const IDENTITY: &[&str] = &[
 ];
 
 pub fn strip_identity(
-    downstream: &mut pingora::http::RequestHeader,
+    downstream: &mut pingora_http::RequestHeader,
     headers: &mut Vec<(String, String)>,
     extra: &[String],
 ) {
@@ -284,7 +284,7 @@ mod tests {
         assert_eq!(status, 200);
         assert_eq!(headers[0].1, "ada");
         let mut inbound = vec![("remote-user".into(), "forged".into()), ("accept".into(), "text/html".into())];
-        let mut wire = pingora::http::RequestHeader::build("GET", b"/", None).unwrap();
+        let mut wire = pingora_http::RequestHeader::build("GET", b"/", None).unwrap();
         wire.append_header("Remote-User", "untrusted").unwrap();
         wire.append_header("remote-user", "duplicate").unwrap();
         wire.append_header("X-Team", "untrusted").unwrap();

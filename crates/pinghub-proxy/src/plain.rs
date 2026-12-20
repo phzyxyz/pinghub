@@ -8,7 +8,7 @@ use std::task::{Context, Poll, ready};
 use std::time::{Duration, Instant, SystemTime};
 
 use async_trait::async_trait;
-use pingora::protocols::{
+use pingora_core::protocols::{
     GetProxyDigest, GetSocketDigest, GetTimingDigest, Peek, Shutdown, SocketDigest,
     Ssl, TimingDigest, UniqueID, UniqueIDType, raw_connect::ProxyDigest,
 };
@@ -230,7 +230,7 @@ mod tests {
     #[test]
     fn plain_fits_the_original_connection_budget() {
         let current = size_of::<Plain>();
-        let previous = size_of::<pingora::protocols::l4::stream::Stream>();
+        let previous = size_of::<pingora_core::protocols::l4::stream::Stream>();
         assert!(current <= previous, "{current} > {previous}");
     }
 

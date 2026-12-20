@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use chrono::{DateTime, Local};
+use jiff::{civil::DateTime, ZonedDateTime};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
@@ -358,7 +358,7 @@ impl Hub {
                 if let Ok(mut state) = self.lock() { prune_disk(&self.inner.root, &mut state.runs); }
                 prune_at = std::time::Instant::now() + Duration::from_secs(3600);
             }
-            for launch in self.prepare(Local::now()) {
+            for launch in self.prepare(ZonedDateTime::now().datetime()) {
                 let hub = self.clone();
                 jobs.spawn(async move { exec::execute(&hub, launch).await });
             }
@@ -388,7 +388,7 @@ impl Hub {
 
     pub async fn drive(&self) {
         for _ in 0..40 {
-            let launches = self.prepare(Local::now());
+            let launches = self.prepare(ZonedDateTime::now().datetime());
             if launches.is_empty() && !self.has_running() {
                 return;
             }
@@ -407,7 +407,7 @@ impl Hub {
         }
     }
 
-    pub fn schedule_at(&self, when: DateTime<Local>) -> usize {
+    pub fn schedule_at(&self, when: DateTime) -> usize {
         let Ok(mut state) = self.lock() else { return 0 };
         if !state.enabled {
             return 0;
@@ -804,7 +804,7 @@ impl Hub {
         self.inner.notify.notify_one();
     }
 
-    fn prepare(&self, now: DateTime<Local>) -> Vec<Launch> {
+    fn prepare(&self, now: DateTime) -> Vec<Launch> {
         let Ok(mut state) = self.lock() else { return Vec::new() };
         if !state.enabled && !state.runs.iter().any(|run| run.status == Status::Running) {
             return Vec::new();
@@ -957,7 +957,7 @@ fn start_queued(state: &mut State) {
     }
 }
 
-fn schedule_locked(root: &Path, state: &mut State, now: DateTime<Local>) -> usize {
+fn schedule_locked(root: &Path, state: &mut State, now: DateTime) -> usize {
     let key = cron::minute_key(now);
     let names: Vec<String> = state.catalog.pipelines.keys().cloned().collect();
     let mut added = 0;

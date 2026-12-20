@@ -581,10 +581,8 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1aa79e62e7697b8e29b513a68abacf485adcd1fe8284a4316c5ae868e6633327"
 dependencies = [
  "iana-time-zone",
- "js-sys",
  "num-traits",
  "serde",
- "wasm-bindgen",
  "windows-link",
 ]
 
@@ -718,16 +716,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "144e7f1de087984240b7816d47f698b414979faa6f40839c5b86d6bd47db57b7"
 dependencies = [
  "rustversion",
-]
-
-[[package]]
-name = "core-foundation"
-version = "0.9.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "91e195e091a93c46f7102ec7818a2aa394e1e1771c3ab4825963fa03e45afb8f"
-dependencies = [
- "core-foundation-sys",
- "libc",
 ]
 
 [[package]]
@@ -1059,17 +1047,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9e9de72ce2ad1f90dc62fa25f0f430ef85eb4b0d8fa0be4f30373bc40a21d28e"
 dependencies = [
  "serde_core",
-]
-
-[[package]]
-name = "derivative"
-version = "2.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fcc3dd5e9e9c0b295d6e1e4d811fb6f157d5ffd784b8d202fc62eac8035a770b"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 1.0.109",
 ]
 
 [[package]]
@@ -1721,7 +1698,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "rustls",
- "rustls-native-certs 0.8.5",
+ "rustls-native-certs",
  "rustls-platform-verifier",
  "tokio",
  "tokio-rustls",
@@ -2204,6 +2181,12 @@ name = "libm"
 version = "0.2.16"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b6d2cec3eae94f9f509c767b45932f1ada8350c4bdb85af2fcab4a3c14807981"
+
+[[package]]
+name = "libyaml-rs"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2e126dda6f34391ab7b444f9922055facc83c07a910da3eb16f1e4d9c45dc777"
 
 [[package]]
 name = "libz-ng-sys"
@@ -2696,7 +2679,7 @@ checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
 
 [[package]]
 name = "pinghub-acme"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "anyhow",
  "instant-acme",
@@ -2716,7 +2699,7 @@ dependencies = [
 
 [[package]]
 name = "pinghub-admin"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "arc-swap",
  "argon2",
@@ -2742,11 +2725,10 @@ dependencies = [
  "roxmltree",
  "rust-embed",
  "rustls",
- "rustls-pemfile",
+ "rustls-pki-types",
  "semver",
  "serde",
  "serde_json",
- "serde_yaml",
  "sha2 0.10.9",
  "subtle",
  "tokio",
@@ -2754,26 +2736,27 @@ dependencies = [
  "tracing",
  "webauthn-rs",
  "webpki-roots 1.0.10",
+ "yaml_serde",
 ]
 
 [[package]]
 name = "pinghub-cicd"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
- "chrono",
+ "jiff 1.1.1",
  "libc",
  "serde",
  "serde_json",
- "serde_yaml",
  "sha2 0.10.9",
  "subtle",
  "tokio",
  "tracing",
+ "yaml_serde",
 ]
 
 [[package]]
 name = "pinghub-config"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "arc-swap",
  "base64 0.22.1",
@@ -2784,15 +2767,15 @@ dependencies = [
  "regex",
  "serde",
  "serde_json",
- "serde_yaml",
  "sha2 0.10.9",
  "subtle",
  "thiserror 2.0.21",
+ "yaml_serde",
 ]
 
 [[package]]
 name = "pinghub-host"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "axum",
  "bytes",
@@ -2804,16 +2787,16 @@ dependencies = [
  "pinghub-supervisor",
  "serde",
  "serde_json",
- "serde_yaml",
  "sha2 0.10.9",
  "tokio",
  "tracing",
+ "yaml_serde",
  "zip",
 ]
 
 [[package]]
 name = "pinghub-match"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "ipnet",
  "regex",
@@ -2822,7 +2805,7 @@ dependencies = [
 
 [[package]]
 name = "pinghub-middleware"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "base64 0.22.1",
  "ipnet",
@@ -2834,12 +2817,12 @@ dependencies = [
 
 [[package]]
 name = "pinghub-observe"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "arc-swap",
  "rcgen",
  "rustls",
- "rustls-pemfile",
+ "rustls-pki-types",
  "serde",
  "serde_json",
  "tokio",
@@ -2849,7 +2832,7 @@ dependencies = [
 
 [[package]]
 name = "pinghub-plugin"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -2864,7 +2847,7 @@ dependencies = [
 
 [[package]]
 name = "pinghub-proxy"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -2884,11 +2867,13 @@ dependencies = [
  "pinghub-match",
  "pinghub-middleware",
  "pinghub-observe",
- "pingora",
+ "pingora-core",
+ "pingora-http",
+ "pingora-proxy",
  "pingora-rustls",
  "quinn",
  "rcgen",
- "rustls-pemfile",
+ "rustls-pki-types",
  "sha1 0.10.7",
  "sha2 0.10.9",
  "socket2",
@@ -2901,19 +2886,19 @@ dependencies = [
 
 [[package]]
 name = "pinghub-supervisor"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
- "chrono",
+ "jiff 1.1.1",
  "serde",
  "serde_json",
- "serde_yaml",
  "tokio",
  "tracing",
+ "yaml_serde",
 ]
 
 [[package]]
 name = "pinghub-trust"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -2925,7 +2910,7 @@ dependencies = [
 
 [[package]]
 name = "pinghubd"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -2944,28 +2929,15 @@ dependencies = [
  "pinghub-proxy",
  "pinghub-supervisor",
  "pinghub-trust",
- "pingora",
+ "pingora-core",
+ "pingora-proxy",
  "pingora-rustls",
- "rustls-pemfile",
+ "rustls-pki-types",
  "serde_json",
  "tokio",
  "tracing",
  "tracing-subscriber",
  "windows-sys 0.59.0",
-]
-
-[[package]]
-name = "pingora"
-version = "0.9.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f97ba6539118cd573350647f34c2cd1fc288bd7ac94cb4597b05b3d0272bb5db"
-dependencies = [
- "pingora-cache",
- "pingora-core",
- "pingora-http",
- "pingora-load-balancing",
- "pingora-proxy",
- "pingora-timeout",
 ]
 
 [[package]]
@@ -3013,11 +2985,9 @@ dependencies = [
  "brotli",
  "bstr",
  "bytes",
- "chrono",
  "clap",
  "daemonix",
  "daggy",
- "derivative",
  "flate2",
  "flurry",
  "futures",
@@ -3042,7 +3012,6 @@ dependencies = [
  "rand 0.8.8",
  "regex",
  "serde",
- "serde_yaml",
  "sfv",
  "smallvec",
  "socket2",
@@ -3055,6 +3024,7 @@ dependencies = [
  "unicase",
  "windows-sys 0.59.0",
  "x509-parser 0.16.0",
+ "yaml_serde",
  "zstd 0.14.3",
 ]
 
@@ -3087,37 +3057,6 @@ dependencies = [
  "bytes",
  "http",
  "pingora-error",
-]
-
-[[package]]
-name = "pingora-ketama"
-version = "0.9.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b164b534ff4bed5cc19d676b2bb6287da79f0de07cb696b2b5b92ddfca67136d"
-dependencies = [
- "crc32fast",
-]
-
-[[package]]
-name = "pingora-load-balancing"
-version = "0.9.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cbd4318f1349222fd355029ba59fc387cb955b3ed5c0411137e3c0ee0486b481"
-dependencies = [
- "arc-swap",
- "async-trait",
- "derivative",
- "fnv",
- "futures",
- "http",
- "log",
- "pingora-core",
- "pingora-error",
- "pingora-http",
- "pingora-ketama",
- "pingora-runtime",
- "rand 0.8.8",
- "tokio",
 ]
 
 [[package]]
@@ -3191,16 +3130,13 @@ dependencies = [
 [[package]]
 name = "pingora-rustls"
 version = "0.9.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f9a1bd91fd1adb760a3d44338b4dadc4bb6e8e20357d02ebec0a69811413a2bc"
 dependencies = [
  "log",
  "no_debug",
  "pingora-error",
  "ring",
  "rustls",
- "rustls-native-certs 0.7.3",
- "rustls-pemfile",
+ "rustls-native-certs",
  "rustls-pki-types",
  "tokio-rustls",
 ]
@@ -3775,19 +3711,6 @@ dependencies = [
 
 [[package]]
 name = "rustls-native-certs"
-version = "0.7.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e5bfb394eeed242e909609f56089eecfe5fda225042e8b171791b9c95f5931e5"
-dependencies = [
- "openssl-probe 0.1.6",
- "rustls-pemfile",
- "rustls-pki-types",
- "schannel",
- "security-framework 2.11.1",
-]
-
-[[package]]
-name = "rustls-native-certs"
 version = "0.8.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4a073f5dc7469f984c52ad2752b63b0807745133b6de880b7b64c1ac4c48aec4"
@@ -3795,16 +3718,7 @@ dependencies = [
  "openssl-probe 0.2.1",
  "rustls-pki-types",
  "schannel",
- "security-framework 3.7.0",
-]
-
-[[package]]
-name = "rustls-pemfile"
-version = "2.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dce314e5fee3f39953d46bb63bb8a46d40c2f8fb7cc5a3b6cab2bde9721d6e50"
-dependencies = [
- "rustls-pki-types",
+ "security-framework",
 ]
 
 [[package]]
@@ -3823,16 +3737,16 @@ version = "0.7.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1167586491e2b18b8bfbb293e8180ec17c201c4f076d7cb3070ca964e7598f98"
 dependencies = [
- "core-foundation 0.10.1",
+ "core-foundation",
  "core-foundation-sys",
  "jni",
  "log",
  "once_cell",
  "rustls",
- "rustls-native-certs 0.8.5",
+ "rustls-native-certs",
  "rustls-platform-verifier-android",
  "rustls-webpki",
- "security-framework 3.7.0",
+ "security-framework",
  "security-framework-sys",
  "webpki-root-certs",
  "windows-sys 0.61.2",
@@ -3954,25 +3868,12 @@ dependencies = [
 
 [[package]]
 name = "security-framework"
-version = "2.11.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "897b2245f0b511c87893af39b033e5ca9cce68824c4d7e7630b5a1d339658d02"
-dependencies = [
- "bitflags",
- "core-foundation 0.9.4",
- "core-foundation-sys",
- "libc",
- "security-framework-sys",
-]
-
-[[package]]
-name = "security-framework"
 version = "3.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b7f4bc775c73d9a02cde8bf7b2ec4c9d12743edf609006c7facc23998404cd1d"
 dependencies = [
  "bitflags",
- "core-foundation 0.10.1",
+ "core-foundation",
  "core-foundation-sys",
  "libc",
  "security-framework-sys",
@@ -4108,19 +4009,6 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.9",
-]
-
-[[package]]
-name = "serde_yaml"
-version = "0.9.34+deprecated"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6a8b1a1a2ebf674015cc02edccce75287f1a0130d394307b36743c2f5d504b47"
-dependencies = [
- "indexmap 2.14.2",
- "itoa",
- "ryu",
- "serde",
- "unsafe-libyaml",
 ]
 
 [[package]]
@@ -4346,17 +4234,6 @@ name = "subtle"
 version = "2.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
-
-[[package]]
-name = "syn"
-version = "1.0.109"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "72b64191b275b66ffe2469e8af2c1cfe3bafa67b529ead792a6d0160888b4237"
-dependencies = [
- "proc-macro2",
- "quote",
- "unicode-ident",
-]
 
 [[package]]
 name = "syn"
@@ -4737,12 +4614,6 @@ dependencies = [
  "crypto-common 0.2.2",
  "ctutils",
 ]
-
-[[package]]
-name = "unsafe-libyaml"
-version = "0.2.11"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "673aac59facbab8a9007c7f6108d11f63b603f7cabff99fabf650fea5c32b861"
 
 [[package]]
 name = "untrusted"
@@ -5281,6 +5152,19 @@ dependencies = [
  "rusticata-macros",
  "thiserror 2.0.21",
  "time",
+]
+
+[[package]]
+name = "yaml_serde"
+version = "0.10.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "33b729a08a9a6be689bbad3e2bf8015926db54b6622cc89c3a5f7dc174b9e918"
+dependencies = [
+ "indexmap 2.14.2",
+ "itoa",
+ "libyaml-rs",
+ "ryu",
+ "serde",
 ]
 
 [[package]]

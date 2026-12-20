@@ -378,13 +378,12 @@ where
 
 #[cfg(test)]
 mod tests {
-    use std::io::Cursor;
     use std::time::Duration;
 
     use arc_swap::ArcSwap;
     use pinghub_acme::{ca_pem, issue_local, CertStore};
     use pingora_rustls::{ClientConfig, RootCertStore, ServerName, TlsConnector, WebPkiServerVerifier};
-    use rustls_pemfile::certs;
+    use rustls_pki_types::pem::PemObject;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
@@ -494,7 +493,7 @@ mod tests {
 
         let mut roots = RootCertStore::empty();
         let pem = ca_pem(&store).unwrap();
-        for cert in certs(&mut Cursor::new(pem.as_bytes())) {
+        for cert in rustls_pki_types::CertificateDer::pem_slice_iter(pem.as_bytes()) {
             roots.add(cert.unwrap()).unwrap();
         }
         let verifier = WebPkiServerVerifier::builder(Arc::new(roots)).build().unwrap();
@@ -596,7 +595,7 @@ mod tests {
 
         let mut roots = RootCertStore::empty();
         let pem = ca_pem(&store).unwrap();
-        for cert in certs(&mut Cursor::new(pem.as_bytes())) {
+        for cert in rustls_pki_types::CertificateDer::pem_slice_iter(pem.as_bytes()) {
             roots.add(cert.unwrap()).unwrap();
         }
         let verifier = WebPkiServerVerifier::builder(Arc::new(roots)).build().unwrap();

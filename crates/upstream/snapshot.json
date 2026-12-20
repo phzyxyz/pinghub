@@ -8,14 +8,15 @@
     "a554e713d03b7fc909fc6ca7a67a8c2b637028c7": "Trace arbitrary response bytes safely"
   },
   "base": "f86ffda5d3ae5c3baf5125682138b33b26c01b08",
-  "commit": "948dc86b00d7a372280c76b89b90467a1cad07bd",
+  "commit": "cb5217b2dc1bb11a7c0462f4c756f5108c6d933f",
   "reference": "ebf4bd67ca1a0c70caed46c83cfccef9a13ec046",
   "reviewed": "34bda86c92b486ed09f8fc8b37719b7fdbcaff7d",
   "sha256": {
-    "pingora-core": "daf50dcd4d47492f06b69341e6f028277913c7358ae6ce340a3f70cc2047e414",
+    "pingora-core": "10612dc400e6d0f08d446315643cd6ca3ba5353e06728e78cf2a2ef1fceb9b72",
     "pingora-http": "b50ea93b47b525183c6dc923a2a699fd1277ef2b634c13dfd8360f3b06b6cc51",
     "pingora-pool": "5de0cf01b47b59eab16cb9c51bdf235c1bef92efafc131329b4ceb9f74b80408",
     "pingora-proxy": "74494f69f89371c4737447b8f7e804125793196ce86613350c2bc00d12848227",
+    "pingora-rustls": "df7aec0c6faccc4bca11292a570fb07d7389c5fea9030fe7aeccfe61ee358404",
     "pingora-timeout": "097701e10a13a55f0b4b298aa9603f108c70fbad1bd326ff0b86fe0e0efe4d22"
   }
 }

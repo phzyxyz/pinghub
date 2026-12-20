@@ -10,13 +10,14 @@ import tempfile
 import time
 import urllib.request
 
+from lab_origin import local_origin
 from lab_ports import reserve_tls_port
 
 ROOT = Path(__file__).resolve().parent.parent
 
 
 def exercise(suite):
-    with tempfile.TemporaryDirectory(prefix="pinghub-console-") as directory:
+    with tempfile.TemporaryDirectory(prefix="pinghub-console-") as directory, local_origin() as origin:
         base = Path(directory)
         with ExitStack() as stack:
             ports = []
@@ -25,13 +26,8 @@ def exercise(suite):
                 listener.bind(("127.0.0.1", 0))
                 ports.append(listener.getsockname()[1])
             ports.insert(1, reserve_tls_port(stack))
-            # --demo serves its own whoami. Never rely on someone else's service.
-            probe = stack.enter_context(socket.socket())
-            probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            probe.bind(("127.0.0.1", 3000))
-            probe.listen()
         edge, tls, admin, host = ports
-        config = (ROOT / "config.example.yaml").read_text()
+        config = (ROOT / "config.example.yaml").read_text().replace("http://127.0.0.1:3000", origin)
         for old, new in zip((8080, 8443, 9080), ports):
             config = config.replace(f":{old}", f":{new}")
         data = base / "data"
@@ -39,7 +35,7 @@ def exercise(suite):
         path = data / "config.yaml"
         path.write_text(config)
         env = {k: v for k, v in os.environ.items() if not k.startswith("PINGHUB_")}
-        env.update(PINGHUB_ADMIN_PASSWORD=secrets.token_hex(16), PINGHUB_CICD_ENABLED="true",
+        env.update(PINGHUB_TEST_ORIGIN=origin, PINGHUB_ADMIN_PASSWORD=secrets.token_hex(16), PINGHUB_CICD_ENABLED="true",
                    PINGHUB_URL=f"http://127.0.0.1:{admin}", PINGHUB_PROXY_URL=f"http://127.0.0.1:{edge}",
                    PINGHUB_TLS_URL=f"https://localhost:{tls}", PINGHUB_HOST_ADDRESS=f"127.0.0.1:{host}",
                    PINGHUB_HOST_URL=f"http://127.0.0.1:{host}",
@@ -48,7 +44,7 @@ def exercise(suite):
                    PINGHUB_BROWSER_SMOKE="1" if suite.endswith("-smoke") else "0")
         binary = Path(os.environ["PINGHUB_BIN"]).resolve()
         with (base / "server.log").open("wb") as log:
-            process = subprocess.Popen([str(binary), "--demo", "--config", str(path)], cwd=directory,
+            process = subprocess.Popen([str(binary), "--config", str(path)], cwd=directory,
                                        env=env, stdout=log, stderr=log)
             try:
                 client = urllib.request.build_opener(urllib.request.ProxyHandler({}))

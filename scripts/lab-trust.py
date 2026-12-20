@@ -18,6 +18,7 @@ import sys
 import tempfile
 import time
 
+from lab_origin import local_origin
 from lab_ports import reserve_tls_port
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -82,7 +83,7 @@ def verify_staple(ca, port):
     print("PASS OpenSSL verified the stapled local certificate status over TLS 1.3")
 
 
-def exercise(base):
+def exercise(base, origin):
     env = {k: v for k, v in os.environ.items() if not k.startswith("PINGHUB_")}
     with ExitStack() as stack:
         ports = []
@@ -91,12 +92,8 @@ def exercise(base):
             listener.bind(("127.0.0.1", 0))
             ports.append(listener.getsockname()[1])
         ports.insert(1, reserve_tls_port(stack))
-        probe = stack.enter_context(socket.socket())
-        probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        probe.bind(("127.0.0.1", 3000))
-        probe.listen()
     edge, tls, admin, host = ports
-    config = (ROOT / "config.example.yaml").read_text()
+    config = (ROOT / "config.example.yaml").read_text().replace("http://127.0.0.1:3000", origin)
     for old, new in zip((8080, 8443, 9080), ports):
         config = config.replace(f":{old}", f":{new}")
     data = base / "data"
@@ -146,7 +143,7 @@ def exercise(base):
             client.close()
 
     with (base / "server.log").open("wb") as log:
-        server = subprocess.Popen([BIN, "--demo", "--config", path], cwd=base, env=env,
+        server = subprocess.Popen([BIN, "--config", path], cwd=base, env=env,
                                   stdin=subprocess.DEVNULL, stdout=log, stderr=log)
         try:
             for _ in range(200):
@@ -208,5 +205,5 @@ def exercise(base):
 
 
 if __name__ == "__main__":
-    with tempfile.TemporaryDirectory(prefix="pinghub-trust-") as directory:
-        exercise(Path(directory))
+    with tempfile.TemporaryDirectory(prefix="pinghub-trust-") as directory, local_origin() as origin:
+        exercise(Path(directory), origin)

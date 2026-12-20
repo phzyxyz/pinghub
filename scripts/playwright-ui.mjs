@@ -9,6 +9,7 @@ const playwright = createRequire(new URL("../ui/package.json", import.meta.url))
 
 const { chromium, firefox, webkit } = playwright;
 
+const ORIGIN = process.env.PINGHUB_TEST_ORIGIN || "http://127.0.0.1:3000";
 const BASE = process.env.PINGHUB_URL || "http://127.0.0.1:9080";
 const PROXY = process.env.PINGHUB_PROXY_URL || "http://127.0.0.1:8080";
 const PASSWORD = process.env.PINGHUB_ADMIN_PASSWORD || "pinghub-demo";
@@ -179,7 +180,7 @@ async function deep(browserType, name) {
     await page.goto(BASE + "/#/overview");
     await page.getByRole("link",{name:"Add reverse proxy"}).click();
     const url = page.getByLabel("Service URL");
-    await url.fill("http://127.0.0.1:3000");
+    await url.fill(ORIGIN);
     await page.getByLabel("Route hostname").fill("guide.localhost");
     await page.getByRole("button", {name:"Help", exact:true}).click();
     const guide = page.getByRole("dialog",{name:"Console guide"});
@@ -192,7 +193,7 @@ async function deep(browserType, name) {
     await page.getByLabel("Deployment preview").getByText(/Private CA/).first().waitFor();
     await page.goBack();
     await url.waitFor();
-    if (await url.inputValue() !== "http://127.0.0.1:3000") throw new Error("Review lost draft");
+    if (await url.inputValue() !== ORIGIN) throw new Error("Review lost draft");
     await page.goBack();
     await page.getByRole("heading",{name:"System",exact:true}).waitFor();
     await page.goto(BASE + "/#/deployments");
@@ -238,7 +239,7 @@ async function deep(browserType, name) {
 
   await check(name + " confirms a pending preview once and preserves the form", async () => {
     await page.goto(BASE + "/#/deployments?task=proxy");
-    await page.getByLabel("Service URL").fill("http://127.0.0.1:3000");
+    await page.getByLabel("Service URL").fill(ORIGIN);
     await page.getByLabel("Route hostname").fill("stepup.localhost");
     const endpoint = "**/api/deployments/preview-plan";
     await page.route(endpoint, route => route.fulfill({ status:428, json:{reauth:true} }), {times:1});

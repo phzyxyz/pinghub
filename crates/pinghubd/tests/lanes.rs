@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use pinghub_acme::ca_pem;
 use pinghub_acme::CertStore;
 use pingora_rustls::{ClientConfig, RootCertStore, ServerName, TlsConnector, WebPkiServerVerifier};
-use rustls_pemfile::certs;
+use rustls_pki_types::pem::PemObject;
 
 struct Stop(Option<Child>);
 
@@ -465,7 +465,7 @@ async fn call_grpc(
     let mut tls = loop {
         if let Ok(pem) = ca_pem(&store) {
             let mut roots = RootCertStore::empty();
-            for cert in certs(&mut std::io::Cursor::new(pem.as_bytes())) { roots.add(cert.unwrap()).unwrap(); }
+            for cert in rustls_pki_types::CertificateDer::pem_slice_iter(pem.as_bytes()) { roots.add(cert.unwrap()).unwrap(); }
             pingora_rustls::install_default_crypto_provider();
             let verifier = WebPkiServerVerifier::builder(Arc::new(roots)).build().unwrap();
             let mut config = ClientConfig::builder().dangerous().with_custom_certificate_verifier(verifier).with_no_client_auth();
@@ -525,7 +525,7 @@ fn tunnel_copy(port: u16, storage: &PathBuf) -> Option<String> {
     let store = CertStore::open(storage).ok()?;
     let pem = ca_pem(&store).ok()?;
     let mut roots = RootCertStore::empty();
-    for cert in certs(&mut std::io::Cursor::new(pem.as_bytes())) {
+    for cert in rustls_pki_types::CertificateDer::pem_slice_iter(pem.as_bytes()) {
         roots.add(cert.ok()?).ok()?;
     }
     pingora_rustls::install_default_crypto_provider();

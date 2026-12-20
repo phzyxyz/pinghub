@@ -20,9 +20,11 @@ http.workspace = true
 httparse = "1"
 ipnet.workspace = true
 quinn = "0.11"
-pingora = { workspace = true, features = ["proxy", "rustls"] }
+pingora-core.workspace = true
+pingora-proxy.workspace = true
+pingora-http.workspace = true
 pingora-rustls = "0.9"
-rustls-pemfile = "2"
+rustls-pki-types.workspace = true
 pinghub-acme = { path = "../pinghub-acme" }
 pinghub-config = { path = "../pinghub-config" }
 pinghub-match = { path = "../pinghub-match" }

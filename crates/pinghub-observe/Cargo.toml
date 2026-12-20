@@ -12,7 +12,7 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 serde.workspace = true
 serde_json.workspace = true
 tokio = { workspace = true, features = ["sync", "net", "io-util", "time", "macros", "rt"] }
-rustls-pemfile = "2"
+rustls-pki-types.workspace = true
 tokio-rustls = "0.26"
 webpki-roots = "0.26"
 

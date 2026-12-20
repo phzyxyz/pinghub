@@ -4,7 +4,7 @@ Download the three files for your platform from [GitHub Releases](https://github
 
 ## Linux compatibility
 
-Native archives built for 0.1.2 target glibc 2.34 or newer. Check the
+Native archives built for 0.1.3 target glibc 2.34 or newer. Check the
 host with `getconf GNU_LIBC_VERSION` and match `uname -m` to the archive.
 This requirement applies to the native binaries. The Docker image includes
 its own userspace. A musl-only host needs a different build or a compatible
@@ -38,7 +38,7 @@ Use Python 3.12 or newer and OpenSSL 3 on PATH. Run from the root of the trusted
 ```sh
 archive=/path/to/downloaded-archive
 revision=FULL_COMMIT_FROM_RELEASE
-python3 scripts/release_signature.py verify "$archive" --release 0.1.2 --revision "$revision"
+python3 scripts/release_signature.py verify "$archive" --release 0.1.3 --revision "$revision"
 ```
 
 In Windows PowerShell, use the following commands.
@@ -46,7 +46,7 @@ In Windows PowerShell, use the following commands.
 ```powershell
 $archive = 'C:\Downloads\downloaded-archive'
 $revision = 'FULL_COMMIT_FROM_RELEASE'
-py -3 scripts/release_signature.py verify $archive --release 0.1.2 --revision $revision
+py -3 scripts/release_signature.py verify $archive --release 0.1.3 --revision $revision
 if ($LASTEXITCODE -ne 0) { throw 'Release verification failed' }
 ```
 
@@ -76,9 +76,9 @@ swiftc scripts/release-key.swift -o "$private_dir/release-key"
 Confirm the fingerprint before proceeding. Set `archive`, `revision` and `reviewed_sha256` to the approved values. A digest copied solely from the downloaded receipt does not give independent assurance.
 
 ```sh
-python3 scripts/release_signature.py sign "$archive" --release 0.1.2 --revision "$revision" \
+python3 scripts/release_signature.py sign "$archive" --release 0.1.3 --revision "$revision" \
   --signer "$private_dir/release-key" --handle "$handle" --sha256 "$reviewed_sha256"
-python3 scripts/release_signature.py verify "$archive" --release 0.1.2 --revision "$revision"
+python3 scripts/release_signature.py verify "$archive" --release 0.1.3 --revision "$revision"
 ```
 
 The CLI checks the receipt and archive before asking the hardware to sign. It verifies the detached signature before writing it and refuses to replace one. Recheck the final download on a second machine before announcing a release. These commands never upload artifacts.

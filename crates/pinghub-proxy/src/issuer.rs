@@ -6,9 +6,9 @@ use std::time::Duration;
 use arc_swap::ArcSwap;
 use pinghub_acme::{reconcile, CertStore, ChallengeStore};
 use pinghub_config::CompiledSnapshot;
-use pingora::server::ShutdownWatch;
-use pingora::services::background::BackgroundService;
-use pingora::services::ServiceReadyNotifier;
+use pingora_core::server::ShutdownWatch;
+use pingora_core::services::background::BackgroundService;
+use pingora_core::services::ServiceReadyNotifier;
 
 use crate::tls::CertResolver;
 

@@ -1,6 +1,6 @@
 # Local Pingora changes
 
-These five Apache-2.0 components come from Cloudflare's Pingora 0.9.1
+These six Apache-2.0 components come from Cloudflare's Pingora 0.9.1
 at upstream commit `f86ffda5d3ae5c3baf5125682138b33b26c01b08`.
 The initial import contains the published src trees, Cargo manifests and
 licenses from the following verified crates.io archives.
@@ -11,9 +11,10 @@ licenses from the following verified crates.io archives.
 | pingora-http | 3f38e9e519d53fab09eb320f7be2cd27ef9e66f755eba3bd84cc68852108d841 |
 | pingora-pool | ecda093a10bad5e887d73286f052dd0fc78ad0d6c7654235e507ed0f85b64af1 |
 | pingora-proxy | 8e3d5670490740405ecc8c6f75c3fcbce4d24f7adaffb355ca44550e7918e358 |
+| pingora-rustls | f9a1bd91fd1adb760a3d44338b4dadc4bb6e8e20357d02ebec0a69811413a2bc |
 | pingora-timeout | d58d029af71f7694815494c681f1bb93aa06d83b6fa6a6b42e7154ee0e8e43e4 |
 
-Keep package names and versions visible to dependency review. Review all five
+Keep package names and versions visible to dependency review. Review all six
 components for upstream security changes whenever updating Pingora, refresh
 the checksums and preserve the license files. Use the workspace tests and
 the release inventory checks before shipping any update.
@@ -33,7 +34,7 @@ and review the resulting diff. This imports regular Rust files from the
 specified Git commit, ignoring uncommitted files. The script checks the
 old snapshot first. File set, license and Cargo manifest changes require
 manual review and a separate packaging update. Preserve normalized local
-manifests, refresh the lockfile and verify the five local entries in the
+manifests, refresh the lockfile and verify the six local entries in the
 release inventory. Run the protocol and load gates before promotion.
 Restore the complete last known good snapshot and lockfile together
 if a candidate fails. Reassess any security backports before shipping.
@@ -57,7 +58,7 @@ The manifests disable publishing and omit upstream benchmarks.
 The proxy manifest targets the rustls build used by Pinghub. The core library is a path patch outside
 the workspace to avoid its standalone network tests and dev dependencies.
 The pool, HTTP, timeout and proxy unit tests run in the workspace. The notice generator
-checks that Pingora resolves all five patches at the expected paths.
+checks that Pingora resolves all six patches at the expected paths.
 The proxy uses a bounded, single-sender pipe within each joined exchange.
 The independent injection and custom channels keep their original behavior.
 

@@ -1,7 +1,6 @@
 //! SNI lookup. The handshake only reads an already published map.
 
 use std::collections::HashMap;
-use std::io::Cursor;
 use std::sync::Arc;
 
 use arc_swap::ArcSwap;
@@ -11,12 +10,12 @@ use pingora_rustls::{
     install_default_crypto_provider, ClientCertVerifier, ClientHello, CryptoProvider, ResolvesServerCert, RootCertStore,
     WebPkiClientVerifier,
 };
-use rustls_pemfile::{certs, private_key};
+use rustls_pki_types::pem::PemObject;
 
 pub(crate) fn client_verifier(pem: &str) -> Result<Arc<dyn ClientCertVerifier>, String> {
     let mut roots = RootCertStore::empty();
     let mut found = false;
-    for cert in certs(&mut Cursor::new(pem.as_bytes())) {
+    for cert in rustls_pki_types::CertificateDer::pem_slice_iter(pem.as_bytes()) {
         let cert = cert.map_err(|error| error.to_string())?;
         roots.add(cert).map_err(|error| error.to_string())?;
         found = true;
@@ -138,13 +137,13 @@ fn wildcard_key<'a>(name: &str, buf: &'a mut [u8]) -> Option<&'a str> {
 
 fn certified(cert_pem: &str, key_pem: &str) -> Option<CertifiedKey> {
     install_default_crypto_provider();
-    let chain = certs(&mut Cursor::new(cert_pem.as_bytes()))
+    let chain = rustls_pki_types::CertificateDer::pem_slice_iter(cert_pem.as_bytes())
         .collect::<Result<Vec<_>, _>>()
         .ok()?;
     if chain.is_empty() {
         return None;
     }
-    let key = private_key(&mut Cursor::new(key_pem.as_bytes())).ok()??;
+    let key = rustls_pki_types::PrivateKeyDer::from_pem_slice(key_pem.as_bytes()).ok()?;
     let provider = CryptoProvider::get_default()?;
     let signing = provider.key_provider.load_private_key(key).ok()?;
     Some(CertifiedKey::new(chain, signing))

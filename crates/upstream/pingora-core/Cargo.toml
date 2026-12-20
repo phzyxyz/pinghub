@@ -96,20 +96,12 @@ version = "1.12.0"
 [dependencies.bytes]
 version = "1.0"
 
-[dependencies.chrono]
-version = "~0.4.31"
-features = ["alloc"]
-default-features = false
-
 [dependencies.clap]
 version = "4.5"
 features = ["derive"]
 
 [dependencies.daggy]
 version = "0.8"
-
-[dependencies.derivative]
-version = "2.2.0"
 
 [dependencies.flate2]
 version = "1"
@@ -212,7 +204,8 @@ version = "1.0"
 features = ["derive"]
 
 [dependencies.serde_yaml]
-version = "0.9"
+package = "yaml_serde"
+version = "0.10.7"
 
 [dependencies.sfv]
 version = "0.10.4"

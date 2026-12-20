@@ -1,7 +1,7 @@
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use chrono::{DateTime, Local, NaiveDateTime, SecondsFormat, TimeZone};
+use jiff::{civil::DateTime, tz::TimeZone, Timestamp};
 
 use crate::model::{LogRetention, ServiceSpec, MAX_LOG_BACKUPS};
 
@@ -57,10 +57,13 @@ pub(crate) fn append(
 ) {
     let mut record = format!("[{instance}] {text}\n");
     if timestamped {
-        if let Some(timestamp) = DateTime::from_timestamp_millis(at_ms as i64) {
-            let prefix = timestamp
-                .with_timezone(&Local)
-                .to_rfc3339_opts(SecondsFormat::Millis, true);
+        if let Some(timestamp) = i64::try_from(at_ms).ok().and_then(|ms| Timestamp::from_millisecond(ms).ok()) {
+            let local = timestamp.to_zoned_datetime(TimeZone::system());
+            let prefix = if local.offset() == jiff::tz::Offset::UTC {
+                local.strftime("%Y-%m-%dT%H:%M:%S%.3fZ").to_string()
+            } else {
+                local.strftime("%Y-%m-%dT%H:%M:%S%.3f%:z").to_string()
+            };
             record.insert_str(0, &format!("{prefix} "));
         }
     }
@@ -107,14 +110,11 @@ pub fn parse_log_line(line: &str) -> Option<(Option<u64>, u32, &str)> {
     let time = if time.is_empty() {
         None
     } else {
-        let ms = match DateTime::parse_from_rfc3339(time) {
-            Ok(timestamp) => timestamp.timestamp_millis(),
+        let ms = match time.parse::<Timestamp>() {
+            Ok(timestamp) => timestamp.as_millisecond(),
             Err(_) => {
-                let local = NaiveDateTime::parse_from_str(time, "%Y-%m-%d %H:%M:%S").ok()?;
-                Local
-                    .from_local_datetime(&local)
-                    .single()?
-                    .timestamp_millis()
+                let local = DateTime::strptime("%Y-%m-%d %H:%M:%S", time).ok()?;
+                TimeZone::system().to_ambiguous_timestamp(local).unambiguous().ok()?.as_millisecond()
             }
         };
         Some(u64::try_from(ms).ok()?)

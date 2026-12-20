@@ -2,15 +2,14 @@
 //! config version, then reused for every dial.
 
 use std::collections::HashMap;
-use std::io::Cursor;
 use std::sync::Arc;
 
 use arc_swap::ArcSwap;
 use pinghub_config::{CompiledSnapshot, UpstreamTls};
-use pingora::upstreams::peer::HttpPeer;
-use pingora::utils::tls::{parse_x509, CertKey, WrappedX509};
+use pingora_core::upstreams::peer::HttpPeer;
+use pingora_core::utils::tls::{parse_x509, CertKey, WrappedX509};
 use pingora_rustls::{install_default_crypto_provider, CertificateDer, ClientConfig, PrivateKeyDer, RootCertStore};
-use rustls_pemfile::{certs, private_key};
+use rustls_pki_types::pem::PemObject;
 use x509_parser::prelude::FromDer;
 
 pub struct UpstreamMaterial {
@@ -144,7 +143,7 @@ fn parse_upstream_tls(tls: &UpstreamTls) -> Result<UpstreamMaterial, ()> {
     let ca = if tls.ca_pem.trim().is_empty() {
         None
     } else {
-        let ders = certs(&mut Cursor::new(tls.ca_pem.as_bytes())).collect::<Result<Vec<_>, _>>().map_err(|_| ())?;
+        let ders = rustls_pki_types::CertificateDer::pem_slice_iter(tls.ca_pem.as_bytes()).collect::<Result<Vec<_>, _>>().map_err(|_| ())?;
         if ders.is_empty() {
             return Err(());
         }
@@ -161,11 +160,11 @@ fn parse_upstream_tls(tls: &UpstreamTls) -> Result<UpstreamMaterial, ()> {
     let cert = if tls.cert_pem.trim().is_empty() {
         None
     } else {
-        let ders = certs(&mut Cursor::new(tls.cert_pem.as_bytes())).collect::<Result<Vec<_>, _>>().map_err(|_| ())?;
+        let ders = rustls_pki_types::CertificateDer::pem_slice_iter(tls.cert_pem.as_bytes()).collect::<Result<Vec<_>, _>>().map_err(|_| ())?;
         if ders.is_empty() {
             return Err(());
         }
-        let key = private_key(&mut Cursor::new(tls.key_pem.as_bytes())).map_err(|_| ())?.ok_or(())?;
+        let key = rustls_pki_types::PrivateKeyDer::from_pem_slice(tls.key_pem.as_bytes()).map_err(|_| ())?;
         let mut chain = Vec::with_capacity(ders.len());
         for der in ders {
             let raw = der.as_ref().to_vec();
@@ -285,11 +284,11 @@ http:
         use pinghub_acme::ChallengeStore;
         use pinghub_middleware::ChainEnv;
         use pinghub_observe::{LogHub, Metrics};
-        use pingora::proxy::http_proxy;
-        use pingora::server::configuration::ServerConf;
+        use pingora_proxy::http_proxy;
+        use pingora_core::server::configuration::ServerConf;
         use pingora_rustls::{install_default_crypto_provider, CertificateDer, RootCertStore, ServerConfig, TlsAcceptor, WebPkiClientVerifier};
         use rcgen::{BasicConstraints, CertificateParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose, IsCa, KeyPair, KeyUsagePurpose};
-        use rustls_pemfile::{certs, private_key};
+        use rustls_pki_types::pem::PemObject;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::TcpListener;
 
@@ -309,12 +308,12 @@ http:
         let (client_pem, client_key) = signed(&ca_pem, &ca_key_pem, "pinghub", ExtendedKeyUsagePurpose::ClientAuth);
 
         let mut roots = RootCertStore::empty();
-        for cert in certs(&mut Cursor::new(ca_pem.as_bytes())) {
+        for cert in rustls_pki_types::CertificateDer::pem_slice_iter(ca_pem.as_bytes()) {
             roots.add(cert.unwrap()).unwrap();
         }
         let verifier = WebPkiClientVerifier::builder(Arc::new(roots)).build().unwrap();
-        let server_chain: Vec<CertificateDer> = certs(&mut Cursor::new(server_pem.as_bytes())).collect::<Result<Vec<_>, _>>().unwrap();
-        let server_private = private_key(&mut Cursor::new(server_key.as_bytes())).unwrap().unwrap();
+        let server_chain: Vec<CertificateDer> = rustls_pki_types::CertificateDer::pem_slice_iter(server_pem.as_bytes()).collect::<Result<Vec<_>, _>>().unwrap();
+        let server_private = rustls_pki_types::PrivateKeyDer::from_pem_slice(server_key.as_bytes()).unwrap();
         let mut server_config = ServerConfig::builder()
             .with_client_cert_verifier(verifier)
             .with_single_cert(server_chain, server_private)

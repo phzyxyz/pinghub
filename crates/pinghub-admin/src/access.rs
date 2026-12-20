@@ -1,3 +1,4 @@
+use rustls_pki_types::pem::PemObject;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
@@ -291,10 +292,10 @@ async fn refresh(groups: Group) -> Vec<(Vec<Arc<str>>, &'static str)> {
 fn client() -> Result<HttpsClient, &'static str> {
     let mut roots = RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     if let Some(path) = std::env::var_os("PINGHUB_JWKS_ROOT_CA") {
-        let mut file = std::io::BufReader::new(
+        let file = std::io::BufReader::new(
             std::fs::File::open(path).map_err(|_| "Could not open the private JWKS CA.")?,
         );
-        let certificates = rustls_pemfile::certs(&mut file)
+        let certificates = rustls_pki_types::CertificateDer::pem_reader_iter(file)
             .collect::<Result<Vec<_>, _>>()
             .map_err(|_| "The private JWKS CA is invalid.")?;
         if certificates.is_empty()

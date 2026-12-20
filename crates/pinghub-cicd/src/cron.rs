@@ -1,7 +1,7 @@
 //! Five-field cron, plus the `@hourly` shortcuts. Day-of-month and day-of-week
 //! combine the way Vixie cron does: if both are restricted, either match is enough.
 
-use chrono::{DateTime, Datelike, Local, Timelike};
+use jiff::civil::DateTime;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Cron {
@@ -46,7 +46,7 @@ impl Cron {
         })
     }
 
-    pub fn matches(&self, when: DateTime<Local>) -> bool {
+    pub fn matches(&self, when: DateTime) -> bool {
         if !self.minute.values[when.minute() as usize] || !self.hour.values[when.hour() as usize] {
             return false;
         }
@@ -54,7 +54,7 @@ impl Cron {
             return false;
         }
         let day_ok = self.day.values[when.day() as usize];
-        let dow = when.weekday().num_days_from_sunday() as usize;
+        let dow = when.weekday().to_sunday_zero_offset() as usize;
         let dow_ok = self.weekday.values[dow];
         match (self.day.star, self.weekday.star) {
             (true, true) => true,
@@ -147,7 +147,7 @@ fn token(raw: &str, min: u32, max: u32, names: &[(&str, u32)]) -> Result<u32, St
     Ok(value)
 }
 
-pub fn minute_key(when: DateTime<Local>) -> String {
+pub fn minute_key(when: DateTime) -> String {
     format!(
         "{:04}-{:02}-{:02} {:02}:{:02}",
         when.year(),

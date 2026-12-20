@@ -50,10 +50,10 @@ use pinghub_observe::{
     now_millis, AccessEvent, GrpcOutcome, HttpVersion, Lane, LogHub, Metrics,
     RequestProtocol, SessionBytes, TraceHub,
 };
-use pingora::protocols::{TcpKeepalive, ALPN};
-use pingora::proxy::{FailToProxy, ProxyHttp, Session};
-use pingora::upstreams::peer::HttpPeer;
-use pingora::{Error, ErrorSource, ErrorType, Result};
+use pingora_core::protocols::{TcpKeepalive, ALPN};
+use pingora_proxy::{FailToProxy, ProxyHttp, Session};
+use pingora_core::upstreams::peer::HttpPeer;
+use pingora_core::{Error, ErrorSource, ErrorType, Result};
 use pingora_rustls::ResolvesServerCert;
 
 pub use health::HealthLoop;
@@ -111,8 +111,8 @@ pub const KEEPALIVE_REQUESTS: u32 = 1000;
 pub const H2_STREAM_WINDOW: u32 = 8 * 1024 * 1024;
 pub const H2_CONNECTION_WINDOW: u32 = 16 * 1024 * 1024;
 
-pub fn limit_keepalive(proxy: &mut pingora::proxy::HttpProxy<Hub>, requests: u32) {
-    let mut options = pingora::apps::HttpServerOptions::default();
+pub fn limit_keepalive(proxy: &mut pingora_proxy::HttpProxy<Hub>, requests: u32) {
+    let mut options = pingora_core::apps::HttpServerOptions::default();
     // Pingora stores remaining reuses, so a budget of N starts one below that.
     options.keepalive_request_limit = Some(requests.saturating_sub(1));
     options.h2_idle_timeout = Some(Duration::from_secs(60));
@@ -120,8 +120,8 @@ pub fn limit_keepalive(proxy: &mut pingora::proxy::HttpProxy<Hub>, requests: u32
     proxy.h2_options = Some(tuned_h2());
 }
 
-fn tuned_h2() -> pingora::protocols::http::v2::server::H2Options {
-    let mut options = pingora::protocols::http::v2::server::default_h2_options();
+fn tuned_h2() -> pingora_core::protocols::http::v2::server::H2Options {
+    let mut options = pingora_core::protocols::http::v2::server::default_h2_options();
     options.initial_window_size(H2_STREAM_WINDOW);
     options.initial_connection_window_size(H2_CONNECTION_WINDOW);
     options.max_header_list_size(HEADER_BUDGET as u32);
@@ -1021,7 +1021,7 @@ impl ProxyHttp for Hub {
 
     // Compression and caching are handled by Hub's own policy-aware filters.
     // Do not construct a disabled Pingora compressor on every downstream request.
-    fn init_downstream_modules(&self, _modules: &mut pingora::modules::http::HttpModules) {}
+    fn init_downstream_modules(&self, _modules: &mut pingora_core::modules::http::HttpModules) {}
 
     fn allow_serial_h1(&self) -> bool {
         true
@@ -1193,7 +1193,7 @@ impl ProxyHttp for Hub {
         &self,
         session: &Session,
         ctx: &Self::CTX,
-    ) -> Result<Option<pingora::http::H1Forwarding>> {
+    ) -> Result<Option<pingora_http::H1Forwarding>> {
         let req = session.as_downstream().req_header();
         if ctx.headers_rewritten
             || !ctx.strip_request.is_empty()
@@ -1213,7 +1213,7 @@ impl ProxyHttp for Hub {
     async fn upstream_request_filter(
         &self,
         session: &mut Session,
-        upstream: &mut pingora::http::RequestHeader,
+        upstream: &mut pingora_http::RequestHeader,
         ctx: &mut Self::CTX,
     ) -> Result<()> {
         let current = session.as_downstream().req_header();
@@ -1293,7 +1293,7 @@ impl ProxyHttp for Hub {
     async fn upstream_response_filter(
         &self,
         _session: &mut Session,
-        upstream: &mut pingora::http::ResponseHeader,
+        upstream: &mut pingora_http::ResponseHeader,
         ctx: &mut Self::CTX,
     ) -> Result<()> {
         let status = upstream.status.as_u16();
@@ -1330,7 +1330,7 @@ impl ProxyHttp for Hub {
     async fn response_filter(
         &self,
         _session: &mut Session,
-        upstream: &mut pingora::http::ResponseHeader,
+        upstream: &mut pingora_http::ResponseHeader,
         ctx: &mut Self::CTX,
     ) -> Result<()> {
         let response_scan = scan_response(upstream, HEADER_BUDGET);
@@ -1578,11 +1578,11 @@ impl ProxyHttp for Hub {
             }
         }
         if let Ok(value) = http::HeaderValue::from_str(ctx.request_id.as_str()) {
-            upstream.insert_static(const { pingora::http::StaticName::new("x-request-id") }, value)?;
+            upstream.insert_static(const { pingora_http::StaticName::new("x-request-id") }, value)?;
         }
         if ctx.h3_port != 0 {
             if let Some(value) = alt_svc_value(ctx.h3_port) {
-                let _ = upstream.insert_static(const { pingora::http::StaticName::new("alt-svc") }, value);
+                let _ = upstream.insert_static(const { pingora_http::StaticName::new("alt-svc") }, value);
             }
         }
         // Examine the final field names, including middleware and cached
@@ -1604,7 +1604,7 @@ impl ProxyHttp for Hub {
         }
         add_hsts(upstream, shown_scheme(ctx), shown_host(ctx));
         let via = if ordinary { http::HeaderValue::from_static("1.1 pinghub") } else { stamp_via(&upstream.headers) };
-        upstream.insert_static(const { pingora::http::StaticName::new("via") }, via)?;
+        upstream.insert_static(const { pingora_http::StaticName::new("via") }, via)?;
         Ok(())
     }
 
@@ -1997,7 +1997,7 @@ fn sample(percent: u8) -> bool {
 }
 
 /// Cache-Control and Vary decide whether the response is stored. The other headers stay unread.
-fn cache_decision_headers(upstream: &pingora::http::ResponseHeader) -> Vec<(String, String)> {
+fn cache_decision_headers(upstream: &pingora_http::ResponseHeader) -> Vec<(String, String)> {
     let mut out = Vec::new();
     for name in ["cache-control", "vary"] {
         for value in upstream.headers.get_all(name) {
@@ -2009,7 +2009,7 @@ fn cache_decision_headers(upstream: &pingora::http::ResponseHeader) -> Vec<(Stri
     out
 }
 
-fn stored_response_headers(upstream: &pingora::http::ResponseHeader) -> Vec<(String, String)> {
+fn stored_response_headers(upstream: &pingora_http::ResponseHeader) -> Vec<(String, String)> {
     upstream
         .headers
         .iter()
@@ -2145,7 +2145,7 @@ fn weaken_etag_list(headers: &mut [(Arc<str>, Arc<str>)]) {
     }
 }
 
-fn weaken_response_etag(header: &mut pingora::http::ResponseHeader) {
+fn weaken_response_etag(header: &mut pingora_http::ResponseHeader) {
     let Some(value) = header.headers.get("etag").and_then(|value| value.to_str().ok()) else { return };
     let trimmed = value.trim();
     if !trimmed.get(..2).is_some_and(|prefix| prefix.eq_ignore_ascii_case("W/")) {
@@ -2386,7 +2386,7 @@ async fn answer_bytes(session: &mut Session, status: u16, headers: &[(&str, &str
 }
 
 async fn send_answer(session: &mut Session, status: u16, headers: &[(&str, &str)], body: Bytes, request_id: &str) -> Result<()> {
-    let mut response = pingora::http::ResponseHeader::build(status, Some(headers.len() + 3))?;
+    let mut response = pingora_http::ResponseHeader::build(status, Some(headers.len() + 3))?;
     let _ = response.insert_header("content-length", body.len().to_string());
     let _ = response.insert_header("server", "pinghub");
     if !request_id.is_empty() {
@@ -2627,7 +2627,7 @@ fn write_port(port: u16, buf: &mut [u8]) -> Option<usize> {
 // The four fields have the same lifetime. Share one immutable payload
 // across them, but validate each value before replacing any inbound field.
 // Shared by the mutable filter and the append-only HTTP/1 writer.
-fn forwarding_fields(ctx: &Ctx, headers: &http::HeaderMap) -> Result<pingora::http::H1Forwarding> {
+fn forwarding_fields(ctx: &Ctx, headers: &http::HeaderMap) -> Result<pingora_http::H1Forwarding> {
     let mut ip_buf = [0u8; 64];
     let client = format_ip(ctx.client_ip, &mut ip_buf);
     let scheme = shown_scheme(ctx);
@@ -2650,7 +2650,7 @@ fn forwarding_fields(ctx: &Ctx, headers: &http::HeaderMap) -> Result<pingora::ht
             .map_err(|_| Error::explain(ErrorType::HTTPStatus(400), "invalid forwarding scheme"))?,
     };
     let via = stamp_via(headers);
-    Ok(pingora::http::H1Forwarding {
+    Ok(pingora_http::H1Forwarding {
         id,
         client: address.clone(),
         real_ip: address,
@@ -2864,11 +2864,11 @@ fn is_trusted(trusted: &[IpNet], ip: IpAddr) -> bool {
     trusted.iter().any(|net| net.contains(&ip))
 }
 
-fn request_target_len(header: &pingora::http::RequestHeader) -> usize {
+fn request_target_len(header: &pingora_http::RequestHeader) -> usize {
     header.uri.path().len().saturating_add(header.uri.query().map(|query| query.len().saturating_add(1)).unwrap_or(0))
 }
 
-fn header_block(header: &pingora::http::RequestHeader, limit: usize) -> (usize, usize) {
+fn header_block(header: &pingora_http::RequestHeader, limit: usize) -> (usize, usize) {
     let scan = scan_request(header, limit);
     (scan.bytes, scan.count)
 }
@@ -2900,7 +2900,7 @@ impl RequestScan<'_> {
     }
 }
 
-fn scan_request<'a>(header: &'a pingora::http::RequestHeader, byte_limit: usize) -> RequestScan<'a> {
+fn scan_request<'a>(header: &'a pingora_http::RequestHeader, byte_limit: usize) -> RequestScan<'a> {
     let mut scan = RequestScan {
         bytes: 0,
         count: 0,
@@ -2990,7 +2990,7 @@ fn lane_from_parts(websocket: bool, content_type: &str, accept: &str, last_event
     Lane::Http
 }
 
-fn header_block_len(header: &pingora::http::RequestHeader, limit: usize) -> usize {
+fn header_block_len(header: &pingora_http::RequestHeader, limit: usize) -> usize {
     header_block(header, limit).0
 }
 
@@ -3098,7 +3098,7 @@ fn cacheable_status(status: u16) -> bool {
     matches!(status, 200 | 301 | 302 | 307 | 308 | 404)
 }
 
-fn expects_continue(header: &pingora::http::RequestHeader) -> bool {
+fn expects_continue(header: &pingora_http::RequestHeader) -> bool {
     header.headers.get_all("expect").iter().any(|value| {
         value.to_str().ok().is_some_and(|text| {
             text.split(',').any(|part| part.trim().eq_ignore_ascii_case("100-continue"))
@@ -3115,7 +3115,7 @@ fn accepted_encoding(ctx: &Ctx) -> &str {
     ctx.accept_encoding.as_str()
 }
 
-fn header_pairs(header: &pingora::http::RequestHeader) -> Vec<(String, String)> {
+fn header_pairs(header: &pingora_http::RequestHeader) -> Vec<(String, String)> {
     header
         .headers
         .iter()
@@ -3128,7 +3128,7 @@ fn header_pairs(header: &pingora::http::RequestHeader) -> Vec<(String, String)> 
         .collect()
 }
 
-fn named_header_pairs(header: &pingora::http::RequestHeader, names: &[Arc<str>]) -> Vec<(String, String)> {
+fn named_header_pairs(header: &pingora_http::RequestHeader, names: &[Arc<str>]) -> Vec<(String, String)> {
     header
         .headers
         .iter()
@@ -3192,7 +3192,7 @@ impl ResponseScan {
     }
 }
 
-fn scan_response(header: &pingora::http::ResponseHeader, byte_limit: usize) -> ResponseScan {
+fn scan_response(header: &pingora_http::ResponseHeader, byte_limit: usize) -> ResponseScan {
     let mut scan = ResponseScan {
         bytes: 0,
         count: 0,
@@ -3363,8 +3363,8 @@ struct ProxyPreface {
 }
 
 #[async_trait]
-impl pingora::connectors::l4::Connect for ProxyPreface {
-    async fn connect(&self, addr: &pingora::protocols::l4::socket::SocketAddr) -> Result<pingora::protocols::l4::stream::Stream> {
+impl pingora_core::connectors::l4::Connect for ProxyPreface {
+    async fn connect(&self, addr: &pingora_core::protocols::l4::socket::SocketAddr) -> Result<pingora_core::protocols::l4::stream::Stream> {
         let Some(addr) = addr.as_inet().copied() else {
             return Err(Error::explain(ErrorType::InternalError, "proxy protocol needs a tcp address"));
         };
@@ -3429,7 +3429,7 @@ fn client_cert_header(name: &str) -> bool {
     name.eq_ignore_ascii_case("x-client-cert-sha256") || name.eq_ignore_ascii_case("x-client-cert-subject")
 }
 
-fn drop_spoofed_request_headers(upstream: &mut pingora::http::RequestHeader) {
+fn drop_spoofed_request_headers(upstream: &mut pingora_http::RequestHeader) {
     const UNTRUSTED: [&str; 3] = ["expect", "x-client-cert-sha256", "x-client-cert-subject"];
     // HeaderMap keys are canonical lower case. Skip negative lookups in
     // both maps when none of the fields are present.
@@ -3440,7 +3440,7 @@ fn drop_spoofed_request_headers(upstream: &mut pingora::http::RequestHeader) {
     }
 }
 
-fn scrub_forwarded_request(upstream: &mut pingora::http::RequestHeader, websocket: bool) {
+fn scrub_forwarded_request(upstream: &mut pingora_http::RequestHeader, websocket: bool) {
     let mut stack = [[0u8; 64]; 4];
     let mut lens = [0u8; 4];
     let mut used = 0usize;
@@ -3504,12 +3504,12 @@ fn keep_for_upstream(name: &str, websocket: bool) -> bool {
     !hop_by_hop(name)
 }
 
-fn response_header_block(header: &pingora::http::ResponseHeader, limit: usize) -> (usize, usize) {
+fn response_header_block(header: &pingora_http::ResponseHeader, limit: usize) -> (usize, usize) {
     let scan = scan_response(header, limit);
     (scan.bytes, scan.count)
 }
 
-fn write_rate_headers(upstream: &mut pingora::http::ResponseHeader, rate: &RateStamp) {
+fn write_rate_headers(upstream: &mut pingora_http::ResponseHeader, rate: &RateStamp) {
     use std::fmt::Write;
     let mut put = |name: &'static str, value: u64| {
         let mut buf = [0u8; 20];
@@ -3529,13 +3529,13 @@ fn write_rate_headers(upstream: &mut pingora::http::ResponseHeader, rate: &RateS
     put("x-ratelimit-reset", rate.reset_unix);
 }
 
-fn hide_named_headers(header: &mut pingora::http::ResponseHeader, names: &[String]) {
+fn hide_named_headers(header: &mut pingora_http::ResponseHeader, names: &[String]) {
     for name in names {
         header.remove_header(name.as_str());
     }
 }
 
-fn clear_response_headers(header: &mut pingora::http::ResponseHeader) {
+fn clear_response_headers(header: &mut pingora_http::ResponseHeader) {
     while let Some(name) = header.headers.keys().next().cloned() {
         header.remove_header(&name);
     }
@@ -3576,7 +3576,7 @@ fn stamp_via(headers: &http::HeaderMap) -> http::HeaderValue {
     }
 }
 
-fn rewrite_cookie_domains(header: &mut pingora::http::ResponseHeader, upstream_host: &str, public_host: &str, https: bool) {
+fn rewrite_cookie_domains(header: &mut pingora_http::ResponseHeader, upstream_host: &str, public_host: &str, https: bool) {
     let needs = header.headers.get_all("set-cookie").iter().any(|value| {
         value.to_str().is_ok_and(|cookie| cookie_needs_work(cookie, upstream_host, public_host, https))
     });
@@ -3691,14 +3691,14 @@ fn rewrite_location(location: &str, upstream_host: &str, upstream_port: u16, sch
     Some(format!("{scheme}://{public_host}{tail}"))
 }
 
-fn add_hsts(header: &mut pingora::http::ResponseHeader, scheme: &str, host: &str) {
+fn add_hsts(header: &mut pingora_http::ResponseHeader, scheme: &str, host: &str) {
     if !scheme.eq_ignore_ascii_case("https") || !public_https_host(host) {
         return;
     }
     if header.headers.contains_key(http::header::STRICT_TRANSPORT_SECURITY) {
         return;
     }
-    let _ = header.insert_static(const { pingora::http::StaticName::new("strict-transport-security") }, http::HeaderValue::from_static("max-age=15552000"));
+    let _ = header.insert_static(const { pingora_http::StaticName::new("strict-transport-security") }, http::HeaderValue::from_static("max-age=15552000"));
 }
 
 fn public_https_host(host: &str) -> bool {
@@ -3725,18 +3725,18 @@ fn ordinary_response_fields(headers: &http::HeaderMap) -> bool {
     })
 }
 
-fn hide_origin_identity(header: &mut pingora::http::ResponseHeader) {
+fn hide_origin_identity(header: &mut pingora_http::ResponseHeader) {
     for name in ORIGIN_IDENTITY {
         header.remove_header(name);
     }
     stamp_server(header);
 }
 
-fn stamp_server(header: &mut pingora::http::ResponseHeader) {
-    let _ = header.insert_static(const { pingora::http::StaticName::new("server") }, http::HeaderValue::from_static("pinghub"));
+fn stamp_server(header: &mut pingora_http::ResponseHeader) {
+    let _ = header.insert_static(const { pingora_http::StaticName::new("server") }, http::HeaderValue::from_static("pinghub"));
 }
 
-fn strip_response_hops(header: &mut pingora::http::ResponseHeader) {
+fn strip_response_hops(header: &mut pingora_http::ResponseHeader) {
     if header.status.as_u16() == 101 {
         return;
     }
@@ -3915,7 +3915,7 @@ mod header_tests {
 
     #[test]
     fn a_cached_response_copies_only_the_headers_it_keeps() {
-        let mut header = pingora::http::ResponseHeader::build(200, None).unwrap();
+        let mut header = pingora_http::ResponseHeader::build(200, None).unwrap();
         header.insert_header("content-type", "text/plain").unwrap();
         header.insert_header("cache-control", "max-age=10").unwrap();
         header.insert_header("connection", "close").unwrap();
@@ -3924,7 +3924,7 @@ mod header_tests {
         let stored = super::stored_response_headers(&header);
         assert!(stored.iter().any(|(name, value)| name.eq_ignore_ascii_case("content-type") && value == "text/plain"));
         assert!(stored.iter().all(|(name, _)| !name.eq_ignore_ascii_case("connection") && !name.eq_ignore_ascii_case("x-cache")));
-        let mut hidden = pingora::http::ResponseHeader::build(200, None).unwrap();
+        let mut hidden = pingora_http::ResponseHeader::build(200, None).unwrap();
         hidden.insert_header("cache-control", "no-store").unwrap();
         hidden.insert_header("content-type", "text/plain").unwrap();
         assert_eq!(super::cache_ttl(&super::cache_decision_headers(&hidden), 30), None);
@@ -3932,7 +3932,7 @@ mod header_tests {
 
     #[test]
     fn an_upstream_timeout_is_retried_until_the_client_is_answered() {
-        use pingora::ErrorType;
+        use pingora_core::ErrorType;
         assert!(matches!(super::upstream_status_action(200, false, &[]), super::StatusAction::Recover));
         assert!(matches!(super::upstream_status_action(404, true, &[]), super::StatusAction::Recover));
         assert!(matches!(super::upstream_status_action(500, true, &[]), super::StatusAction::Recover));
@@ -3963,7 +3963,7 @@ mod header_tests {
 
     #[test]
     fn a_hidden_upstream_header_is_removed_before_added_headers() {
-        let mut header = pingora::http::ResponseHeader::build(200, None).unwrap();
+        let mut header = pingora_http::ResponseHeader::build(200, None).unwrap();
         header.insert_header("x-backend", "secret").unwrap();
         header.insert_header("x-trace", "keep").unwrap();
         super::hide_named_headers(&mut header, &["x-backend".into()]);
@@ -4032,7 +4032,7 @@ mod header_tests {
 
     #[test]
     fn a_rejected_response_drops_headers_without_a_name_list() {
-        let mut header = pingora::http::ResponseHeader::build(200, None).unwrap();
+        let mut header = pingora_http::ResponseHeader::build(200, None).unwrap();
         header.insert_header("x-one", "a").unwrap();
         header.insert_header("x-two", "b").unwrap();
         header.insert_header("content-type", "text/plain").unwrap();
@@ -4042,7 +4042,7 @@ mod header_tests {
 
     #[test]
     fn a_rate_stamp_is_written_from_numbers() {
-        let mut header = pingora::http::ResponseHeader::build(200, None).unwrap();
+        let mut header = pingora_http::ResponseHeader::build(200, None).unwrap();
         write_rate_headers(
             &mut header,
             &pinghub_middleware::RateStamp { limit: 10, remaining: 7, reset_secs: 3, reset_unix: 99 },
@@ -4071,9 +4071,9 @@ mod header_tests {
         assert_eq!(std::sync::Arc::strong_count(&body), 1);
     }
 
-    use pingora::protocols::l4::stream::Stream;
-    use pingora::proxy::Session;
-    use pingora::upstreams::peer::HttpPeer;
+    use pingora_core::protocols::l4::stream::Stream;
+    use pingora_proxy::Session;
+    use pingora_core::upstreams::peer::HttpPeer;
     use std::time::Duration;
     use pinghub_observe::Lane;
 
@@ -4121,15 +4121,15 @@ mod header_tests {
     fn an_upstream_connection_is_reused_and_does_not_wait_forever() {
         let mut peer = HttpPeer::new("127.0.0.1:9", false, String::new());
         tune_upstream(&mut peer, Duration::from_secs(1), Lane::Http, false);
-        assert_eq!(peer.options.alpn, pingora::protocols::ALPN::H1);
+        assert_eq!(peer.options.alpn, pingora_core::protocols::ALPN::H1);
         assert_eq!(peer.options.max_h2_streams, 1);
         assert!(peer.options.h2_ping_interval.is_none());
         tune_upstream(&mut peer, Duration::from_secs(1), Lane::Grpc, false);
-        assert_eq!(peer.options.alpn, pingora::protocols::ALPN::H2);
+        assert_eq!(peer.options.alpn, pingora_core::protocols::ALPN::H2);
         assert_eq!(peer.options.max_h2_streams, 100);
         assert_eq!(peer.options.h2_ping_interval, Some(Duration::from_secs(30)));
         tune_upstream(&mut peer, Duration::from_secs(1), Lane::Http, true);
-        assert_eq!(peer.options.alpn, pingora::protocols::ALPN::H2H1);
+        assert_eq!(peer.options.alpn, pingora_core::protocols::ALPN::H2H1);
         assert_eq!(peer.options.max_h2_streams, 100);
         assert_eq!(peer.options.h2_ping_interval, Some(Duration::from_secs(30)));
         assert_eq!(peer.options.h2_stream_window_size, Some(super::H2_STREAM_WINDOW));
@@ -4283,7 +4283,7 @@ mod header_tests {
 
     #[test]
     fn ordinary_response_checks_final_names_before_skipping_rewrites() {
-        let mut h = pingora::http::ResponseHeader::build(200, None).unwrap();
+        let mut h = pingora_http::ResponseHeader::build(200, None).unwrap();
         h.insert_header("Server", "untrusted").unwrap();
         h.insert_header("Content-Type", "text/plain").unwrap();
         assert!(super::ordinary_response_fields(&h.headers));
@@ -4305,7 +4305,7 @@ mod header_tests {
 
     #[test]
     fn replacing_identity_and_via_collapses_all_prior_values() {
-        let mut h = pingora::http::ResponseHeader::build(200, None).unwrap();
+        let mut h = pingora_http::ResponseHeader::build(200, None).unwrap();
         for value in ["first", "second"] {
             h.append_header("Server", value).unwrap();
             h.append_header("Via", value).unwrap();
@@ -4339,15 +4339,15 @@ mod header_tests {
 
     #[test]
     fn two_lengths_or_length_and_chunking_are_ambiguous() {
-        let mut header = pingora::http::ResponseHeader::build(200, None).unwrap();
+        let mut header = pingora_http::ResponseHeader::build(200, None).unwrap();
         header.append_header("content-length", "2").unwrap();
         header.append_header("content-length", "9").unwrap();
         assert!(super::scan_response(&header, usize::MAX).ambiguous());
-        let mut chunked = pingora::http::ResponseHeader::build(200, None).unwrap();
+        let mut chunked = pingora_http::ResponseHeader::build(200, None).unwrap();
         chunked.insert_header("content-length", "2").unwrap();
         chunked.insert_header("transfer-encoding", "chunked").unwrap();
         assert!(super::scan_response(&chunked, usize::MAX).ambiguous());
-        let mut plain = pingora::http::ResponseHeader::build(200, None).unwrap();
+        let mut plain = pingora_http::ResponseHeader::build(200, None).unwrap();
         plain.insert_header("content-length", "2").unwrap();
         plain.insert_header("content-type", "text/plain").unwrap();
         let plain_scan = super::scan_response(&plain, usize::MAX);
@@ -4371,14 +4371,14 @@ mod header_tests {
 
     #[test]
     fn a_keepalive_token_does_not_become_its_own_header_list() {
-        let mut header = pingora::http::ResponseHeader::build(200, None).unwrap();
+        let mut header = pingora_http::ResponseHeader::build(200, None).unwrap();
         header.insert_header("connection", "keep-alive, close").unwrap();
         header.insert_header("keep-alive", "timeout=5").unwrap();
         header.insert_header("x-stay", "1").unwrap();
         super::strip_response_hops(&mut header);
         assert!(header.headers.get("keep-alive").is_none());
         assert_eq!(header.headers.get("x-stay").unwrap().to_str().unwrap(), "1");
-        let mut dropped = pingora::http::ResponseHeader::build(200, None).unwrap();
+        let mut dropped = pingora_http::ResponseHeader::build(200, None).unwrap();
         dropped.insert_header("connection", "x-drop").unwrap();
         dropped.insert_header("x-drop", "secret").unwrap();
         super::strip_response_hops(&mut dropped);
@@ -4404,11 +4404,11 @@ mod header_tests {
         assert_eq!(super::public_cookie("id=1; Path=/", "127.0.0.1", "app.example", false), "id=1; Path=/");
         assert!(!super::cookie_needs_work("id=1; Path=/; Secure", "127.0.0.1", "app.example", true));
         assert!(super::cookie_needs_work("id=1; Domain=127.0.0.1; Path=/", "127.0.0.1", "app.example", false));
-        let mut header = pingora::http::ResponseHeader::build(200, None).unwrap();
+        let mut header = pingora_http::ResponseHeader::build(200, None).unwrap();
         header.append_header("set-cookie", "id=1; Path=/; Secure").unwrap();
         super::rewrite_cookie_domains(&mut header, "127.0.0.1", "app.example", true);
         assert_eq!(header.headers.get("set-cookie").unwrap().to_str().unwrap(), "id=1; Path=/; Secure");
-        let mut moved = pingora::http::ResponseHeader::build(200, None).unwrap();
+        let mut moved = pingora_http::ResponseHeader::build(200, None).unwrap();
         moved.append_header("set-cookie", "id=1; Domain=127.0.0.1; Path=/").unwrap();
         super::rewrite_cookie_domains(&mut moved, "127.0.0.1", "app.example", true);
         let value = moved.headers.get("set-cookie").unwrap().to_str().unwrap();
@@ -4418,7 +4418,7 @@ mod header_tests {
 
     #[test]
     fn a_route_copies_only_the_headers_it_reads() {
-        let mut header = pingora::http::RequestHeader::build("GET", b"/", None).unwrap();
+        let mut header = pingora_http::RequestHeader::build("GET", b"/", None).unwrap();
         header.insert_header("cookie", "a=b").unwrap();
         header.insert_header("authorization", "Basic eA==").unwrap();
         header.insert_header("x-unused", "nope").unwrap();
@@ -4442,7 +4442,7 @@ mod header_tests {
 
     #[test]
     fn a_header_scan_reads_the_fields_the_request_needs() {
-        let mut mixed = pingora::http::RequestHeader::build("POST", b"/v", None).unwrap();
+        let mut mixed = pingora_http::RequestHeader::build("POST", b"/v", None).unwrap();
         mixed.insert_header("host", "App.Example:443").unwrap();
         mixed.insert_header("content-length", "4").unwrap();
         mixed.append_header("content-length", "9").unwrap();
@@ -4462,7 +4462,7 @@ mod header_tests {
             super::lane_from_parts(scan.websocket, scan.content_type.unwrap_or(""), "", scan.last_event),
             super::Lane::Websocket
         );
-        let mut sized = pingora::http::RequestHeader::build("POST", b"/v", None).unwrap();
+        let mut sized = pingora_http::RequestHeader::build("POST", b"/v", None).unwrap();
         sized.insert_header("content-length", "4").unwrap();
         sized.insert_header("accept", "text/event-stream").unwrap();
         sized.insert_header("via", "1.1 a").unwrap();
@@ -4476,7 +4476,7 @@ mod header_tests {
 
     #[test]
     fn shop_browser_fields_keep_framing_limits_and_the_first_valid_value() {
-        let mut req = pingora::http::RequestHeader::build("GET", b"/api/v2/orders", None).unwrap();
+        let mut req = pingora_http::RequestHeader::build("GET", b"/api/v2/orders", None).unwrap();
         let opaque = http::HeaderValue::from_bytes(&[0x80]).unwrap();
         req.append_header("X-Request-ID", opaque.clone()).unwrap();
         req.append_header("X-Request-ID", "first").unwrap();
@@ -4536,14 +4536,14 @@ mod header_tests {
 
     #[test]
     fn https_for_a_public_name_asks_the_browser_to_stay_encrypted() {
-        let mut header = pingora::http::ResponseHeader::build(200, None).unwrap();
+        let mut header = pingora_http::ResponseHeader::build(200, None).unwrap();
         super::add_hsts(&mut header, "https", "app.example");
         let value = header.headers.get("strict-transport-security").unwrap().to_str().unwrap();
         assert_eq!(value, "max-age=15552000");
         header.insert_header("strict-transport-security", "max-age=10").unwrap();
         super::add_hsts(&mut header, "https", "app.example");
         assert_eq!(header.headers.get("strict-transport-security").unwrap().to_str().unwrap(), "max-age=10");
-        let mut local = pingora::http::ResponseHeader::build(200, None).unwrap();
+        let mut local = pingora_http::ResponseHeader::build(200, None).unwrap();
         super::add_hsts(&mut local, "https", "localhost");
         super::add_hsts(&mut local, "https", "api.internal");
         super::add_hsts(&mut local, "https", "127.0.0.1");
@@ -4553,14 +4553,14 @@ mod header_tests {
 
     #[test]
     fn a_header_block_past_the_budget_is_refused() {
-        let mut header = pingora::http::RequestHeader::build("GET", b"/", None).unwrap();
+        let mut header = pingora_http::RequestHeader::build("GET", b"/", None).unwrap();
         header.insert_header("host", "localhost").unwrap();
         header.insert_header("cookie", "a".repeat(super::HEADER_BUDGET)).unwrap();
         assert!(super::header_block_len(&header, super::HEADER_BUDGET) > super::HEADER_BUDGET);
         let stopped = super::header_block_len(&header, 0);
         assert!(stopped > 0);
         assert!(stopped < super::header_block_len(&header, usize::MAX));
-        header = pingora::http::RequestHeader::build("GET", b"/", None).unwrap();
+        header = pingora_http::RequestHeader::build("GET", b"/", None).unwrap();
         header.insert_header("host", "localhost").unwrap();
         assert!(super::header_block_len(&header, super::HEADER_BUDGET) < super::HEADER_BUDGET);
         let mut host_buf = [0u8; 64];
@@ -4568,7 +4568,7 @@ mod header_tests {
         assert_eq!(super::write_display_host("app.test", 8080, false, &mut host_buf), Some("app.test:8080"));
         assert_eq!(super::write_display_host("2001:db8::1", 443, true, &mut host_buf), Some("[2001:db8::1]"));
         assert!(super::write_display_host("app.test", 8080, false, &mut [0u8; 4]).is_none());
-        let mut many = pingora::http::RequestHeader::build("GET", b"/", None).unwrap();
+        let mut many = pingora_http::RequestHeader::build("GET", b"/", None).unwrap();
         for index in 0..super::HEADER_COUNT {
             many.append_header(format!("x-{index}"), "1").unwrap();
         }
@@ -4577,7 +4577,7 @@ mod header_tests {
         assert!(bytes < super::HEADER_BUDGET);
         many.append_header("x-extra", "1").unwrap();
         assert!(super::header_block(&many, super::HEADER_BUDGET).1 > super::HEADER_COUNT);
-        let mut response = pingora::http::ResponseHeader::build(200, None).unwrap();
+        let mut response = pingora_http::ResponseHeader::build(200, None).unwrap();
         for index in 0..=super::HEADER_COUNT {
             response.append_header(format!("y-{index}"), "1").unwrap();
         }
@@ -4608,7 +4608,7 @@ mod header_tests {
 
     #[test]
     fn an_upstream_request_drops_hop_headers_without_listing_every_name() {
-        let mut header = pingora::http::RequestHeader::build("GET", b"/", None).unwrap();
+        let mut header = pingora_http::RequestHeader::build("GET", b"/", None).unwrap();
         header.insert_header("host", "app.test").unwrap();
         header.insert_header("cookie", "a=b").unwrap();
         header.insert_header("connection", "keep-alive, x-drop").unwrap();
@@ -4622,13 +4622,13 @@ mod header_tests {
         assert!(header.headers.get("connection").is_none());
         assert!(header.headers.get("x-drop").is_none());
         assert!(header.headers.get("x-client-cert-sha256").is_none());
-        let mut socket = pingora::http::RequestHeader::build("GET", b"/", None).unwrap();
+        let mut socket = pingora_http::RequestHeader::build("GET", b"/", None).unwrap();
         socket.insert_header("connection", "upgrade").unwrap();
         socket.insert_header("upgrade", "websocket").unwrap();
         super::scrub_forwarded_request(&mut socket, true);
         assert_eq!(socket.headers.get("upgrade").unwrap().to_str().unwrap(), "websocket");
         assert_eq!(socket.headers.get("connection").unwrap().to_str().unwrap(), "upgrade");
-        let mut plain = pingora::http::RequestHeader::build("GET", b"/", None).unwrap();
+        let mut plain = pingora_http::RequestHeader::build("GET", b"/", None).unwrap();
         plain.insert_header("cookie", "a=b").unwrap();
         plain.insert_header("expect", "100-continue").unwrap();
         plain.insert_header("x-client-cert-sha256", "aa").unwrap();

@@ -2,7 +2,7 @@
 //! day-of-week combine the way Vixie cron does: if both are restricted, either
 //! match is enough.
 
-use chrono::{DateTime, Datelike, Local, NaiveDate, Timelike};
+use jiff::civil::DateTime;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Cron {
@@ -47,7 +47,7 @@ impl Cron {
         })
     }
 
-    pub fn matches(&self, when: DateTime<Local>) -> bool {
+    pub fn matches(&self, when: DateTime) -> bool {
         if !self.minute.values[when.minute() as usize] || !self.hour.values[when.hour() as usize] {
             return false;
         }
@@ -55,7 +55,7 @@ impl Cron {
             return false;
         }
         let day_ok = self.day.values[when.day() as usize];
-        let dow = when.weekday().num_days_from_sunday() as usize;
+        let dow = when.weekday().to_sunday_zero_offset() as usize;
         let dow_ok = self.weekday.values[dow];
         match (self.day.star, self.weekday.star) {
             (true, true) => true,
@@ -66,17 +66,16 @@ impl Cron {
     }
 
     /// The next fire strictly after `after`, rounded up to the following minute.
-    pub fn next_after(&self, after: DateTime<Local>) -> Option<DateTime<Local>> {
-        let mut cursor = after
-            .with_second(0)
-            .and_then(|value| value.with_nanosecond(0))
-            .unwrap_or(after)
-            + chrono::Duration::minutes(1);
+    pub fn next_after(&self, after: jiff::ZonedDateTime) -> Option<jiff::Timestamp> {
+        // Step through real minutes. Local minutes can repeat or disappear at DST changes.
+        let zone = after.time_zone();
+        let mut seconds = after.timestamp().as_second().div_euclid(60) * 60;
         for _ in 0..(366 * 24 * 60) {
-            if self.matches(cursor) {
+            seconds += 60;
+            let cursor = jiff::Timestamp::from_second(seconds).ok()?;
+            if self.matches(zone.to_datetime(cursor)) {
                 return Some(cursor);
             }
-            cursor += chrono::Duration::minutes(1);
         }
         None
     }
@@ -170,25 +169,16 @@ fn token(raw: &str, min: u32, max: u32, names: &[(&str, u32)]) -> Result<u32, St
     Ok(value)
 }
 
-pub fn minute_key(when: DateTime<Local>) -> String {
+pub fn minute_key(when: DateTime) -> String {
     format!("{:04}-{:02}-{:02} {:02}:{:02}", when.year(), when.month(), when.day(), when.hour(), when.minute())
-}
-
-#[allow(dead_code)]
-pub fn at_minute(stamp: &str) -> Option<DateTime<Local>> {
-    let date = NaiveDate::parse_from_str(&stamp[..10], "%Y-%m-%d").ok()?;
-    let hour: u32 = stamp[11..13].parse().ok()?;
-    let minute: u32 = stamp[14..16].parse().ok()?;
-    date.and_hms_opt(hour, minute, 0)?.and_local_timezone(Local).single()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::TimeZone;
 
-    fn at(y: i32, m: u32, d: u32, h: u32, min: u32) -> DateTime<Local> {
-        Local.with_ymd_and_hms(y, m, d, h, min, 0).single().expect("local")
+    fn at(y: i16, m: i8, d: i8, h: i8, min: i8) -> DateTime {
+        jiff::civil::datetime(y, m, d, h, min, 0, 0)
     }
 
     #[test]
@@ -198,7 +188,7 @@ mod tests {
         assert!(!hourly.matches(at(2026, 10, 22, 4, 1)));
         let weekdays = Cron::parse("15 9 * * MON-FRI").unwrap();
         let thursday = at(2026, 10, 22, 9, 15);
-        assert_eq!(thursday.weekday().num_days_from_sunday(), 4);
+        assert_eq!(thursday.weekday().to_sunday_zero_offset(), 4);
         assert!(weekdays.matches(thursday));
         assert!(!weekdays.matches(at(2026, 10, 24, 9, 15)));
     }
@@ -214,7 +204,19 @@ mod tests {
     #[test]
     fn next_fire_skips_the_current_minute() {
         let cron = Cron::parse("0 * * * *").unwrap();
-        let next = cron.next_after(at(2026, 10, 22, 4, 0)).unwrap();
-        assert_eq!(next, at(2026, 10, 22, 5, 0));
+        let now = "2026-10-22T04:00:35.500Z[UTC]".parse().unwrap();
+        assert_eq!(cron.next_after(now).unwrap(), "2026-10-22T05:00:00Z".parse::<jiff::Timestamp>().unwrap());
+    }
+
+    #[test]
+    fn next_fire_skips_missing_minutes_and_visits_both_offsets() {
+        let cron = Cron::parse("0 * * * *").unwrap();
+        for (start, expected) in [
+            ("2026-03-08T01:59:30-05:00[America/New_York]", "2026-03-08T07:00:00Z"),
+            ("2026-11-01T01:59:30-04:00[America/New_York]", "2026-11-01T06:00:00Z"),
+        ] {
+            let next = cron.next_after(start.parse().unwrap()).unwrap();
+            assert_eq!(next, expected.parse::<jiff::Timestamp>().unwrap());
+        }
     }
 }

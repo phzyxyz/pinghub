@@ -10,11 +10,11 @@ use arc_swap::ArcSwap;
 use bytes::{Buf, Bytes};
 use http::Request;
 use pinghub_config::CompiledSnapshot;
-use pingora::apps::ServerApp;
-use pingora::protocols::l4::stream::Stream as Transport;
-use pingora::protocols::l4::virt::{VirtualSocket, VirtualSocketStream, VirtualSockOpt};
-use pingora::protocols::GetSocketDigest;
-use pingora::proxy::HttpProxy;
+use pingora_core::apps::ServerApp;
+use pingora_core::protocols::l4::stream::Stream as Transport;
+use pingora_core::protocols::l4::virt::{VirtualSocket, VirtualSocketStream, VirtualSockOpt};
+use pingora_core::protocols::GetSocketDigest;
+use pingora_proxy::HttpProxy;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::watch;
 
@@ -325,7 +325,7 @@ where
                 // Quinn can expose a candidate path before its address has been validated.
                 crate::front::set_source_addresses(&mut transport, pinghub_config::SourceAddresses::default());
             }
-            let io: pingora::protocols::Stream = Box::new(transport);
+            let io: pingora_core::protocols::Stream = Box::new(transport);
             let mut reuse = ServerApp::process_new(&proxy, io, &shutdown).await;
             while let Some(io) = reuse {
                 reuse = ServerApp::process_new(&proxy, io, &shutdown).await;
@@ -715,9 +715,9 @@ fn hop_bytes(name: &[u8]) -> bool {
 
 fn set_digest(stream: &mut Transport, peer: SocketAddr, local: SocketAddr) {
     #[cfg(unix)]
-    let digest = pingora::protocols::SocketDigest::from_raw_fd(0);
+    let digest = pingora_core::protocols::SocketDigest::from_raw_fd(0);
     #[cfg(windows)]
-    let digest = pingora::protocols::SocketDigest::from_raw_socket(0);
+    let digest = pingora_core::protocols::SocketDigest::from_raw_socket(0);
     let _ = digest.peer_addr.set(Some(peer.into()));
     let _ = digest.local_addr.set(Some(local.into()));
     stream.set_socket_digest(digest);
@@ -769,10 +769,10 @@ mod tests {
     use pinghub_acme::{ca_pem, issue_local, CertStore};
     use pinghub_middleware::ChainEnv;
     use pinghub_observe::{LogHub, Metrics};
-    use pingora::proxy::http_proxy;
-    use pingora::server::configuration::ServerConf;
+    use pingora_proxy::http_proxy;
+    use pingora_core::server::configuration::ServerConf;
     use pingora_rustls::{ClientConfig, RootCertStore};
-    use rustls_pemfile::certs;
+    use rustls_pki_types::pem::PemObject;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
@@ -943,7 +943,7 @@ http:
 
         let mut roots = RootCertStore::empty();
         let pem = ca_pem(&store).unwrap();
-        for cert in certs(&mut std::io::Cursor::new(pem.as_bytes())) {
+        for cert in rustls_pki_types::CertificateDer::pem_slice_iter(pem.as_bytes()) {
             roots.add(cert.unwrap()).unwrap();
         }
         let mut crypto = ClientConfig::builder().with_root_certificates(roots).with_no_client_auth();
@@ -1274,7 +1274,7 @@ http:
     fn client_endpoint(store: &CertStore) -> quinn::Endpoint {
         let mut roots = RootCertStore::empty();
         let pem = ca_pem(store).unwrap();
-        for cert in certs(&mut std::io::Cursor::new(pem.as_bytes())) {
+        for cert in rustls_pki_types::CertificateDer::pem_slice_iter(pem.as_bytes()) {
             roots.add(cert.unwrap()).unwrap();
         }
         let mut crypto = ClientConfig::builder().with_root_certificates(roots).with_no_client_auth();
@@ -1339,7 +1339,7 @@ http:
         let task = tokio::spawn(serve_http(snapshot, proxy, resolver, Arc::new(|_| {}), shutdown));
         let mut roots = RootCertStore::empty();
         let pem = ca_pem(&store).unwrap();
-        for cert in certs(&mut std::io::Cursor::new(pem.as_bytes())) {
+        for cert in rustls_pki_types::CertificateDer::pem_slice_iter(pem.as_bytes()) {
             roots.add(cert.unwrap()).unwrap();
         }
         let mut crypto = ClientConfig::builder().with_root_certificates(roots).with_no_client_auth();

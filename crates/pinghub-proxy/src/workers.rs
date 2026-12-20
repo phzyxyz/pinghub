@@ -10,10 +10,10 @@ use std::sync::{Arc, Weak};
 
 use nix::sched::{sched_getaffinity, sched_setaffinity, CpuSet};
 use nix::unistd::{sysconf, Pid, SysconfVar};
-use pingora::apps::{HttpServerApp, HttpServerOptions, ReusedHttpStream};
-use pingora::protocols::http::{v2::server::H2Options, ServerSession};
-use pingora::proxy::HttpProxy;
-use pingora::server::ShutdownWatch;
+use pingora_core::apps::{HttpServerApp, HttpServerOptions, ReusedHttpStream};
+use pingora_core::protocols::http::{v2::server::H2Options, ServerSession};
+use pingora_proxy::HttpProxy;
+use pingora_core::server::ShutdownWatch;
 
 use tokio::net::TcpStream;
 use tokio::runtime::{Builder, Handle};
@@ -367,7 +367,7 @@ mod tests {
     #[test]
     fn only_plain_unidentified_h1_uses_worker_groups() {
         use crate::{client_group, localize_pool, tune_upstream, Lane};
-        use pingora::upstreams::peer::{HttpPeer, Peer};
+        use pingora_core::upstreams::peer::{HttpPeer, Peer};
 
         let peer = |tls, lane, key, worker| {
             let mut p = HttpPeer::new("127.0.0.1:8080", tls, String::new());

@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use chrono::Local;
+use jiff::ZonedDateTime;
 use serde::Serialize;
 use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
 use tokio::process::Command;
@@ -476,7 +476,7 @@ impl Supervisor {
             return;
         }
         let mut state = self.lock();
-        let now = Local::now();
+        let now = ZonedDateTime::now().datetime();
         let mark = minute_key(now);
         let services: Vec<(String, String, ServiceSpec)> = state
             .catalog
@@ -866,7 +866,7 @@ fn reconcile_service(state: &mut State, root: &Path, project: &str, service: &st
         advance_reload(state, root, project, service, spec);
         return;
     }
-    let now = Local::now();
+    let now = ZonedDateTime::now().datetime();
     let mark = minute_key(now);
     if !spec.cron_restart.trim().is_empty() {
         if let Ok(cron) = Cron::parse(&spec.cron_restart) {
@@ -945,7 +945,7 @@ fn reconcile_cron(state: &mut State, root: &Path, project: &str, service: &str, 
         }
         state.restart_after.remove(&id);
     }
-    let now = Local::now();
+    let now = ZonedDateTime::now().datetime();
     let mark = minute_key(now);
     let due = Cron::parse(&spec.schedule).ok().is_some_and(|cron| cron.matches(now));
     let (seen, run_now) = state
@@ -1583,8 +1583,8 @@ fn next_fire(expr: &str) -> Option<u64> {
         return None;
     }
     let cron = Cron::parse(expr).ok()?;
-    let next = cron.next_after(Local::now())?;
-    Some(next.timestamp_millis().max(0) as u64)
+    let next = cron.next_after(ZonedDateTime::now())?;
+    Some(next.as_millisecond().max(0) as u64)
 }
 
 fn kind_rank(kind: &Kind) -> u8 {

@@ -12,7 +12,7 @@ import tarfile
 ROOT = Path(__file__).resolve().parents[1]
 TREE = ROOT / "crates/upstream"
 PIN = TREE / "snapshot.json"
-CRATES = ["pingora-" + s for s in ("core", "http", "pool", "proxy", "timeout")]
+CRATES = ["pingora-" + s for s in ("core", "http", "pool", "proxy", "rustls", "timeout")]
 REFERENCE = "ebf4bd67ca1a0c70caed46c83cfccef9a13ec046"
 
 
