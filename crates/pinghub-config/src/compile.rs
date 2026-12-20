@@ -320,15 +320,14 @@ fn compile_with_registry(
         .collect::<HashMap<_, _>>();
 
     let mut routers = Vec::new();
-    for (index, (name, router)) in config.http.routers.iter().enumerate() {
+    for (name, router) in &config.http.routers {
         let Ok(expr) = pinghub_match::parse(&router.rule) else {
             continue;
         };
         let priority = router
             .priority
             .map(|value| value.saturating_mul(1_000_000_000))
-            .unwrap_or_else(|| pinghub_match::specificity(&expr))
-            - index as i64;
+            .unwrap_or_else(|| pinghub_match::specificity(&expr));
         let mut middlewares = expand_chain(&router.middlewares, &config.http.middlewares);
         seal_source_policies(&mut middlewares, &rate_overrides);
         let retries = middlewares.iter().rev().find_map(|(_, item)| match item {
@@ -385,7 +384,20 @@ fn compile_with_registry(
             writes_response_headers,
         });
     }
-    routers.sort_by(|left, right| right.priority.cmp(&left.priority).then(left.name.cmp(&right.name)));
+    // Names break ties only. Subtracting a route's map index can move a
+    // short prefix behind a catch-all as unrelated routes are added.
+    routers.sort_by(|left, right| {
+        right.priority.cmp(&left.priority).then_with(|| {
+            // Preserve the order of explicit weights even at saturation.
+            if matches!(left.priority, i64::MIN | i64::MAX) {
+                let weights = &config.http.routers;
+                let l = weights[left.name.as_ref()].priority;
+                let r = weights[right.name.as_ref()].priority;
+                return r.cmp(&l).then_with(|| left.name.cmp(&right.name));
+            }
+            left.name.cmp(&right.name)
+        })
+    });
     let route_index = pinghub_match::RouteIndex::build(routers.iter().map(|router| &router.expr));
 
     CompiledSnapshot {
@@ -626,6 +638,39 @@ http:
         let health = snapshot.services["app"].health_check.as_ref().unwrap();
         assert_eq!(health.statuses, vec![(200, 200), (204, 204), (300, 399)]);
         assert_eq!(crate::parse_health_status("0"), None);
+    }
+
+    #[test]
+    fn unrelated_routers_cannot_displace_a_short_prefix() {
+        let mut config = Config::default();
+        config.http.routers.clear();
+        let route = |rule: &str, priority| Router {
+            rule: rule.into(),
+            entry_points: Vec::new(),
+            middlewares: Vec::new(),
+            service: "app".into(),
+            access_policy: None,
+            priority,
+            tls: None,
+        };
+        let host = "Host(`bench.test`)";
+        let ws = "Host(`bench.test`) && PathPrefix(`/ws`)";
+        config.http.routers.insert("default".into(), route(host, None));
+        config.http.routers.insert("ws".into(), route(ws, None));
+        for n in 0..6 {
+            assert_eq!(compile(&config, 1).routers[0].name.as_ref(), "ws");
+            config.http.routers.insert(format!("other-{n}"), route("Host(`x`)", None));
+        }
+        config.http.routers.insert("websocket".into(), route(ws, None));
+        assert_eq!(compile(&config, 1).routers[0].name.as_ref(), "websocket");
+        config.http.routers.insert("default".into(), route(host, Some(200)));
+        assert_eq!(compile(&config, 1).routers[0].name.as_ref(), "default");
+        config.http.routers.insert("a".into(), route(host, Some(i64::MAX - 1)));
+        config.http.routers.insert("z".into(), route(host, Some(i64::MAX)));
+        config.http.routers.insert("last".into(), route(host, Some(i64::MIN)));
+        let snapshot = compile(&config, 1);
+        assert_eq!(snapshot.routers[0].name.as_ref(), "z");
+        assert_eq!(snapshot.routers.last().unwrap().name.as_ref(), "last");
     }
 
     #[test]

@@ -1,5 +1,22 @@
 # Pinghub operator guide
 
+## Check overlapping routes before upgrading
+
+When two routes match, the higher score wins. Automatic scores use the
+host and path in the rule. An explicit priority replaces that score with
+the configured value multiplied by one billion. The router name breaks
+ties alphabetically. Adding an unrelated route no longer changes a score.
+For example, a short `/ws` path prefix on the same host can now
+win over a catch-all that previously took its requests. Check overlapping
+routes in **Routers → Why this request** and set explicit priorities on
+both routes if you need a particular order.
+
+With forward authentication, Pinghub removes incoming identity headers
+before forwarding, even when the auth service sends no replacement. Use
+`authResponseHeaders` for trusted end-to-end values such as `Remote-User`.
+Remove Host, Expect, framing and connection-specific headers from that list
+before applying the configuration.
+
 ## Migration
 
 Use **Proxy → Migration** in the console or run the following commands from the administration host. The terminal and dashboard show the same journal.
