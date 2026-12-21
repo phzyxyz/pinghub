@@ -1416,8 +1416,17 @@ http:
             loop {
                 let Ok((mut socket, _)) = upstream.accept().await else { break };
                 tokio::spawn(async move {
-                    let mut buf = vec![0u8; 4096];
-                    let _ = socket.read(&mut buf).await;
+                    // This fixture sends one chunk and no trailers. Closing with
+                    // unread request bytes can reset the reply on macOS.
+                    let mut buf = [0u8; 4096];
+                    let mut used = 0;
+                    while !buf[..used].ends_with(b"\r\n0\r\n\r\n") {
+                        let Ok(n) = socket.read(&mut buf[used..]).await else { return };
+                        if n == 0 {
+                            return;
+                        }
+                        used += n;
+                    }
                     let body = b"ok";
                     let head = format!("HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n", body.len());
                     let _ = socket.write_all(head.as_bytes()).await;
