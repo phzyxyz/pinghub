@@ -29,6 +29,14 @@ type Outcome = Result<Response, Failure>;
 fn bad(reason: &str) -> Failure {
     (StatusCode::BAD_REQUEST, Json(msg(reason)))
 }
+fn entropy_error() -> Failure {
+    (StatusCode::SERVICE_UNAVAILABLE, Json(msg("Secure randomness unavailable. Try again later.")))
+}
+
+fn security_token() -> Result<String, Failure> {
+    fresh_token().map_err(|_| entropy_error())
+}
+
 fn unavailable() -> Failure {
     (
         StatusCode::SERVICE_UNAVAILABLE,
@@ -369,7 +377,7 @@ async fn protected(
             )
                 .into_response();
         }
-        if write
+        if (write || path == "/api/storage/keys")
             && !matches!(path.as_str(), "/api/reauth" | "/api/logout/all")
             && s.needs_confirmation(Instant::now())
         {
@@ -556,11 +564,14 @@ impl Request<'_> {
         }
         let state = self.state;
         let viewer = db.accounts.get(user).ok_or_else(expired)?.viewer;
+        // Obtain both values before committing account changes or evicting sessions.
+        let token = security_token()?;
+        let id = security_token()?;
         db.risk(user, self.ip, method, true);
         let marker = if renew {
             None
         } else {
-            db.browser(self, user, method == "Setup")
+            db.browser(self, user, method == "Setup")?
         };
         db.event(
             user,
@@ -585,9 +596,8 @@ impl Request<'_> {
                 .clone();
             sessions.remove(&oldest);
         }
-        let token = fresh_token();
         let s = Session {
-            id: fresh_token(),
+            id,
             user: user.to_owned(),
             ip: self.ip,
             viewer,
@@ -686,7 +696,7 @@ impl Request<'_> {
                 peer: self.ip,
                 attempts: 3,
             },
-        );
+        )?;
         Ok((
             StatusCode::ACCEPTED,
             Json(json!({

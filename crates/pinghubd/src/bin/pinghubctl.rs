@@ -192,7 +192,9 @@ fn call(
     body: Option<&Value>,
     token: Option<&str>,
 ) -> Result<(String, Value)> {
-    let mut process = Command::new("curl")
+    let mut command = Command::new("curl");
+    pinghub_private::strip_secrets(&mut command);
+    let mut process = command
         .args([
             "-q",
             "--noproxy",

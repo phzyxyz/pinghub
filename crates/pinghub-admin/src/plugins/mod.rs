@@ -232,8 +232,10 @@ fn open(root: &Path) -> Result<Entries> {
         {
             return Err("Invalid plugin storage entry".into());
         }
-        let bytes = std::fs::read(&path).map_err(|_| "Cannot read saved plugin")?;
-        let mut entry: Entry = serde_json::from_slice(&bytes).map_err(|_| {
+        let text = pinghub_private::read_private(&path)
+            .map_err(|_| "Cannot read saved plugin")?
+            .ok_or("Missing saved plugin")?;
+        let mut entry: Entry = serde_json::from_str(&text).map_err(|_| {
             "Damaged plugin state. Repair the saved file before enabling collection."
         })?;
         if entry.active.id() != id
@@ -305,27 +307,13 @@ impl Manager {
         let item = Arc::new(entry);
         let copy = item.clone();
         tokio::task::spawn_blocking(move || -> Result<()> {
-            use std::io::Write;
             let bytes = serde_json::to_vec(&*copy).map_err(|_| "Cannot serialize plugin state")?;
             if bytes.len() > MAX_STATE {
                 return Err("Plugin state exceeds storage budget".into());
             }
             std::fs::create_dir_all(&path).map_err(|_| "Cannot create plugin directory")?;
-            let tmp = path.join(format!(".{}.tmp", crate::fresh_token()));
-            let write = || -> std::io::Result<()> {
-                let mut f = std::fs::OpenOptions::new()
-                    .create_new(true)
-                    .write(true)
-                    .open(&tmp)?;
-                f.write_all(&bytes)?;
-                f.sync_all()?;
-                drop(f);
-                std::fs::rename(&tmp, path.join(format!("{}.json", copy.active.id())))
-            };
-            if write().is_err() {
-                let _ = std::fs::remove_file(&tmp);
-                return Err("Cannot persist plugin state. Prior revision retained.".into());
-            }
+            pinghub_private::write_atomic(&path.join(format!("{}.json", copy.active.id())), &bytes)
+                .map_err(|_| "Cannot persist plugin state. Prior revision retained.")?;
             Ok(())
         })
         .await

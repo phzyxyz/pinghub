@@ -7,11 +7,15 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+pinghub-private = { path = "../pinghub-private" }
+subtle.workspace = true
+jiff.workspace = true
 axum = { workspace = true, features = ["multipart"] }
 bytes.workspace = true
 hmac = "0.12"
 http-body = "1.1"
 httpdate = "1"
+percent-encoding = "2"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "gif", "webp"] }
 pinghub-supervisor = { path = "../pinghub-supervisor" }
 serde.workspace = true

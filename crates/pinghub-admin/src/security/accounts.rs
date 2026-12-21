@@ -6,7 +6,6 @@ use argon2::{
 use std::{
     collections::{BTreeMap, VecDeque},
     fs,
-    io::Write,
     path::PathBuf,
 };
 use webauthn_rs::prelude::{Passkey, Uuid};
@@ -78,20 +77,20 @@ impl Account {
         }
     }
 
-    pub fn issue_codes(&mut self) -> Vec<String> {
+    pub fn issue_codes(&mut self) -> Result<Vec<String>, Failure> {
         let codes: Vec<_> = (0..10)
             .map(|_| {
-                let raw = fresh_token();
-                raw[..32]
+                let raw = security_token()?;
+                Ok(raw[..32]
                     .as_bytes()
                     .chunks(8)
                     .map(|x| std::str::from_utf8(x).unwrap())
                     .collect::<Vec<_>>()
-                    .join("-")
+                    .join("-"))
             })
-            .collect();
+            .collect::<Result<_, Failure>>()?;
         self.recovery = codes.iter().map(|c| code_hash(c)).collect();
-        codes
+        Ok(codes)
     }
 
     pub fn verify_code(&mut self, secret: &str, code: &str) -> Option<&'static str> {
@@ -184,8 +183,10 @@ impl Store {
             Ok(meta) if meta.is_file() && meta.len() <= MAX_FILE => (),
             _ => return Err("Cannot open the console account store".into()),
         }
-        let s: Self =
-            serde_json::from_slice(&fs::read(file).map_err(|_| "Cannot read console accounts")?)
+        let text = pinghub_private::read_private(&file)
+            .map_err(|_| "Cannot read console accounts")?
+            .ok_or("Missing console accounts")?;
+        let s: Self = serde_json::from_str(&text)
                 .map_err(|_| "Cannot parse console accounts. Restore a known good backup.")?;
         if s.version != 1
             || s.accounts.len() > MAX_ACCOUNTS
@@ -211,35 +212,11 @@ pub(super) fn write_private(
     value: &impl Serialize,
 ) -> Result<(), Failure> {
     let path = dir.join(name);
-    let temp = dir.join(format!("{}.tmp", fresh_token()));
     let data = serde_json::to_vec(value).map_err(|_| unavailable())?;
     if data.len() as u64 > MAX_FILE {
         return Err(bad("Account store size limit reached."));
     }
-    let mut opt = fs::OpenOptions::new();
-    opt.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opt.mode(0o600);
-    }
-    let write = || -> std::io::Result<()> {
-        let mut file = opt.open(&temp)?;
-        file.write_all(&data)?;
-        file.sync_all()?;
-        drop(file);
-        fs::rename(&temp, &path)?;
-        #[cfg(unix)]
-        if let Ok(folder) = fs::File::open(dir) {
-            let _ = folder.sync_all();
-        }
-        Ok(())
-    };
-    if write().is_err() {
-        let _ = fs::remove_file(&temp);
-        return Err(unavailable());
-    }
-    Ok(())
+    pinghub_private::write_atomic(&path, &data).map_err(|_| unavailable())
 }
 
 impl Admin {
@@ -390,7 +367,7 @@ impl Admin {
             local_metrics,
             origin,
             dir,
-            bootstrap: db.owner.is_empty().then(fresh_token),
+            bootstrap: db.owner.is_empty().then(fresh_token).transpose().map_err(|e| e.to_string())?,
             store: ArcSwap::from_pointee(db),
             ..Settings::default()
         };
@@ -404,8 +381,8 @@ mod tests {
     #[test]
     fn codes_are_single_use_and_regeneration_retires_the_whole_set() {
         let mut a = Account::new(false, None);
-        let first = a.issue_codes();
-        let codes = a.issue_codes();
+        let first = a.issue_codes().ok().unwrap();
+        let codes = a.issue_codes().ok().unwrap();
         assert_eq!(codes.len(), 10);
         assert!(a.verify_code("invalid", &first[0]).is_none());
         assert_eq!(a.verify_code("invalid", &codes[0]), Some("Recovery code"));

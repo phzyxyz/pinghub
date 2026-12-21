@@ -29,6 +29,23 @@ BIN = os.environ.get("PINGHUB_BIN")
 PASSWORD = "pinghub-reliability-fixture"
 
 
+@contextlib.contextmanager
+def block_record_write(path):
+    """Force atomic replacement to fail, independent of temporary filenames."""
+    saved = path.with_name(path.name + ".saved")
+    if path.exists():
+        path.rename(saved)
+    try:
+        path.mkdir()
+        try:
+            yield
+        finally:
+            path.rmdir()
+    finally:
+        if saved.exists():
+            saved.rename(path)
+
+
 class Origin(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path == "/slow":
@@ -759,12 +776,10 @@ class ReliabilityTest(unittest.TestCase):
                    "workflows": [{"name": "ship", "jobs": jobs}]}
             return f.request("pipelines/review", {"yaml": json.dumps(doc)}, "PUT")[0]
         self.assertEqual(save("A", False), 200)
-        blocked = f.path / "cicd/next-run-id.tmp"
-        blocked.mkdir()
-        self.assertEqual(f.request("pipelines/review/run", {})[0], 503)
-        time.sleep(2.1)
-        self.assertFalse((f.path / "A/receipt").exists())
-        blocked.rmdir()
+        with block_record_write(f.path / "cicd/next-run-id"):
+            self.assertEqual(f.request("pipelines/review/run", {})[0], 503)
+            time.sleep(2.1)
+            self.assertFalse((f.path / "A/receipt").exists())
         self.assertEqual(save("A", True), 200)
         first = f.request("pipelines/review/run", {}, key="attempt-one")[1]["id"]
         self.assertEqual(f.request("pipelines/review/run", {}, key="attempt-one")[1]["id"], first)
@@ -773,12 +788,10 @@ class ReliabilityTest(unittest.TestCase):
         self.assertEqual(f.request("cicd", {"enabled": False}, "PUT")[0], 200)
         self.assertGreaterEqual(save("B", True), 400)
         self.assertGreaterEqual(f.request("pipelines/review", method="DELETE")[0], 400)
-        unavailable = f.path / "cicd/runs" / (first + ".tmp")
-        unavailable.mkdir()
-        self.assertEqual(f.request(run + "/jobs/hold/approve", {})[0], 503)
-        self.assertEqual(f.request(run)[1]["jobs"][0]["status"], "holding")
-        self.assertFalse((f.path / "A/receipt").exists())
-        unavailable.rmdir()
+        with block_record_write(f.path / "cicd/runs" / (first + ".json")):
+            self.assertEqual(f.request(run + "/jobs/hold/approve", {})[0], 503)
+            self.assertEqual(f.request(run)[1]["jobs"][0]["status"], "holding")
+            self.assertFalse((f.path / "A/receipt").exists())
         self.assertEqual(f.request(run + "/jobs/hold/approve", {})[0], 200)
         wait_until(lambda: f.request(run)[1]["status"] == "success")
         self.assertTrue((f.path / "A/receipt").is_file())
@@ -816,23 +829,20 @@ raise SystemExit(1)
         self.assertEqual(f.request("runs/" + second)[1]["status"], "queued")
         self.assertEqual(f.request("cicd", {"enabled": False}, "PUT")[0], 200)
         self.assertGreaterEqual(f.request("pipelines/claim/run", {})[0], 400)
-        blocked = f.path / "cicd/runs" / (first + ".tmp")
-        blocked.mkdir()
-        (directory / "release").touch()
-        wait_until(lambda: f.request("runs/" + first)[1]["status"] == "interrupted")
-        blocked.rmdir()
+        records = f.path / "cicd/runs"
+        with block_record_write(records / (first + ".json")):
+            (directory / "release").touch()
+            wait_until(lambda: f.request("runs/" + first)[1]["status"] == "interrupted")
         f.stop(abrupt=True)
         f.start(self.log)
         self.assertEqual(f.request("runs/" + first)[1]["status"], "interrupted")
         self.assertFalse(f.request("cicd")[1]["enabled"])
         self.assertEqual(f.request("runs/" + second)[1]["status"], "queued")
-        blocked = blocked.with_name(second + ".tmp")
-        blocked.mkdir()
-        self.assertEqual(f.request("cicd", {"enabled": True}, "PUT")[0], 200)
-        time.sleep(2.2)
-        self.assertEqual(journal.read_text().splitlines(), ["run"])
-        self.assertEqual(f.request("runs/" + second)[1]["status"], "queued")
-        blocked.rmdir()
+        with block_record_write(records / (second + ".json")):
+            self.assertEqual(f.request("cicd", {"enabled": True}, "PUT")[0], 200)
+            time.sleep(2.2)
+            self.assertEqual(journal.read_text().splitlines(), ["run"])
+            self.assertEqual(f.request("runs/" + second)[1]["status"], "queued")
         wait_until(lambda: f.request("runs/" + second)[1]["status"] == "success")
         self.assertEqual(journal.read_text().splitlines(), ["run", "run"])
 

@@ -39,7 +39,7 @@ export function StoragePage() {
               navigator.clipboard.writeText(secret).then(() => setSecretCopied(true)).catch((reason: Error) => setError(reason.message))
             }>{secretCopied ? "Copied" : "Copy secret"}</button>}
             <button className="btn ghost" type="button" disabled={secretBusy} onClick={() => {
-              if (!window.confirm("Rotate the storage secret? Clients using the current secret will need the new one.")) return;
+              if (!window.confirm("Rotate the storage secret? Clients will need the new key. Existing signed file and image links will stop working.")) return;
               setSecretBusy(true);
               api.rotateKeys().then((body) => { setSecret(body.secretKey); setSecretCopied(false); })
                 .catch((reason: Error) => setError(reason.message)).finally(() => setSecretBusy(false));

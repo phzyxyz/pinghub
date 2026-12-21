@@ -29,6 +29,29 @@ pub fn load_yaml(yaml: &str) -> Result<Config, Vec<ValidationError>> {
     }
 }
 
+/// Drafts may carry redactions. An active configuration must never use
+/// a display marker as a password or key.
+pub fn require_resolved_credentials(config: &Config) -> Result<(), Vec<ValidationError>> {
+    let mut errors = Vec::new();
+    for (name, middleware) in &config.http.middlewares {
+        let masked = match middleware {
+            Middleware::ApiKey { api_key } => api_key.keys.iter().any(|k| k == "***" || k.ends_with(":***")),
+            Middleware::BasicAuth { basic_auth } => basic_auth.users.iter()
+                .any(|u| u.split_once(':').is_some_and(|(_, secret)| secret == "***")),
+            _ => false,
+        };
+        if masked {
+            errors.push(err(&format!("http.middlewares.{name}"), "Unknown saved credential. Reload or enter a new value."));
+        }
+    }
+    for (name, service) in &config.http.services {
+        if service.load_balancer.tls.as_ref().is_some_and(|tls| tls.key_pem == "***") {
+            errors.push(err(&format!("http.services.{name}"), "Unknown saved client key. Reload or supply the key."));
+        }
+    }
+    if errors.is_empty() { Ok(()) } else { Err(errors) }
+}
+
 pub fn validate(config: &Config) -> Vec<ValidationError> {
     let mut errors = Vec::new();
     if config.docker_discovery.len() > DOCKER_DISCOVERY_GROUPS {
@@ -440,11 +463,10 @@ fn validate_middleware(
                 errors.push(err(&path, "basicAuth needs at least one user"));
             }
             for user in &basic_auth.users {
-                if !user.contains(':') || user.starts_with(':') {
-                    errors.push(err(
-                        &path,
-                        format!("user `{user}` must look like name:password"),
-                    ));
+                if !user.split_once(':').is_some_and(|(name, password)| {
+                    !name.trim().is_empty() && !password.trim().is_empty()
+                }) {
+                    errors.push(err(&path, "Each basicAuth user needs a name and a password."));
                 }
             }
         }
@@ -535,8 +557,8 @@ fn validate_middleware(
             }
         }
         Middleware::ApiKey { api_key } => {
-            if api_key.keys.is_empty() {
-                errors.push(err(&path, "apiKey needs at least one key"));
+            if api_key.keys.is_empty() || api_key.keys.iter().any(|k| k.trim().is_empty()) {
+                errors.push(err(&path, "apiKey needs at least one key and no empty values."));
             }
             if api_key.header.is_empty() || api_key.header.chars().any(|ch| ch.is_whitespace() || ch == ':') {
                 errors.push(err(&path, "apiKey header must be a single token"));
@@ -835,6 +857,17 @@ http:
     fn accepts_the_sample() {
         let config = load_yaml(OK).unwrap();
         assert_eq!(config.http.routers["app"].service, "app");
+    }
+
+    #[test]
+    fn reject_empty_credentials_and_keep_malformed_values_out_of_errors() {
+        for entry in ["apiKey: { keys: ['   '] }", "basicAuth: { users: ['name:'] }",
+                      "basicAuth: { users: ['private-test-value'] }"] {
+            let yaml = OK.replace("  routers:", &format!("  middlewares:\n    gate:\n      {entry}\n  routers:"));
+            let errors = load_yaml(&yaml).unwrap_err();
+            assert!(errors.iter().any(|err| err.path == "http.middlewares.gate"));
+            assert!(errors.iter().all(|err| !err.message.contains("private-test-value")));
+        }
     }
 
     #[test]

@@ -74,7 +74,7 @@ impl Host {
             }
         }
         let release = next.releases.entry(name.into()).or_default();
-        release.revision = token();
+        release.revision = token()?;
         release.last_request = None;
         fs::create_dir_all(self.site_root(name, &release.active)).map_err(err)?;
         next.sites.insert(name.into(), site);
@@ -126,7 +126,7 @@ impl Host {
         let r = next.releases.entry(name.into()).or_default();
         r.publisher = hash;
         r.last_request = None;
-        r.revision = token();
+        r.revision = token()?;
         self.save(&next)?;
         *state = next;
         Ok(())
@@ -142,7 +142,7 @@ impl Host {
             return Err("Previous files are missing.".into());
         }
         r.previous = Some(std::mem::replace(&mut r.active, old));
-        r.revision = token();
+        r.revision = token()?;
         r.last_request = None;
         self.save(&next)?;
         *state = next;
@@ -238,7 +238,7 @@ impl Host {
                 return Err("Stale site release.".into());
             }
         }
-        let id = token();
+        let id = token()?;
         let stage = self.site_root(name, &id);
         fs::create_dir_all(stage.parent().unwrap()).map_err(err)?;
         fs::create_dir(&stage).map_err(err)?;

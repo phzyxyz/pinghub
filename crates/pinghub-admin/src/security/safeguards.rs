@@ -152,7 +152,7 @@ impl Request<'_> {
             &s.user,
             &s.id,
             keys::Ceremony::Policy(policy.clone(), db.generation, self.ip),
-        );
+        )?;
         ok(
             json!({"id":id,"policy":policy,"peer":self.ip.to_canonical(),"ending":count,
             "backup":policy.require_mfa && !db.policy.require_mfa}),
@@ -271,36 +271,30 @@ impl Store {
             self.alert(name, ip, "Recovery code used");
         }
     }
-    pub fn browser(&mut self, req: &Request<'_>, user: &str, setup: bool) -> Option<String> {
+    pub fn browser(&mut self, req: &Request<'_>, user: &str, setup: bool) -> Result<Option<String>, Failure> {
         if !self.policy.new_device || !req.headers.contains_key("sec-fetch-site") {
-            return None;
+            return Ok(None);
         }
-        let a = self.accounts.get_mut(user)?;
+        let a = self.accounts.get_mut(user).ok_or_else(expired)?;
         let known = cookie(req.headers, "pinghub_device")
             .filter(|v| v.len() == 64)
             .map(|v| marker(&v))
-            .and_then(|hash| a.devices.iter().position(|h| *h == hash));
+            .and_then(|hash| a.devices.iter().position(|h| ct_eq(h, &hash)));
         if let Some(i) = known {
-            let item = a.devices.remove(i)?;
+            let item = a.devices.remove(i).ok_or_else(expired)?;
             a.devices.push_front(item);
-            return None;
+            return Ok(None);
         }
-        let token = cookie(req.headers, "pinghub_device")
-            .filter(|v| v.len() == 64 && v.bytes().all(|c| c.is_ascii_hexdigit()))
-            .unwrap_or_else(fresh_token);
+        let token = security_token()?;
         a.devices.truncate(DEVICE_LIMIT - 1);
         a.devices.push_front(marker(&token));
         if !setup {
             self.alert(user, req.ip, "New browser sign-in");
         }
-        let secure = if req.state.security.secure {
-            "; Secure"
-        } else {
-            ""
-        };
-        Some(format!(
+        let secure = if req.state.security.secure { "; Secure" } else { "" };
+        Ok(Some(format!(
             "pinghub_device={token}; Path=/api; Max-Age=7776000; HttpOnly; SameSite=Strict{secure}"
-        ))
+        )))
     }
     pub fn report_alerts(&self, state: &Admin) {
         if self.policy.host_events {

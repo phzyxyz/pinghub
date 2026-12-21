@@ -854,18 +854,12 @@ impl Middleware {
                 .collect();
         }
         if let Middleware::ApiKey { api_key } = &mut clone {
-            api_key.keys = api_key.keys.iter().map(|key| redact_key(key)).collect();
+            // Opaque positions refer to the revision the operator is editing.
+            for (i, key) in api_key.keys.iter_mut().enumerate() {
+                *key = format!("saved-key-{}:***", i + 1);
+            }
         }
         clone
-    }
-}
-
-fn redact_key(key: &str) -> String {
-    let prefix: String = key.chars().take(4).collect();
-    if prefix.chars().count() < 4 {
-        "***".into()
-    } else {
-        format!("{prefix}:***")
     }
 }
 

@@ -8,6 +8,7 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+pinghub-private = { path = "../pinghub-private" }
 base64.workspace = true
 anyhow.workspace = true
 arc-swap.workspace = true

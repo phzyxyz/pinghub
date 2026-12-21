@@ -18,7 +18,7 @@ struct Setup {
 
 fn enroll(pending: &mut Pending, user: &str, session: &str) -> Outcome {
     let mut bytes = [0u8; 20];
-    getrandom::getrandom(&mut bytes).map_err(|_| unavailable())?;
+    getrandom::getrandom(&mut bytes).map_err(|_| entropy_error())?;
     let secret = data_encoding::BASE32_NOPAD.encode(&bytes);
     let label: String = url_label(user);
     let uri =
@@ -35,7 +35,7 @@ fn enroll(pending: &mut Pending, user: &str, session: &str) -> Outcome {
             }
         }
     }
-    let id = pending.put(user, session, keys::Ceremony::Otp(secret.clone()));
+    let id = pending.put(user, session, keys::Ceremony::Otp(secret.clone()))?;
     ok(json!({"id":id,"size":qr.size()+8,"path":path,"secret":secret}))
 }
 
@@ -197,7 +197,7 @@ impl Request<'_> {
             let (secret, step) = pending.otp(&p.id, &p.user, "setup", &p.code)?;
             a.totp = Some(secret);
             a.last_step = Some(step);
-            codes = Some(a.issue_codes());
+            codes = Some(a.issue_codes()?);
         }
         db.owner = p.user.clone();
         db.accounts.insert(p.user.clone(), a);
@@ -316,10 +316,10 @@ impl Request<'_> {
                         let (key, step) = pending.otp(&id, name, &s.id, &code)?;
                         account.totp = Some(key);
                         account.last_step = Some(step);
-                        result["codes"] = json!(account.issue_codes());
+                        result["codes"] = json!(account.issue_codes()?);
                     }
                     Change::Regenerate if account.totp.is_some() => {
-                        result["codes"] = json!(account.issue_codes())
+                        result["codes"] = json!(account.issue_codes()?)
                     }
                     Change::Disable if account.totp.is_some() => {
                         account.totp = None;
@@ -360,7 +360,7 @@ impl Request<'_> {
                 if db.accounts.len() >= accounts::MAX_ACCOUNTS {
                     return Err(bad("The 64 account limit has been reached."));
                 }
-                let password = fresh_token()[..32].to_string();
+                let password = security_token()?[..32].to_string();
                 let mut account = Account::new(viewer, Some(accounts::hash_password(&password)?));
                 account.temporary = true;
                 db.accounts.insert(user, account);
@@ -396,7 +396,7 @@ impl Request<'_> {
                 match cmd {
                     Change::Role { viewer, .. } => target.viewer = viewer,
                     Change::Reset { .. } => {
-                        let password = fresh_token()[..32].to_string();
+                        let password = security_token()?[..32].to_string();
                         let mut replacement =
                             Account::new(target.viewer, Some(accounts::hash_password(&password)?));
                         replacement.temporary = true;

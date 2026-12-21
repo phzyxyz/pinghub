@@ -142,7 +142,7 @@ fn boot() -> anyhow::Result<()> {
         Arc::new(move || publish_resolver.publish(&publish_certs)),
         supervisor.clone(),
         host.clone(),
-    );
+    )?;
     admin.configure_security().map_err(anyhow::Error::msg)?;
     admin.cicd = cicd;
     let reservations = listeners.clone();

@@ -355,7 +355,7 @@ fn converge(name: &str, record: &StackRecord, root: &PathBuf) -> Result<ApplyRep
             let dir = root.join("stacks").join(name);
             std::fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
             let mut command = stack_compose(&dir, true)?;
-            std::fs::write(dir.join("compose.yaml"), compose_yaml(&record.stack)?).map_err(|error| error.to_string())?;
+            pinghub_private::write_atomic(&dir.join("compose.yaml"), compose_yaml(&record.stack)?.as_bytes()).map_err(|error| error.to_string())?;
             bounded(command
                 .args(["up", "-d", "--wait", "--wait-timeout", "90", "--remove-orphans"]), 120)?;
             lines.push("Compose services started.".into());
@@ -389,8 +389,8 @@ fn stack_compose(dir: &std::path::Path, create: bool) -> Result<Command, String>
     } else if file.exists() || !create {
         return Err("Cannot verify ownership of the Compose project.".into());
     } else {
-        let id = format!("ph_stack_{}", crate::token().to_ascii_lowercase());
-        std::fs::write(marker, &id).map_err(|e| e.to_string())?;
+        let id = format!("ph_stack_{}", crate::token()?);
+        pinghub_private::write_atomic(&marker, id.as_bytes()).map_err(|e| e.to_string())?;
         id
     };
     let valid = project.strip_prefix("ph_stack_").is_some_and(|id| {
@@ -436,6 +436,7 @@ fn runtime_name(runtime: Runtime) -> &'static str {
 }
 
 fn bounded(command: &mut Command, seconds: u64) -> Result<(), String> {
+    pinghub_private::strip_secrets(command);
     let mut child = command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()
         .map_err(|error| error.to_string())?;
     let deadline = Instant::now() + Duration::from_secs(seconds);
@@ -464,7 +465,7 @@ mod tests {
 
     #[test]
     fn compose_projects_are_isolated_and_survive_edits() {
-        let dir = std::env::temp_dir().join(format!("ph-compose-{}", crate::token()));
+        let dir = std::env::temp_dir().join(format!("ph-compose-{}", crate::token().unwrap()));
         std::fs::create_dir_all(&dir).unwrap();
         let project = || stack_compose(&dir, true).unwrap().get_args().nth(2).unwrap().to_os_string();
         let first = project();

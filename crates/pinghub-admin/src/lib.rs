@@ -120,8 +120,8 @@ impl Admin {
         publish: Arc<dyn Fn() + Send + Sync>,
         supervisor: Supervisor,
         host: Host,
-    ) -> Self {
-        Self {
+    ) -> std::io::Result<Self> {
+        Ok(Self {
             plugins: plugins::Manager::new(history.root()),
             snapshot,
             history,
@@ -133,7 +133,7 @@ impl Admin {
             chain,
             user,
             password,
-            revision_epoch: fresh_token(),
+            revision_epoch: fresh_token()?,
             bound,
             publish,
             supervisor,
@@ -159,7 +159,7 @@ impl Admin {
             access_slots: Arc::new(tokio::sync::Semaphore::new(4)),
             sessions: Mutex::new(HashMap::new()),
             lockouts: Mutex::new(LoginAttempts::default()),
-        }
+        })
     }
 }
 
@@ -459,8 +459,11 @@ async fn config_view(State(state): State<Arc<Admin>>) -> Json<ConfigView> {
     Json(view(&state))
 }
 
-async fn validate_only(Json(body): Json<YamlBody>) -> Response {
-    match load_yaml(&body.yaml) {
+async fn validate_only(State(state): State<Arc<Admin>>, Json(body): Json<YamlBody>) -> Response {
+    match load_yaml(&body.yaml).and_then(|mut draft| {
+        restore_secrets(&mut draft, &state.snapshot.load().config);
+        pinghub_config::require_resolved_credentials(&draft)
+    }) {
         Ok(_) => Json(ValidateView { ok: true, errors: Vec::new() }).into_response(),
         Err(errors) => (
             StatusCode::UNPROCESSABLE_ENTITY,
@@ -479,6 +482,9 @@ async fn diff_yaml(State(state): State<Arc<Admin>>, headers: HeaderMap, Json(bod
     };
     let current = state.snapshot.load().config.clone();
     restore_secrets(&mut next, &current);
+    if let Err(errors) = pinghub_config::require_resolved_credentials(&next) {
+        return errors_response(errors);
+    }
     Json(pinghub_config::diff_configs(&current, &next)).into_response()
 }
 
@@ -503,6 +509,8 @@ fn nginx_candidate(text: &str, current: &Config) -> Result<Config, String> {
         next.observe.access_log = log;
         next.managed_routes.clone_from(&current.managed_routes);
         restore_secrets(&mut next, current);
+        pinghub_config::require_resolved_credentials(&next)
+            .map_err(|_| "Unknown saved credentials. Reload or supply new values.")?;
         Ok::<_, String>(next)
     };
     if merge(&exported)? != *current {
@@ -983,6 +991,7 @@ enum CheckError {
 fn checked_config(config: Config) -> Result<(String, Config), CheckError> {
     let yaml = serde_yaml::to_string(&config).map_err(|error| CheckError::Yaml(error.to_string()))?;
     load_yaml(&yaml).map_err(CheckError::Invalid)?;
+    pinghub_config::require_resolved_credentials(&config).map_err(CheckError::Invalid)?;
     Ok((yaml, config))
 }
 
@@ -1068,14 +1077,21 @@ fn restore_secrets(config: &mut Config, previous: &Config) {
             continue;
         };
         for key in api_key.keys.iter_mut() {
-            let Some((prefix, secret)) = key.split_once(':') else {
-                continue;
+            let Some(label) = key.strip_suffix(":***") else { continue };
+            let found = if let Some(index) = label.strip_prefix("saved-key-") {
+                index.parse::<usize>().ok().and_then(|n| n.checked_sub(1))
+                    .and_then(|i| stored.keys.get(i))
+            } else if label.chars().count() == 4 {
+                // An older console used four visible characters. Never
+                // guess when two stored keys have the same prefix.
+                let mut matches = stored.keys.iter().filter(|item| item.starts_with(label));
+                let first = matches.next();
+                first.filter(|_| matches.next().is_none())
+            } else {
+                None
             };
-            if secret != "***" {
-                continue;
-            }
-            if let Some(found) = stored.keys.iter().find(|item| item.starts_with(prefix)) {
-                *key = found.clone();
+            if let Some(value) = found {
+                key.clone_from(value);
             }
         }
     }
@@ -1120,10 +1136,8 @@ fn ct_eq(left: &str, right: &str) -> bool {
     left.as_bytes().ct_eq(right.as_bytes()).into()
 }
 
-fn fresh_token() -> String {
-    let mut bytes = [0u8; 32];
-    getrandom::getrandom(&mut bytes).expect("OS randomness unavailable");
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+fn fresh_token() -> std::io::Result<String> {
+    pinghub_private::random_hex::<32>()
 }
 
 fn field_errors(errors: Vec<ValidationError>) -> Vec<FieldError> {
@@ -1277,6 +1291,35 @@ mod tests {
         assert_eq!(basic_auth.users, vec!["ada:secret".to_string(), "bea:new".to_string()]);
     }
 
+    #[test]
+    fn redactions_preserve_each_key_without_exposing_short_or_shared_prefixes() {
+        let mut current = Config::default();
+        let keys = ["same-left", "same-right", "xy", "last"];
+        current.http.middlewares.insert("api".into(), Middleware::ApiKey {
+            api_key: pinghub_config::ApiKeyMw {
+                header: "x-api-key".into(),
+                keys: keys.iter().map(|k| k.to_string()).collect(),
+            },
+        });
+        let mut draft = redact(&current);
+        let masked = &draft.http.middlewares["api"];
+        let Middleware::ApiKey { api_key } = masked else { panic!() };
+        assert_eq!(api_key.keys, ["saved-key-1:***", "saved-key-2:***", "saved-key-3:***", "saved-key-4:***"]);
+        restore_secrets(&mut draft, &current);
+        assert!(draft == current);
+        for (label, expected) in [("same:***", None), ("***", None), ("saved-key-0:***", None),
+                                  ("saved-key-9:***", None), ("last:***", Some("last")), ("saved-key-2:***", Some("same-right"))] {
+            let Middleware::ApiKey { api_key } = draft.http.middlewares.get_mut("api").unwrap() else { panic!() };
+            api_key.keys = vec![label.into()];
+            restore_secrets(&mut draft, &current);
+            assert_eq!(pinghub_config::require_resolved_credentials(&draft).is_ok(), expected.is_some());
+            if let Some(key) = expected {
+                let Middleware::ApiKey { api_key } = &draft.http.middlewares["api"] else { panic!() };
+                assert!(api_key.keys == [key]);
+            }
+        }
+    }
+
     #[tokio::test]
     async fn two_config_edits_both_stick() {
         let root = std::env::temp_dir().join(format!("pinghub-admin-{}", std::process::id()));
@@ -1299,7 +1342,7 @@ mod tests {
             Arc::new(|| {}),
             pinghub_supervisor::Supervisor::open(root.join("run")).unwrap(),
             Host::open(root.join("host"), "127.0.0.1:9").unwrap(),
-        ));
+        ).unwrap());
         let left = admin.clone();
         let right = admin.clone();
         let (first, second) = tokio::join!(
@@ -1353,7 +1396,7 @@ mod tests {
             Arc::new(|| {}),
             pinghub_supervisor::Supervisor::open(root.join("run")).unwrap(),
             Host::open(root.join("host"), "127.0.0.1:9").unwrap(),
-        ));
+        ).unwrap());
         let config = load_yaml(
             r#"
 entryPoints:

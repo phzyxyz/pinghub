@@ -91,7 +91,8 @@ pub(crate) async fn run(State(state): State<Arc<Admin>>) -> Response {
     let log_status = if errors > 0 || dropped > 0 { "warning" } else if last == 0 { "skipped" } else { "pass" };
     let config = state.history.config_path();
     let writable = config.parent().is_some_and(|root| {
-        let probe = root.join(format!(".write-check-{}", crate::fresh_token()));
+        let Ok(id) = crate::fresh_token() else { return false };
+        let probe = root.join(format!(".write-check-{id}"));
         pinghub_config::write_atomic(&probe, b"").is_ok() && std::fs::remove_file(&probe).is_ok()
     });
     let pending = state.host.list_stacks().iter().filter(|record| record.recovery_required).count();
