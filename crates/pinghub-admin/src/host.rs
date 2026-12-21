@@ -186,7 +186,7 @@ async fn delete_image(State(state): State<Arc<Admin>>, Path(name): Path<String>)
 }
 
 async fn buckets(State(state): State<Arc<Admin>>) -> impl IntoResponse {
-    let (access, _) = state.host.keys();
+    let access = state.host.access_key();
     Json(json!({ "buckets": state.host.list_buckets(), "accessKey": access, "endpoint": format!("http://{}/s3", state.host.addr()) }))
 }
 

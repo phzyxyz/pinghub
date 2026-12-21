@@ -17,6 +17,7 @@ pub(crate) struct Reading {
 
 pub(crate) async fn read(config: &WorkloadMetrics) -> Option<Reading> {
     let mut command = Command::new("curl");
+    pinghub_private::strip_secrets(command.as_std_mut());
     command
         .args([
             "-q",

@@ -392,7 +392,10 @@ async fn preview(State(state): State<Arc<Admin>>, Json(body): Json<Preview>) -> 
         None => None,
     };
     let mut job = Job {
-        id: fresh_token()[..32].into(),
+        id: match fresh_token() {
+            Ok(value) => value[..32].into(),
+            Err(_) => return problem(StatusCode::SERVICE_UNAVAILABLE, "Secure randomness unavailable."),
+        },
         kind: body.kind,
         source_id: body.source,
         source,
@@ -753,6 +756,7 @@ fn digest(text: &str) -> String {
 }
 
 async fn run(mut command: Command, message: &str, seconds: u64) -> Result<Output, String> {
+    pinghub_private::strip_secrets(command.as_std_mut());
     command.kill_on_drop(true).stdin(Stdio::null());
     let output = tokio::time::timeout(Duration::from_secs(seconds), command.output())
         .await
@@ -1416,6 +1420,7 @@ async fn stage_with_config(
         std::env::current_exe().map_err(|_| "Could not locate the local Pinghub daemon.")?;
     let host_address = reserve_address()?.to_string();
     let mut command = Command::new(executable);
+    pinghub_private::strip_secrets(command.as_std_mut());
     command
         .arg("--config")
         .arg(config_path)
@@ -1432,7 +1437,7 @@ async fn stage_with_config(
         .env_remove("PINGHUB_DOCKER_DISCOVERY_HOST")
         .env("PINGHUB_CICD_ENABLED", "false")
         .env("PINGHUB_HOST_ADDRESS", host_address)
-        .env("PINGHUB_ADMIN_PASSWORD", fresh_token())
+        .env("PINGHUB_ADMIN_PASSWORD", fresh_token().map_err(|e| e.to_string())?)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())

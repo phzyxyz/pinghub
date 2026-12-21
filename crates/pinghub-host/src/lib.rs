@@ -11,7 +11,6 @@ mod stacks;
 use std::collections::{BTreeMap, HashMap};
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
@@ -23,7 +22,6 @@ pub use stacks::{Runtime as StackRuntime, ApplyReport, NativeWorkload, RouteBind
 
 const DISK_CAP: u64 = 200 * 1024 * 1024;
 const FILE_CAP: u64 = 32 * 1024 * 1024;
-static UPLOAD_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone)]
 pub struct Host {
@@ -215,10 +213,12 @@ impl Host {
         let root = root.into();
         std::fs::create_dir_all(&root).map_err(|error| error.to_string())?;
         let mut catalog = load_catalog(&root)?;
-        if catalog.access_key.is_empty() {
+        if catalog.access_key.is_empty() && catalog.secret_key.is_empty() {
             catalog.access_key = "pinghub".into();
-            catalog.secret_key = token();
+            catalog.secret_key = token()?;
             save_catalog(&root, &catalog)?;
+        } else if catalog.access_key.trim().is_empty() || catalog.secret_key.trim().is_empty() {
+            return Err("Incomplete storage credentials in host.yaml. Restore a valid catalog.".into());
         }
         let saved: std::collections::HashMap<String, Quota> = catalog.quotas.clone().into_iter().collect();
         let book = Arc::new(Book::new(saved));
@@ -242,17 +242,25 @@ impl Host {
         self.inner.book.clone()
     }
 
+    pub fn access_key(&self) -> String {
+        self.lock().access_key.clone()
+    }
+
     pub fn keys(&self) -> (String, String) {
         let state = self.lock();
         (state.access_key.clone(), state.secret_key.clone())
     }
 
     pub fn rotate_keys(&self) -> Result<(String, String), String> {
+        let secret = token()?;
         let mut state = self.lock();
-        state.secret_key = token();
-        let pair = (state.access_key.clone(), state.secret_key.clone());
-        self.save(&state)?;
-        Ok(pair)
+        // No reader sees the new key until the catalog has been replaced.
+        let previous = std::mem::replace(&mut state.secret_key, secret);
+        if let Err(error) = self.save(&state) {
+            state.secret_key = previous;
+            return Err(error);
+        }
+        Ok((state.access_key.clone(), state.secret_key.clone()))
     }
 
     pub fn list_quotas(&self) -> Vec<QuotaView> {
@@ -348,7 +356,7 @@ impl Host {
         }
         let uploads = self.inner.root.join("uploads");
         std::fs::create_dir_all(&uploads).map_err(|error| error.to_string())?;
-        let temp = uploads.join(format!("{}.part", UPLOAD_SEQ.fetch_add(1, Ordering::Relaxed)));
+        let temp = uploads.join(format!("{}.part", token()?));
         Ok((dest, temp))
     }
 
@@ -522,8 +530,7 @@ impl Host {
     }
 
     pub fn authorized(&self, header: Option<&str>) -> bool {
-        let secret = self.lock().secret_key.clone();
-        s3::bearer_ok(header, &secret)
+        s3::bearer_ok(header, &self.lock().secret_key)
     }
 
     pub fn secret(&self) -> String {
@@ -810,22 +817,18 @@ fn safe_rel(path: &str) -> Result<PathBuf, String> {
 }
 
 fn load_catalog(root: &Path) -> Result<Catalog, String> {
-    let path = root.join("host.yaml");
-    if !path.exists() {
+    let Some(text) = pinghub_private::read_private(&root.join("host.yaml"))
+        .map_err(|error| format!("Cannot read private host.yaml: {error}"))?
+    else {
         return Ok(Catalog::default());
-    }
-    let text = std::fs::read_to_string(path).map_err(|error| error.to_string())?;
-    if text.trim().is_empty() {
-        return Ok(Catalog::default());
-    }
-    serde_yaml::from_str(&text).map_err(|error| format!("host.yaml: {error}"))
+    };
+    serde_yaml::from_str(&text).map_err(|_| "Cannot parse host.yaml. Restore a valid catalog.".into())
 }
 
 fn save_catalog(root: &Path, catalog: &Catalog) -> Result<(), String> {
-    let yaml = serde_yaml::to_string(catalog).map_err(|error| error.to_string())?;
-    let tmp = root.join("host.yaml.tmp");
-    std::fs::write(&tmp, yaml).map_err(|error| error.to_string())?;
-    std::fs::rename(&tmp, root.join("host.yaml")).map_err(|error| error.to_string())
+    let yaml = serde_yaml::to_string(catalog).map_err(|_| "Cannot encode host catalog.")?;
+    pinghub_private::write_atomic(&root.join("host.yaml"), yaml.as_bytes())
+        .map_err(|error| format!("Cannot save host.yaml: {error}"))
 }
 
 fn tally(dir: &Path) -> (u32, u64) {
@@ -910,21 +913,9 @@ fn install_temp(temp: &Path, dest: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn token() -> String {
-    let tick = SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(1);
-    let mut state = tick ^ (std::process::id() as u128) << 17;
-    (0..24)
-        .map(|_| {
-            state = state.wrapping_mul(0x6c62272e07bb0142).wrapping_add(0x517cc1b727220a95);
-            format!("{:02x}", (state >> 33) as u8)
-        })
-        .collect()
+fn token() -> Result<String, String> {
+    pinghub_private::random_hex::<24>().map_err(|e| e.to_string())
 }
-
-use std::time::SystemTime;
 
 #[cfg(test)]
 mod tests {
@@ -934,6 +925,48 @@ mod tests {
         let root = test_directory("host");
         let _ = std::fs::remove_dir_all(&root);
         Host::open(&root, "127.0.0.1:9").unwrap()
+    }
+
+    #[test]
+    fn rotation_survives_restart_and_a_failed_write_keeps_the_active_key() {
+        let host = host();
+        let root = &host.inner.root;
+        let old = host.secret();
+        let (access, next) = host.rotate_keys().unwrap();
+        assert_eq!(access, "pinghub");
+        assert!(old != next && next.len() == 48 && next.bytes().all(|b| b.is_ascii_hexdigit()));
+        let accepts = |key: &str| host.authorized(Some(&format!("Bearer {key}")));
+        assert!(accepts(&next) && !accepts(&old));
+        let path = root.join("host.yaml");
+        let backup = root.join("saved");
+        std::fs::rename(&path, &backup).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        assert!(host.rotate_keys().is_err());
+        assert!(accepts(&next) && !accepts(&old));
+        std::fs::remove_dir(&path).unwrap();
+        std::fs::rename(backup, path).unwrap();
+        let reopened = Host::open(root, host.addr()).unwrap();
+        assert!(reopened.secret() == next);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn existing_credentials_are_retained_and_invalid_catalogs_are_not_overwritten() {
+        let root = test_directory("credentials");
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("host.yaml");
+        let existing = "accessKey: custom\nsecretKey: existing-test-key\n";
+        std::fs::write(&path, existing).unwrap();
+        let host = Host::open(&root, "").unwrap();
+        assert!(host.authorized(Some("Bearer existing-test-key")));
+        assert_eq!(host.access_key(), "custom");
+        assert!(std::fs::read_to_string(&path).unwrap() == existing);
+        for broken in ["accessKey: custom", "secretKey: existing-test-key", "accessKey: test\nsecretKey: '  '", "secretKey: [invalid"] {
+            std::fs::write(&path, broken).unwrap();
+            assert!(Host::open(&root, "").is_err());
+            assert!(std::fs::read_to_string(&path).unwrap() == broken);
+        }
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

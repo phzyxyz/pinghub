@@ -371,11 +371,13 @@ impl Supervisor {
         validate_name(service)?;
         spec.validate()?;
         let mut state = self.lock();
-        let Some(found) = state.catalog.projects.get_mut(project) else {
+        let mut next = state.catalog.clone();
+        let Some(found) = next.projects.get_mut(project) else {
             return Err("project not found".into());
         };
         found.services.insert(service.to_string(), spec);
-        save_catalog(&self.inner.root, &state.catalog)?;
+        save_catalog(&self.inner.root, &next)?;
+        state.catalog = next;
         self.inner.notify.notify_one();
         Ok(())
     }
@@ -1278,15 +1280,7 @@ async fn launch(spec: &ServiceSpec, _root: &Path, id: &InstanceId, pm_id: u64) -
     }
     // Deployment secrets belong to the approved target, never to every
     // process launched by the daemon.
-    for (key, _) in std::env::vars_os() {
-        let upper = key.to_string_lossy().to_ascii_uppercase();
-        if upper.starts_with("PINGHUB_SECRET_") || upper.starts_with("PH_SECRET_")
-            || upper.starts_with("PINGHUB_DEPLOYMENT_")
-            || upper.starts_with("PINGHUB_PLUGIN_") || upper.starts_with("PINGHUB_HOSTINGER_")
-            || upper.starts_with("PINGHUB_ADMIN_") || upper.starts_with("PINGHUB_VIEWER_") || upper == "PINGHUB_PUBLISH_TOKEN" {
-            cmd.env_remove(key);
-        }
-    }
+    pinghub_private::strip_secrets(cmd.as_std_mut());
     for key in &spec.filter_env {
         cmd.env_remove(key);
     }
@@ -1602,23 +1596,21 @@ fn svc_key(project: &str, service: &str) -> String {
 }
 
 fn load_catalog(root: &Path) -> Result<Catalog, String> {
-    let path = root.join("projects.yaml");
-    if !path.exists() {
+    let Some(text) = pinghub_private::read_private(&root.join("projects.yaml"))
+        .map_err(|error| format!("Cannot read projects.yaml: {error}"))?
+    else {
         return Ok(Catalog::default());
-    }
-    let text = std::fs::read_to_string(&path).map_err(|error| error.to_string())?;
+    };
     if text.trim().is_empty() {
         return Ok(Catalog::default());
     }
-    serde_yaml::from_str(&text).map_err(|error| format!("projects.yaml: {error}"))
+    serde_yaml::from_str(&text).map_err(|_| "Cannot parse projects.yaml.".into())
 }
 
 fn save_catalog(root: &Path, catalog: &Catalog) -> Result<(), String> {
-    let yaml = serde_yaml::to_string(catalog).map_err(|error| error.to_string())?;
-    let tmp = root.join("projects.yaml.tmp");
-    std::fs::write(&tmp, yaml).map_err(|error| error.to_string())?;
-    std::fs::rename(&tmp, root.join("projects.yaml")).map_err(|error| error.to_string())?;
-    Ok(())
+    let yaml = serde_yaml::to_string(catalog).map_err(|_| "Cannot encode project catalog.")?;
+    pinghub_private::write_atomic(&root.join("projects.yaml"), yaml.as_bytes())
+        .map_err(|error| error.to_string())
 }
 
 fn write_pid(root: &Path, id: &InstanceId, pid: u32) {

@@ -1217,13 +1217,12 @@ fn summary_of(run: &StoredRun) -> RunSummary {
 }
 
 fn load_catalog(root: &Path) -> Result<Catalog, String> {
-    let path = root.join("pipelines.yaml");
-    let text = match fs::read_to_string(&path) {
-        Ok(text) => text,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Catalog::default()),
-        Err(error) => return Err(error.to_string()),
+    let Some(text) = pinghub_private::read_private(&root.join("pipelines.yaml"))
+        .map_err(|error| format!("Cannot read pipelines.yaml: {error}"))?
+    else {
+        return Ok(Catalog::default());
     };
-    serde_yaml::from_str(&text).map_err(|error| format!("pipelines.yaml: {error}"))
+    serde_yaml::from_str(&text).map_err(|_| "Cannot parse pipelines.yaml.".into())
 }
 
 fn save_catalog(root: &Path, catalog: &Catalog) -> Result<(), String> {
@@ -1268,27 +1267,8 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|error| error.to_string())?;
     }
-    use std::io::Write;
-    let tmp = path.with_extension("tmp");
-    let result = (|| -> std::io::Result<()> {
-        let mut options = fs::OpenOptions::new();
-        options.create(true).truncate(true).write(true);
-        #[cfg(unix)] {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let mut file = options.open(&tmp)?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        drop(file);
-        fs::rename(&tmp, path)?;
-        #[cfg(unix)]
-        if let Some(dir) = path.parent() {
-            let _ = fs::File::open(dir).and_then(|d| d.sync_all());
-        }
-        Ok(())
-    })();
-    result.map_err(|error| format!("CI storage unavailable: {error}"))
+    pinghub_private::write_atomic(path, bytes)
+        .map_err(|error| format!("CI storage unavailable: {error}"))
 }
 
 fn tail_file(path: &Path, lines: usize) -> String {

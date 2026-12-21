@@ -100,11 +100,11 @@ impl Record {
 
     async fn run(&self, program: PathBuf, action: &'static str, limit: Duration) -> Result<()> {
         let mut command = tokio::process::Command::new(program);
+        pinghub_private::strip_secrets(command.as_std_mut());
         // The hook receives only ACME TXT data as arguments. Its output can
         // include provider credentials, so it is never collected or logged.
         command
             .args([action, &self.owner, &self.value])
-            .env_remove("PINGHUB_ADMIN_PASSWORD")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())

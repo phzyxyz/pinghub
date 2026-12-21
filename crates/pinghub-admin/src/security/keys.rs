@@ -32,7 +32,8 @@ impl Pending {
     pub fn clear(&mut self, name: &str) {
         self.0.retain(|_, c| c.user != name);
     }
-    pub fn put(&mut self, user: &str, session: &str, kind: Ceremony) -> String {
+    pub fn put(&mut self, user: &str, session: &str, kind: Ceremony) -> Result<String, Failure> {
+        let id = security_token()?;
         if self.0.len() >= 64 {
             let oldest = self
                 .0
@@ -43,7 +44,6 @@ impl Pending {
                 .clone();
             self.0.remove(&oldest);
         }
-        let id = fresh_token();
         let ttl = if matches!(kind, Ceremony::Otp(_)) {
             FRESH
         } else {
@@ -58,7 +58,7 @@ impl Pending {
                 until: Instant::now() + ttl,
             },
         );
-        id
+        Ok(id)
     }
     pub fn take(&mut self, id: &str, user: &str, session: &str) -> Result<Ceremony, Failure> {
         self.0
@@ -197,7 +197,7 @@ pub(super) fn begin_registration(
         &session.user,
         &session.id,
         Ceremony::Register(state, label.trim().to_string()),
-    );
+    )?;
     ok(json!({"id":id,"options":options,"origin":origin}))
 }
 
@@ -232,7 +232,7 @@ pub(super) fn finish_registration(
         return Err(bad("Passkey limit reached."));
     }
     account.keys.push(accounts::Key {
-        id: fresh_token(),
+        id: security_token()?,
         label,
         created: unix(),
         origin,
@@ -281,7 +281,7 @@ impl Request<'_> {
             let (options, state) = webauthn
                 .start_passkey_authentication(&creds)
                 .map_err(|_| bad("Could not begin passkey sign-in."))?;
-            let id = pending.put(&p.user, &session, Ceremony::Authenticate(state));
+            let id = pending.put(&p.user, &session, Ceremony::Authenticate(state))?;
             return ok(json!({"id":id,"options":options}));
         }
         let verified = (|| {
@@ -320,7 +320,7 @@ mod tests {
         let mut pending = Pending::default();
         let peer = IpAddr::from([127, 0, 0, 1]);
         let ticket = || Ceremony::Password { peer, attempts: 3 };
-        let id = pending.put("owner", "session", ticket());
+        let id = pending.put("owner", "session", ticket()).ok().unwrap();
         let until = pending.0[&id].until;
         assert_eq!(
             pending.password_attempt(&id, "other", "session", peer),
@@ -344,7 +344,7 @@ mod tests {
         pending.expire();
         assert!(pending.0.is_empty());
         for _ in 0..70 {
-            pending.put("owner", "", ticket());
+            pending.put("owner", "", ticket()).ok().unwrap();
         }
         assert_eq!(pending.0.len(), 64);
         pending.clear("owner");

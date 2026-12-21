@@ -1,6 +1,9 @@
 """Exercise the local account lifecycle on a disposable, loopback-only console."""
 import base64
 import contextlib
+import datetime
+import hashlib
+import hmac
 import importlib.util
 import http.client
 import json
@@ -108,6 +111,79 @@ class Console(unittest.TestCase):
         self.assertFalse(self.call("session")["authenticated"])
         self.call("login",dict(user="alice",password=self.password))
         self.assertTrue(self.call("security")["owner"])
+
+    def test_masked_api_keys_round_trip_and_unresolved_placeholders_cannot_apply(self):
+        self.owner()
+        raw = ["same-" + secrets.token_hex(15), "same-" + secrets.token_hex(15)]
+        keys = {"apiKey": {"header": "x-api-key", "keys": raw}}
+        status, view, _ = self.f.request("middlewares/team", keys, method="PUT",
+                                         revision=self.call("config")["revision"], create=True)
+        self.assertEqual(status, 200)
+        self.assertTrue(all(value not in json.dumps(view) for value in raw))
+        values = view["config"]["http"]["middlewares"]["team"]["apiKey"]["keys"]
+        self.assertEqual(values, ["saved-key-1:***", "saved-key-2:***"])
+        valid = {"yaml": view["yaml"]}
+        self.call("config/validate", valid)
+        self.call("config/apply", valid)
+        self.assertTrue(all(value in self.config.read_text() for value in raw))
+        for old in ["same:***", "saved-key-99:***"]:
+            invalid = {"yaml": view["yaml"].replace("saved-key-1:***", old)}
+            for endpoint in ["config/validate", "config/diff", "config/apply"]:
+                self.call(endpoint, invalid, 422)
+        self.assertTrue(all(value in self.config.read_text() for value in raw))
+
+    def test_storage_rotation_survives_restart_and_retires_both_auth_methods(self):
+        self.call("storage/keys", expected=401)
+        self.owner()
+        self.assertNotIn("secretKey", self.call("buckets"))
+        status, initial, headers = self.f.request("storage/keys")
+        self.assertEqual(status, 200)
+        self.assertIn("no-store", headers["Cache-Control"])
+        secret = initial["secretKey"]
+        self.assertTrue(bool(re.fullmatch("[a-f0-9]{48}", secret)))
+        if os.name == "posix":
+            self.assertEqual((self.dir / "host.yaml").stat().st_mode & 0o777, 0o600)
+
+        def request(headers):
+            with contextlib.closing(http.client.HTTPConnection("127.0.0.1", self.f.host, timeout=5)) as c:
+                c.request("GET", "/s3", headers=headers)
+                response = c.getresponse()
+                self.assertIn("no-store", response.getheader("Cache-Control", ""))
+                return response.status
+
+        def signed(key, age=0):
+            now = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(seconds=age)
+            date = now.strftime("%Y%m%dT%H%M%SZ")
+            scope = date[:8] + "/us-east-1/s3/aws4_request"
+            names = "host;x-amz-date"
+            canonical = (f"GET\n/s3\n\nhost:127.0.0.1:{self.f.host}\nx-amz-date:{date}\n\n"
+                         f"{names}\n{hashlib.sha256(b'').hexdigest()}")
+            message = f"AWS4-HMAC-SHA256\n{date}\n{scope}\n{hashlib.sha256(canonical.encode()).hexdigest()}"
+            signing = ("AWS4" + key).encode()
+            for part in scope.split("/"):
+                signing = hmac.digest(signing, part.encode(), "sha256")
+            signature = hmac.digest(signing, message.encode(), "sha256").hex()
+            return {"x-amz-date": date, "Authorization": (
+                f"AWS4-HMAC-SHA256 Credential={initial['accessKey']}/{scope}, "
+                f"SignedHeaders={names}, Signature={signature}")}
+
+        def verify(key, expected):
+            self.assertEqual(request({"Authorization": "Bearer " + key}), expected)
+            self.assertEqual(request(signed(key)), expected)
+
+        self.assertEqual(request({}), 403)
+        verify(secret, 200)
+        self.assertEqual(request(signed(secret, age=1200)), 403)
+        replacement = self.call("storage/keys", {})["secretKey"]
+        self.assertTrue(secret != replacement)
+        verify(secret, 403)
+        verify(replacement, 200)
+        self.f.stop()
+        self.start()
+        verify(secret, 403)
+        verify(replacement, 200)
+        log = (self.dir / "server.log").read_bytes()
+        self.assertTrue(all(key.encode() not in log for key in [secret, replacement]))
 
     def test_authenticator_recovery_and_regeneration(self):
         setup=dict(user="alice",token=self.token)
@@ -268,6 +344,8 @@ class Console(unittest.TestCase):
         self.call("security",dict(action="password",password=pw))
         self.call("overview")
         self.call("config",expected=403)
+        self.call("storage/keys",expected=403)
+        self.call("storage/keys",{},403)
         view=self.call("security")
         self.assertEqual(view["accounts"],[])
         self.assertTrue(all(x["user"]=="sam" for x in view["history"]+view["sessions"]))

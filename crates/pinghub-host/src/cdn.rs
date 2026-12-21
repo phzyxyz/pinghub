@@ -447,7 +447,7 @@ impl Host {
     #[cfg(test)]
     pub(crate) fn original_image(&self, cdn_name: &str, path: &str, query: &VariantQuery, accept: &str, referrer: &str, now: u64) -> Result<Option<OriginalImage>, String> {
         let gate = self.image_request(cdn_name, query, accept, referrer)?;
-        if gate.sign { check_sig(&gate.secret, cdn_name, path, query.exp, &query.sig, now)?; }
+        if gate.sign { LinkKind::Image.verify(&gate.secret, cdn_name, path, query.exp, &query.sig, now)?; }
         if !variant_is_original(&gate.variant) {
             return Ok(None);
         }
@@ -462,7 +462,7 @@ impl Host {
 
     pub(crate) fn open_image(&self, cdn_name: &str, path: &str, query: &VariantQuery, accept: &str, referrer: &str, now: u64) -> Result<ImageOpen, String> {
         let gate = self.image_request(cdn_name, query, accept, referrer)?;
-        if gate.sign { check_sig(&gate.secret, cdn_name, path, query.exp, &query.sig, now)?; }
+        if gate.sign { LinkKind::Image.verify(&gate.secret, cdn_name, path, query.exp, &query.sig, now)?; }
         let rel = safe_rel(path)?;
         let source = self.image_orig(cdn_name).join(&rel);
         let Some(source_stat) = recall_image(&source) else { return Err("image not found".into()) };
@@ -513,7 +513,7 @@ impl Host {
             sign: cdn.sign,
             secret: if cdn.sign { state.secret_key.clone() } else { String::new() },
             project,
-            cache_seconds: cdn.cache_seconds,
+            cache_seconds: if cdn.sign || !cdn.referrers.is_empty() { 0 } else { cdn.cache_seconds },
             variant: resolve_variant(cdn, query, accept),
         })
     }
@@ -575,11 +575,12 @@ impl Host {
     }
 
     pub fn sign_image(&self, cdn_name: &str, path: &str, seconds: u64) -> Result<String, String> {
-        let exp = now_secs().saturating_add(seconds.max(1));
-        let secret = self.lock().secret_key.clone();
-        if !self.lock().image_cdns.contains_key(cdn_name) { return Err("image cdn not found".into()); }
-        let sig = mac(&secret, &format!("{cdn_name}\n{path}\n{exp}"));
-        Ok(format!("/cdn/i/{cdn_name}/{path}?exp={exp}&sig={sig}"))
+        safe_rel(path)?;
+        let state = self.lock();
+        if !state.image_cdns.contains_key(cdn_name) { return Err("image cdn not found".into()); }
+        let secret = state.secret_key.clone();
+        drop(state);
+        Ok(LinkKind::Image.url(&secret, cdn_name, path, seconds))
     }
 
     pub fn list_file_cdns(&self) -> Vec<FileCdnView> {
@@ -695,7 +696,7 @@ impl Host {
         if_range: Option<&str>,
     ) -> Result<FileOpen, String> {
         let gate = self.file_request(cdn_name, referrer)?;
-        if gate.private { check_sig(&gate.secret, cdn_name, path, exp, sig, now)?; }
+        if gate.private { LinkKind::File.verify(&gate.secret, cdn_name, path, exp, sig, now)?; }
         let rel = safe_rel(path)?;
         let file = if let Some(version) = version {
             self.file_root(cdn_name).join("versions").join(&rel).join(version.to_string())
@@ -755,22 +756,23 @@ impl Host {
             private: cdn.private,
             secret: if cdn.private { state.secret_key.clone() } else { String::new() },
             project,
-            cache_seconds: cdn.cache_seconds,
+            cache_seconds: if cdn.private || !cdn.referrers.is_empty() { 0 } else { cdn.cache_seconds },
         })
     }
 
     pub fn sign_file(&self, cdn_name: &str, path: &str, seconds: u64) -> Result<String, String> {
-        if !self.lock().file_cdns.contains_key(cdn_name) { return Err("file cdn not found".into()); }
-        let exp = now_secs().saturating_add(seconds.max(1));
-        let secret = self.lock().secret_key.clone();
-        let sig = mac(&secret, &format!("{cdn_name}\n{path}\n{exp}"));
-        Ok(format!("/cdn/f/{cdn_name}/{path}?exp={exp}&sig={sig}"))
+        safe_rel(path)?;
+        let state = self.lock();
+        if !state.file_cdns.contains_key(cdn_name) { return Err("file cdn not found".into()); }
+        let secret = state.secret_key.clone();
+        drop(state);
+        Ok(LinkKind::File.url(&secret, cdn_name, path, seconds))
     }
 
     pub fn file_listing(&self, cdn_name: &str) -> Result<Vec<String>, String> {
         let state = self.lock();
         let cdn = state.file_cdns.get(cdn_name).ok_or("file cdn not found")?;
-        if !cdn.listing { return Err("listing is off".into()); }
+        if !cdn.listing || cdn.private || !cdn.referrers.is_empty() { return Err("listing is off".into()); }
         Ok(file_assets(&self.file_root(cdn_name)).into_iter().map(|item| item.path).collect())
     }
 
@@ -990,16 +992,49 @@ fn check_referrer(allow: &[String], referrer: &str) -> Result<(), String> {
     if allow.iter().any(|item| item.eq_ignore_ascii_case(host)) { Ok(()) } else { Err("referrer is not allowed".into()) }
 }
 
-fn check_sig(secret: &str, cdn: &str, path: &str, exp: u64, sig: &str, now: u64) -> Result<(), String> {
-    if exp == 0 || now > exp { return Err("signed url has expired".into()); }
-    let expect = mac(secret, &format!("{cdn}\n{path}\n{exp}"));
-    if expect.eq_ignore_ascii_case(sig) { Ok(()) } else { Err("bad signature".into()) }
+// The image and file catalogs have independent namespaces. A grant is
+// valid only in the catalog that issued it, even if names and paths match.
+#[derive(Clone, Copy)]
+enum LinkKind {
+    Image,
+    File,
 }
 
-fn mac(secret: &str, message: &str) -> String {
-    let mut mac = HmacSha256::new_from_slice(secret.as_bytes()).expect("hmac");
-    mac.update(message.as_bytes());
-    hex(&mac.finalize().into_bytes())
+impl LinkKind {
+    fn prefix(self) -> &'static str {
+        match self {
+            Self::Image => "/cdn/i/",
+            Self::File => "/cdn/f/",
+        }
+    }
+
+    fn signature(self, secret: &str, cdn: &str, path: &str, exp: u64) -> String {
+        let mut mac = HmacSha256::new_from_slice(secret.as_bytes()).expect("hmac");
+        mac.update(self.prefix().as_bytes());
+        mac.update(cdn.as_bytes());
+        mac.update(b"/");
+        mac.update(path.as_bytes());
+        mac.update(&exp.to_be_bytes());
+        hex(&mac.finalize().into_bytes())
+    }
+
+    fn url(self, secret: &str, cdn: &str, path: &str, seconds: u64) -> String {
+        let exp = now_secs().saturating_add(seconds.max(1));
+        let sig = self.signature(secret, cdn, path, exp);
+        format!("{}{cdn}/{}?exp={exp}&sig={sig}", self.prefix(), url_path(path))
+    }
+
+    fn verify(self, secret: &str, cdn: &str, path: &str, exp: u64, sig: &str, now: u64) -> Result<(), String> {
+        if exp == 0 || now >= exp { return Err("signed url has expired".into()); }
+        let expect = self.signature(secret, cdn, path, exp);
+        if crate::s3::matches_signature(&expect, sig) { Ok(()) } else { Err("bad signature".into()) }
+    }
+}
+
+pub(crate) fn url_path(path: &str) -> impl std::fmt::Display + '_ {
+    use percent_encoding::{utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
+    const RESERVED: &AsciiSet = &NON_ALPHANUMERIC.remove(b'/').remove(b'-').remove(b'_').remove(b'.').remove(b'~');
+    utf8_percent_encode(path, RESERVED)
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -1557,6 +1592,24 @@ mod tests {
         Host::open(&root, "127.0.0.1:9").unwrap()
     }
 
+    #[test]
+    fn key_rotation_invalidates_signed_links_even_before_their_expiry() {
+        let host = host();
+        let cdn: FileCdn = serde_json::from_str(r#"{"private":true}"#).unwrap();
+        host.upsert_file_cdn("docs", cdn).unwrap();
+        let check = |url: &str| {
+            let (_, query) = url.split_once("?exp=").unwrap();
+            let (exp, sig) = query.split_once("&sig=").unwrap();
+            LinkKind::File.verify(&host.secret(), "docs", "file", exp.parse().unwrap(), sig, now_secs())
+        };
+        let old = host.sign_file("docs", "file", 600).unwrap();
+        assert!(check(&old).is_ok());
+        host.rotate_keys().unwrap();
+        assert!(check(&old).is_err());
+        assert!(check(&host.sign_file("docs", "file", 600).unwrap()).is_ok());
+        std::fs::remove_dir_all(&host.inner.root).unwrap();
+    }
+
     fn png() -> Vec<u8> {
         let mut image = image::RgbImage::new(4, 2);
         image.put_pixel(0, 0, image::Rgb([10, 20, 30]));
@@ -1581,7 +1634,10 @@ mod tests {
         assert!(url.contains("sig="));
         let exp = url.split("exp=").nth(1).unwrap().split('&').next().unwrap().parse().unwrap();
         let sig = url.split("sig=").nth(1).unwrap();
+        assert!(LinkKind::File.verify(&host.secret(), "photos", "blog/one.png", exp, sig, now_secs()).is_err());
+        assert!(LinkKind::Image.verify(&host.secret(), "photos", "blog/one.png", exp, sig, exp).is_err());
         let ok = host.deliver_image("photos", "blog/one.png", &VariantQuery { preset: "thumb".into(), exp, sig: sig.into(), ..VariantQuery::default() }, "image/webp", "https://shop.test/", now_secs()).unwrap();
+        assert_eq!(ok.cache_seconds, 0);
         assert_eq!(&ok.bytes[..4], b"RIFF");
         let again = host.deliver_image("photos", "blog/one.png", &VariantQuery { preset: "thumb".into(), exp, sig: sig.into(), ..VariantQuery::default() }, "", "https://shop.test/", now_secs()).unwrap();
         assert_eq!(ok.bytes, again.bytes);

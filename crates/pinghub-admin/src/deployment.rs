@@ -602,7 +602,7 @@ async fn archive(
         .and_then(|_| {
             std::fs::rename(
                 base.join(&name),
-                archive.join(format!("{name}-{}", fresh_token())),
+                archive.join(format!("{name}-{}", fresh_token()?)),
             )
         })
         .is_err()
@@ -1475,7 +1475,7 @@ async fn make_revision(
         && spec.storage_path.is_empty()
         && recipe.id != "worker"
         && (spec.host_port.is_none() || std::env::var_os("PINGHUB_DEPLOYMENT_NETWORK").is_some()))
-    .then(|| fresh_token()[..10].to_string());
+    .then(|| pinghub_private::random_hex::<5>()).transpose().map_err(|e| e.to_string())?;
     Ok(Revision {
         spec: spec.clone(),
         image,
@@ -1486,15 +1486,22 @@ async fn make_revision(
 
 fn ensure_credentials(path: &Path, recipe: Recipe, spec: &Spec) -> Result<(), String> {
     let file = path.join("credentials.env");
-    let mut text = std::fs::read_to_string(&file).unwrap_or_default();
+    let mut text = pinghub_private::read_private(&file)
+        .map_err(|_| "Cannot read existing deployment credentials. Check the file and its permissions.")?
+        .unwrap_or_default();
     for key in secret_keys(recipe) {
-        if text
-            .lines()
-            .any(|line| line.split_once('=').is_some_and(|(name, _)| name == key))
-        {
+        let mut entries = text.lines().filter_map(|line| line.split_once('='))
+            .filter(|(name, _)| name.trim() == key);
+        if let Some((_, value)) = entries.next() {
+            if entries.next().is_some() || value.trim().trim_matches(['\'', '"']).trim().is_empty() {
+                return Err("Deployment credentials are empty or duplicated. Restore the credentials file.".into());
+            }
             continue;
         }
-        let value = fresh_token();
+        if !text.is_empty() && !text.ends_with('\n') {
+            text.push('\n');
+        }
+        let value = fresh_token().map_err(|e| e.to_string())?;
         text.push_str(&format!("{key}='{value}'\n"));
     }
     text = text
@@ -1539,11 +1546,6 @@ fn compose_file(slot: Option<&str>) -> String {
 
 fn engine_command(engine: Engine, root: &Path, name: &str, slot: Option<&str>) -> Command {
     let mut command = Command::new(engine.program());
-    for (key, _) in std::env::vars_os() {
-        if ["PH_SECRET_", "PINGHUB_ADMIN_", "PINGHUB_VIEWER_"].iter().any(|prefix| key.to_string_lossy().to_ascii_uppercase().starts_with(prefix)) {
-            command.env_remove(key);
-        }
-    }
     command.current_dir(root.join(name)).arg("compose").args([
         "-p",
         &project(name, slot),
@@ -1848,6 +1850,7 @@ pub async fn reconcile(state: Arc<Admin>) {
 }
 
 async fn run(mut command: Command, seconds: u64, error: &str) -> Result<String, String> {
+    pinghub_private::strip_secrets(command.as_std_mut());
     command.stdin(Stdio::null()).kill_on_drop(true);
     let output = tokio::time::timeout(Duration::from_secs(seconds), command.output())
         .await
@@ -1947,6 +1950,30 @@ mod tests {
             assert_eq!(app["image"], image);
             assert!(app.get("ports").is_none());
         }
+    }
+
+    #[test]
+    fn engine_credentials_survive_reuse_and_fail_closed_on_invalid_input() {
+        let dir = std::env::temp_dir().join(fresh_token().unwrap());
+        std::fs::create_dir(&dir).unwrap();
+        let file = dir.join("credentials.env");
+        let spec: Spec = serde_json::from_value(json!({
+            "recipe": "mysql", "version": "8.4", "engine": "docker"
+        })).unwrap();
+        let template = recipe("mysql").unwrap();
+        ensure_credentials(&dir, template, &spec).unwrap();
+        let first = std::fs::read_to_string(&file).unwrap();
+        let values: Vec<_> = first.lines().map(|line| line.split_once('=').unwrap().1.trim_matches('\'')).collect();
+        assert_eq!(values.len(), 2);
+        assert!(values[0] != values[1] && values.iter().all(|v| v.len() == 64));
+        ensure_credentials(&dir, template, &spec).unwrap();
+        assert!(std::fs::read_to_string(&file).unwrap() == first);
+        for bad in [b"MYSQL_PASSWORD=''".as_slice(), b"MYSQL_PASSWORD=a\nMYSQL_PASSWORD=b", b"\xff"] {
+            std::fs::write(&file, bad).unwrap();
+            assert!(ensure_credentials(&dir, template, &spec).is_err());
+            assert!(std::fs::read(&file).unwrap() == bad);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

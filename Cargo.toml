@@ -7,6 +7,7 @@ members = [
     "crates/upstream/pingora-http",
     "crates/upstream/pingora-pool",
     "crates/upstream/pingora-timeout",
+    "crates/pinghub-private",
     "crates/pinghub-config",
     "crates/pinghub-match",
     "crates/pinghub-middleware",

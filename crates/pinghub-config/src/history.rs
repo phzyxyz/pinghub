@@ -1,6 +1,4 @@
 use std::fs;
-use std::io::Write;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -62,7 +60,9 @@ impl HistoryStore {
                 message: error.to_string(),
             }]
         })?;
-        load_yaml(&yaml).map(|config| Some((config, yaml)))
+        let config = load_yaml(&yaml)?;
+        crate::require_resolved_credentials(&config)?;
+        Ok(Some((config, yaml)))
     }
 
     pub fn record(&self, yaml: &str, _config: &Config) -> std::io::Result<HistoryItem> {
@@ -212,31 +212,4 @@ http:
     }
 }
 
-pub fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
-    static SEQUENCE: AtomicU64 = AtomicU64::new(0);
-    let id = SEQUENCE.fetch_add(1, Ordering::Relaxed);
-    let temporary = path.with_extension(format!("{}-{id}.tmp", std::process::id()));
-    let result = (|| {
-        let mut options = fs::OpenOptions::new();
-        options.create_new(true).write(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let mut file = options.open(&temporary)?;
-        file.write_all(data)?;
-        file.sync_all()?;
-        drop(file);
-        fs::rename(&temporary, path)?;
-        #[cfg(unix)]
-        if let Some(parent) = path.parent() {
-            let _ = fs::File::open(parent).and_then(|directory| directory.sync_all());
-        }
-        Ok(())
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(temporary);
-    }
-    result
-}
+pub use pinghub_private::write_atomic;

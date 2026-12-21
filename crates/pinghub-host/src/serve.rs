@@ -48,6 +48,13 @@ fn hosting_listener(
 
 fn router(host: Host) -> Router {
     Router::new()
+        .route("/s3", get(list_buckets))
+        .route("/s3/{bucket}", put(create_bucket).get(list_keys).delete(delete_bucket))
+        .route("/s3/{bucket}/{*key}", put(put_object).get(get_object).delete(delete_object).head(head_object))
+        .route_layer(axum::middleware::map_response(|mut response: Response| async move {
+            response.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("private, no-store"));
+            response
+        }))
         .route("/s/{site}", get(site_root).head(site_root))
         .route("/s/{site}/{*path}", get(site_file).head(site_file))
         .route("/f/{share}", get(share_root))
@@ -57,9 +64,6 @@ fn router(host: Host) -> Router {
         .route("/cdn/f/{cdn}", get(cdn_files))
         .route("/cdn/f/{cdn}/{*path}", get(cdn_file).head(cdn_file))
         .route("/o/{bucket}/{*key}", get(public_object).head(public_object))
-        .route("/s3", get(list_buckets))
-        .route("/s3/{bucket}", put(create_bucket).get(list_keys).delete(delete_bucket))
-        .route("/s3/{bucket}/{*key}", put(put_object).get(get_object).delete(delete_object).head(head_object))
         .fallback(by_host)
         .with_state(host)
 }
@@ -156,7 +160,9 @@ async fn cdn_image(State(host): State<Host>, Path((cdn, path)): Path<(String, St
 async fn cdn_files(State(host): State<Host>, Path(cdn): Path<String>) -> Response {
     match host.file_listing(&cdn) {
         Ok(files) => {
-            let items = files.iter().map(|file| format!("<li><a href=\"/cdn/f/{cdn}/{file}\">{file}</a></li>")).collect::<String>();
+            let items = files.iter().map(|file| {
+                format!("<li><a href=\"/cdn/f/{cdn}/{}\">{}</a></li>", crate::cdn::url_path(file), xml_escape(file))
+            }).collect::<String>();
             Html(format!("<!doctype html><meta charset=\"utf-8\"><title>{cdn}</title><h1>{cdn}</h1><ul>{items}</ul>")).into_response()
         }
         Err(error) => (StatusCode::NOT_FOUND, error).into_response(),
@@ -449,6 +455,11 @@ async fn put_object(State(host): State<Host>, Path((bucket, key)): Path<(String,
     {
         return (StatusCode::PAYLOAD_TOO_LARGE, "object is larger than 32 MB").into_response();
     }
+    // Reject missing or stale credentials before creating files. Recheck
+    // after streaming to verify the body and pick up concurrent rotations.
+    if storage_auth(&host, &headers).is_none() {
+        return StatusCode::FORBIDDEN.into_response();
+    }
     let (dest, temp) = match host.stage_object(&bucket, &key) {
         Ok(paths) => paths,
         Err(error) if error.contains("not found") => return (StatusCode::NOT_FOUND, error).into_response(),
@@ -475,7 +486,11 @@ async fn put_object(State(host): State<Host>, Path((bucket, key)): Path<(String,
 
 async fn spool_body(body: axum::body::Body, temp: &std::path::Path, cap: u64) -> Result<(u64, String), String> {
     use http_body::Body as _;
-    let mut file = tokio::fs::File::create(temp).await.map_err(|error| error.to_string())?;
+    let mut options = tokio::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    options.mode(0o600);
+    let mut file = options.open(temp).await.map_err(|error| error.to_string())?;
     let mut hasher = Sha256::new();
     let mut total = 0u64;
     let mut body = std::pin::pin!(body);
@@ -570,22 +585,37 @@ async fn delete_object(State(host): State<Host>, Path((bucket, key)): Path<(Stri
     }
 }
 
+enum StorageAuth<'a> {
+    Bearer,
+    Signed { signature: &'a str, date: &'a str, authority: &'a str },
+}
+
+fn storage_auth<'a>(host: &Host, headers: &'a HeaderMap) -> Option<StorageAuth<'a>> {
+    let one = |name: &'static str| {
+        let mut values = headers.get_all(name).iter();
+        let value = values.next()?.to_str().ok()?;
+        (values.next().is_none() && !value.is_empty()).then_some(value)
+    };
+    let header = one("authorization")?;
+    if host.authorized(Some(header)) {
+        return Some(StorageAuth::Bearer);
+    }
+    let date = one("x-amz-date")?;
+    let authority = one("host")?;
+    let signature = s3::parse_signature(header, &host.access_key(), date, jiff::Timestamp::now().as_second())?;
+    Some(StorageAuth::Signed { signature, date, authority })
+}
+
 fn allowed(host: &Host, headers: &HeaderMap, method: &str, uri: &str, payload: &str, body: &[u8]) -> bool {
-    let header = headers.get(header::AUTHORIZATION).and_then(|value| value.to_str().ok());
-    if host.authorized(header) {
-        return true;
-    }
-    let date = headers.get("x-amz-date").and_then(|value| value.to_str().ok()).unwrap_or("");
-    if date.len() < 8 {
-        return false;
-    }
-    let pairs = headers
-        .iter()
-        .filter_map(|(name, value)| value.to_str().ok().map(|text| (name.as_str().to_string(), text.to_string())))
-        .collect::<Vec<_>>();
+    let (signature, date, authority) = match storage_auth(host, headers) {
+        Some(StorageAuth::Bearer) => return true,
+        Some(StorageAuth::Signed { signature, date, authority }) => (signature, date, authority),
+        None => return false,
+    };
+    let pairs = [("host".into(), authority.into()), ("x-amz-date".into(), date.into())];
     let hash = if payload.is_empty() { payload_hash(body) } else { payload.to_string() };
     let canonical = canonical(method, uri, "", &pairs, &["host", "x-amz-date"], &hash);
-    s3::signature_ok(header, &host.secret(), date, "us-east-1", "s3", &canonical)
+    s3::signature_ok(signature, &host.secret(), date, &canonical)
 }
 
 fn if_none_match(headers: &HeaderMap) -> Option<&str> {
@@ -675,6 +705,10 @@ fn insert_length(headers: &mut HeaderMap, value: u64) {
 }
 
 fn insert_cache_control(headers: &mut HeaderMap, seconds: u64) {
+    if seconds == 0 {
+        headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("private, no-store"));
+        return;
+    }
     let mut buf = [0u8; 40];
     let Some(len) = write_cache_control(&mut buf, seconds) else { return };
     if let Some(header) = header_from_buf(&buf[..len]) {
@@ -1239,6 +1273,39 @@ fn xml_escape(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn protected_downloads_are_scoped_and_not_publicly_cacheable() {
+        let root = crate::test_directory("private-cdn");
+        let host = Host::open(&root, "").unwrap();
+        let mut files: crate::FileCdn = serde_json::from_str(r#"{"private":true,"listing":true}"#).unwrap();
+        let images: crate::ImageCdn = serde_json::from_str(r#"{"sign":true}"#).unwrap();
+        host.upsert_file_cdn("assets", files.clone()).unwrap();
+        host.upsert_image_cdn("assets", images).unwrap();
+        let path = "folder/a & b.txt";
+        host.put_file_asset("assets", path, "text/plain", b"test").unwrap();
+        assert!(host.file_listing("assets").is_err());
+        let file = host.sign_file("assets", path, 60).unwrap();
+        let image = host.sign_image("assets", path, 60).unwrap();
+        let download = |url: &str| {
+            let query = url.split_once('?').unwrap().1;
+            file_delivery(&host, "assets", path, query, "", None, None, true, None)
+        };
+        assert_eq!(download(&image).status(), StatusCode::FORBIDDEN);
+        let response = download(&file);
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "private, no-store");
+        assert!(file.starts_with("/cdn/f/assets/folder/a%20%26%20b.txt?"));
+        files.private = false;
+        host.upsert_file_cdn("assets", files).unwrap();
+        assert_eq!(download("?").headers()[header::CACHE_CONTROL], "public, max-age=3600");
+        let listing = cdn_files(State(host), Path("assets".into())).await;
+        let html = axum::body::to_bytes(listing.into_body(), 4096).await.unwrap();
+        let html = std::str::from_utf8(&html).unwrap();
+        assert!(html.contains("/cdn/f/assets/folder/a%20%26%20b.txt"));
+        assert!(html.contains("folder/a &amp; b.txt"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[tokio::test]
     async fn hosting_disables_nagle_on_each_accepted_connection() {

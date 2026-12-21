@@ -255,15 +255,7 @@ async fn run_process(
     hub: &crate::Hub, launch: &Launch, command: &mut Command, title: &str,
 ) -> Result<std::process::ExitStatus, String> {
     // Git and build steps must not inherit daemon or deployment secrets.
-    for (key, _) in std::env::vars_os() {
-        let upper = key.to_string_lossy().to_ascii_uppercase();
-        if upper.starts_with("PINGHUB_SECRET_") || upper.starts_with("PH_SECRET_")
-            || upper.starts_with("PINGHUB_DEPLOYMENT_")
-            || upper.starts_with("PINGHUB_PLUGIN_") || upper.starts_with("PINGHUB_HOSTINGER_")
-            || upper.starts_with("PINGHUB_ADMIN_") || upper.starts_with("PINGHUB_VIEWER_") || upper == "PINGHUB_PUBLISH_TOKEN" {
-            command.env_remove(key);
-        }
-    }
+    pinghub_private::strip_secrets(command.as_std_mut());
     command.kill_on_drop(true);
     #[cfg(unix)]
     {

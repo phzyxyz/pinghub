@@ -328,7 +328,9 @@ async fn cli_identity(endpoint: &str) -> Result<String, &'static str> {
 }
 
 async fn docker(endpoint: &str, args: &[&str]) -> Result<String, &'static str> {
-    let mut child = Command::new("docker")
+    let mut command = Command::new("docker");
+    pinghub_private::strip_secrets(command.as_std_mut());
+    let mut child = command
         .args(["--host", endpoint])
         .args(args)
         .env_remove("DOCKER_CONTEXT")

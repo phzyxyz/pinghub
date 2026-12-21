@@ -21,7 +21,7 @@ pub use source_policy::{
 };
 pub use nginx::{from_nginx, from_nginx_import, nginx_certificate_references, partial_nginx_import, to_nginx};
 pub use pinghub_match::{Expr, ParseError};
-pub use validate::{load_yaml, parse_listen, parse_status_ranges, parse_trace_endpoint, parse_upstream, validate, UpstreamTarget, ValidationError};
+pub use validate::{load_yaml, require_resolved_credentials, parse_listen, parse_status_ranges, parse_trace_endpoint, parse_upstream, validate, UpstreamTarget, ValidationError};
 
 /// Names that Apply would add, remove, or change. Compare all values but report names only, including for rotated secrets.
 pub fn diff_configs(current: &Config, next: &Config) -> ConfigDiff {
