@@ -3,7 +3,7 @@
 The [container workflow](../.github/workflows/containers.yml) promotes **already
 signed** AMD64 and ARM64 distribution bundles. It never makes a native release,
 modifies a Git tag, changes package visibility or publishes a floating tag.
-For the existing 0.1.2 signatures use the [original identity](container-install.md).
+For the existing 0.1.2 signatures use the [original identity](https://github.com/phzyxyz/pinghub/blob/da539fbb7e6402f8726ed7c5ea9e091e8982a0bf/docs/container-install.md).
 
 1. Build and review each [distribution bundle](docker-release.md#single-layer-registry-candidate)
    from one tagged commit. Check sources, licenses, the current advisory review,

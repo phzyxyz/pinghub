@@ -1,6 +1,6 @@
 # Release notes
 
-## 0.1.3 (unreleased)
+## [0.1.3](https://github.com/phzyxyz/pinghub/releases/tag/v0.1.3)
 
 - Queue HTTP connections during startup and report container readiness only when the configured listeners are active. Check a real application route before cutover.
 - Keep container locale settings isolated from the host and verify the shipped character converters and libraries during assembly.

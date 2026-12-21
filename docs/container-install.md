@@ -15,16 +15,17 @@ working rootless networking. Use the same shell for the commands below.
 
 ```sh
 engine=docker
-export PINGHUB_IMAGE=ghcr.io/phzyxyz/pinghub@sha256:68d851a28091354d743478386f0374ac3a3b6561790e475fc62a77623cd71593
+export PINGHUB_IMAGE=ghcr.io/phzyxyz/pinghub@sha256:61467403d0f66b82afba2ddfc079c0a9b25917f42b75f57ed56913c7b87ad671
 ```
 
-The digest pins the 0.1.2 index. With [Cosign](https://docs.sigstore.dev/cosign/system_config/installation/),
+The digest pins the 0.1.3 index. With [Cosign](https://docs.sigstore.dev/cosign/system_config/installation/),
 verify its publisher before pulling. Stop on any error. The certificate
-identifies the original release workflow branch, even after later releases.
+identifies the publishing workflow on main. For 0.1.2 use the
+[original signing identity and digests](https://github.com/phzyxyz/pinghub/blob/da539fbb7e6402f8726ed7c5ea9e091e8982a0bf/docs/container-install.md).
 
 ```sh
 cosign verify \
-  --certificate-identity 'https://github.com/phzyxyz/pinghub/.github/workflows/containers.yml@refs/heads/release/containers-0.1.2' \
+  --certificate-identity 'https://github.com/phzyxyz/pinghub/.github/workflows/containers.yml@refs/heads/main' \
   --certificate-oidc-issuer 'https://token.actions.githubusercontent.com' \
   "$PINGHUB_IMAGE" &&
 "$engine" pull "$PINGHUB_IMAGE" &&
@@ -38,13 +39,13 @@ these signed manifests. To verify either child directly, substitute
 
 | Linux CPU | Manifest digest | Matching image and sources |
 |---|---|---|
-| AMD64 | `sha256:a5ae68c621dbbe1f97f72a3570de1e3f6b290011f7214a8d1f41a12ddc039537` | [AMD64 bundle](https://github.com/phzyxyz/pinghub/releases/download/v0.1.2/pinghub-0.1.2-18c4ddc2b5fd-linux-amd64-docker.tar) |
-| ARM64 | `sha256:22a4762d0129318d8909a5f862f83a7201f4c013c9fa251d3e0da2810dd13e42` | [ARM64 bundle](https://github.com/phzyxyz/pinghub/releases/download/v0.1.2/pinghub-0.1.2-18c4ddc2b5fd-linux-arm64-docker.tar) |
+| AMD64 | `sha256:39a5a4cd3612b66ecbf8901cd25deb8cf7dca53100f2b5b6e1deb09c704fc7c7` | [AMD64 bundle](https://github.com/phzyxyz/pinghub/releases/download/v0.1.3/pinghub-0.1.3-da539fbb7e64-linux-amd64-docker.tar) |
+| ARM64 | `sha256:90c9e93f82d34d4b64b1b8888db56419c204deabe1dc35d78f68d0dd11bb967b` | [ARM64 bundle](https://github.com/phzyxyz/pinghub/releases/download/v0.1.3/pinghub-0.1.3-da539fbb7e64-linux-arm64-docker.tar) |
 
 ## Alternative for offline systems
 
 Get the platform bundle and both companion files from the
-[0.1.2 release](https://github.com/phzyxyz/pinghub/releases/tag/v0.1.2).
+[0.1.3 release](https://github.com/phzyxyz/pinghub/releases/tag/v0.1.3).
 Download the outer tar, .sha256 and .sha256.sig together. Follow the
 [signature verification steps](releases.md) with the trusted verifier,
 release public key and full commit. Only after verification, extract the tar
@@ -57,7 +58,7 @@ docker image load -i image.tar
 
 Stop on any failed check. For Podman substitute `podman load -i image.tar`.
 Compare the loaded platform, config digest and revision with inventory.json.
-Tag the loaded ID locally with `docker tag ID localhost/pinghub:0.1.2`.
+Tag the loaded ID locally with `docker tag ID localhost/pinghub:0.1.3`.
 For a previously verified registry pull, use its full digest reference.
 Never substitute a floating tag. Keep the matching source bundle.
 
@@ -66,7 +67,7 @@ Never substitute a floating tag. Keep the matching source bundle.
 In the extracted folder with deploy/compose.release.yaml, run:
 
 ```sh
-export PINGHUB_IMAGE=localhost/pinghub:0.1.2
+export PINGHUB_IMAGE=localhost/pinghub:0.1.3
 docker compose -p pinghub -f deploy/compose.release.yaml up -d
 docker compose -p pinghub -f deploy/compose.release.yaml logs --tail 30
 ```
@@ -88,8 +89,7 @@ dashboard. Inside a container, localhost is the container itself. Ports
 8080, 8443 (TCP and UDP) and 9080 are host-loopback only. PINGHUB_HTTP_PORT,
 PINGHUB_HTTPS_PORT and PINGHUB_ADMIN_PORT override those host ports. Use
 the explicit HTTPS port in a browser when the redirect targets port 443.
-The 0.1.2 image checks management connectivity only. Starting with 0.1.3,
-the container probes `/api/session?ready=1` on the console loopback address.
+The container probes `/api/session?ready=1` on the console loopback address.
 It returns 204 when the configured HTTP, HTTPS and TCP listeners are accepting
 and the required HTTP/3 sockets are bound. It returns 503 while a listener is
 missing or if none are configured. A busy port leaves the console available
@@ -108,20 +108,16 @@ build runner, install packages or grant host access.
 
 ## Build from source instead
 
-Use the reviewed packaging checkout or the verified container bundle for the
-three runtime files. The original application tag alone uses the earlier base
-image and HTTP client. Set `PACKAGING` to the absolute path of the reviewed
-directory. From a fresh, disposable checkout of the v0.1.2 application tag, run
+Use a clean checkout of the [v0.1.3 source](https://github.com/phzyxyz/pinghub/tree/v0.1.3).
+Run these commands at the repository root.
 
 ```sh
 (
   set -eu
   revision=$(git rev-parse HEAD)
-  test "$revision" = 18c4ddc2b5fdb7309f222402e68c9cb339c4cabc
-  cp "$PACKAGING/deploy/Dockerfile" "$PACKAGING/deploy/entrypoint.sh" deploy/
-  cp "$PACKAGING/docs/docker-release.md" docs/
-  docker build --build-arg PINGHUB_BUILD_ID="$revision" --build-arg PINGHUB_VERSION=0.1.2 \
-    -f deploy/Dockerfile -t localhost/pinghub:0.1.2 .
+  test "$revision" = da539fbb7e6402f8726ed7c5ea9e091e8982a0bf
+  docker build --build-arg PINGHUB_BUILD_ID="$revision" --build-arg PINGHUB_VERSION=0.1.3 \
+    -f deploy/Dockerfile -t localhost/pinghub:0.1.3 .
 )
 ```
 
