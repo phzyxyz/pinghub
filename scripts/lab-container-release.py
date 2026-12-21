@@ -25,6 +25,14 @@ def free():
         return s.getsockname()[1]
 
 
+def verify_upgrade(original, candidate, restored):
+    for build in (original, candidate, restored):
+        require(re.fullmatch(r'pinghubd [^\r\n]+', build), 'Unexpected daemon version output')
+    require(original != candidate, 'The clone reused the original daemon build')
+    require(restored == original, 'Rollback used a different daemon build')
+    print(f'PASS owner login on upgraded clone and restored original ({original} → {candidate} → {restored})')
+
+
 def run(engine, image, backend, old):
     project = 'phlab' + secrets.token_hex(5)
     ports = set()
@@ -167,20 +175,27 @@ def run(engine, image, backend, old):
         print('PASS restored configuration, owner and TLS identity')
         stop_cleanly(cid)
         if old:
-            prior = project + '-v011'
+            prior = project + '-original'
+
+            def daemon_build():
+                return cmd('exec', previous, '/usr/local/bin/pinghubd', '--version')
+
             def prior_boot(setup):
                 cmd('run', '--name', previous, '-d', '--pull=never', '--read-only',
                     '--cap-drop=ALL', '--cap-add=NET_BIND_SERVICE', '-v', prior + ':/app/data',
                     '-v', str(old.resolve()) + ':/usr/local/bin/pinghubd:ro',
                     '-p', '127.0.0.1:' + str(admin) + ':9080', image)
                 ready(previous, setup)
+                build = daemon_build()
                 if setup:
                     enroll(previous)
                 else:
                     login()
                 stop_cleanly(previous, standalone=True)
                 cmd('rm', previous)
-            prior_boot(True)
+                return build
+
+            original = prior_boot(True)
             backup = archive(prior)
             # Use a new clone for the upgrade, keeping the old volume untouched.
             clone = project + '-clone'
@@ -188,16 +203,17 @@ def run(engine, image, backend, old):
             cmd('run', '--name', previous, '-d', '--pull=never', '-v', clone + ':/app/data',
                 '-p', '127.0.0.1:' + str(admin) + ':9080', image)
             ready(previous, False)
+            candidate = daemon_build()
             login()
             stop_cleanly(previous, standalone=True)
             cmd('rm', previous)
-            prior_boot(False)
-            print('PASS 0.1.1 daemon state → 0.1.2 clone → 0.1.1 original, owner login at both ends')
+            restored = prior_boot(False)
+            verify_upgrade(original, candidate, restored)
     finally:
         for name in (peer, previous):
             cmd('rm', '-f', name, check=False)
         cmd(*compose, 'down', '-v', check=False)
-        for suffix in ('-v011', '-clone'):
+        for suffix in ('-original', '-clone'):
             cmd('volume', 'rm', project + suffix, check=False)
         print('Cleanup scope', project)
 
