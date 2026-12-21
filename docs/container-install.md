@@ -88,7 +88,18 @@ dashboard. Inside a container, localhost is the container itself. Ports
 8080, 8443 (TCP and UDP) and 9080 are host-loopback only. PINGHUB_HTTP_PORT,
 PINGHUB_HTTPS_PORT and PINGHUB_ADMIN_PORT override those host ports. Use
 the explicit HTTPS port in a browser when the redirect targets port 443.
-The health check tests management connectivity, not a public application.
+The 0.1.2 image checks management connectivity only. Starting with 0.1.3,
+the container probes `/api/session?ready=1` on the console loopback address.
+It returns 204 when the configured HTTP, HTTPS and TCP listeners are accepting
+and the required HTTP/3 sockets are bound. It returns 503 while a listener is
+missing or if none are configured. A busy port leaves the console available
+for repairs. If you restrict dashboard networks, allow the container's
+loopback address for the probe. A denied probe reports unhealthy.
+
+Before moving traffic, also request a known HTTPS route with the intended
+hostname, verify the certificate and check the expected application response.
+An active listener alone cannot confirm backend health or public DNS.
+
 A loopback mapping does not prevent access from peers in the container
 network. Keep this project separate from untrusted workloads. Do not mount
 an engine socket. The hardened profile is for reverse proxy and hosting

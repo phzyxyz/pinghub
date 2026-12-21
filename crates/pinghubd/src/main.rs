@@ -147,6 +147,8 @@ fn boot() -> anyhow::Result<()> {
     admin.cicd = cicd;
     let reservations = listeners.clone();
     admin.stage_listeners = Some(Arc::new(move |next| reservations.stage(next)));
+    let readiness = listeners.clone();
+    admin.listeners_ready = Some(Arc::new(move |current| readiness.ready(current)));
     #[cfg(any(unix, windows))]
     {
         let handoff_listeners = listeners.clone();
@@ -221,7 +223,7 @@ fn boot() -> anyhow::Result<()> {
             publish_bound.store(Arc::new(items));
         }),
         workers,
-        listeners,
+        listeners: listeners.clone(),
         applied: admin.applied.subscribe(),
         metrics: metrics.clone(),
     });
@@ -249,6 +251,9 @@ fn boot() -> anyhow::Result<()> {
         if let Err(error) = result {
             eprintln!("Local HTTPS trust setup incomplete: {error:#}. Continuing startup.");
         }
+    }
+    if args.inherit.is_none() {
+        listeners.reserve_http(&snapshot.load());
     }
     let admin_address = snapshot.load().config.admin.address.clone();
     println!("Pinghub");

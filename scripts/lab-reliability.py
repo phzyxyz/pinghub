@@ -848,6 +848,37 @@ raise SystemExit(1)
         self.assertEqual(fixture.request("history")[1], history)
         self.assertEqual(fixture.proxied(), (200, b"ok"))
 
+    def test_readiness_tracks_a_busy_listener_without_blocking_repairs(self):
+        f = self.fixture
+        def probe():
+            try:
+                result = f.client.open(f.base + "/api/session?ready=1", timeout=2)
+            except urllib.error.HTTPError as error:
+                result = error
+            with result:
+                self.assertEqual(result.read(), b"")
+                self.assertEqual(result.headers.get("Cache-Control"), "no-store")
+                return result.status
+
+        self.assertEqual(probe(), 204)
+        f.stop(abrupt=True)
+        with reserve() as occupied:
+            occupied.listen(4)
+            port = occupied.getsockname()[1]
+            config = f.config(f.listener).replace(
+                "entryPoints:\n", f"entryPoints:\n  busy:\n    address: 127.0.0.1:{port}\n")
+            (f.path / "config.yaml").write_text(config, encoding="utf-8")
+            f.start(self.log)
+            wait_until(lambda: f.proxied() == (200, b"ok"))
+            self.assertEqual(f.request("session", auth=False)[0], 200)
+            self.assertEqual(f.request("config", auth=False)[0], 401)
+            self.assertEqual(f.request("config")[0], 200)
+            self.assertEqual(probe(), 503)
+        wait_until(lambda: probe() == 204)
+        self.assertEqual(f.proxied(), (200, b"ok"))
+        self.assertEqual(f.request("config/apply", {"yaml": f.config(port)})[0], 200)
+        wait_until(lambda: probe() == 204 and f.proxied(port) == (200, b"ok"))
+
     def test_disabled_pipeline_and_bounded_inspector(self):
         fixture = self.fixture
         self.assertEqual(fixture.request("pipelines", auth=False)[0], 401)

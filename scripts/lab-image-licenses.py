@@ -92,7 +92,9 @@ class SourceRelease(unittest.TestCase):
             check({"Env": env[1:]}, [])
         for path in ("usr/lib/locale/locale-archive", "lib/gconv/CP1255.so",
                      "lib/gconv/CP1258.so", "usr/lib/libstdc++.so.6",
-                     "usr/share/messages.mo", "usr/lib/libc++.so"):
+                     "usr/share/messages.mo", "usr/lib/libc++.so", "lib/libsupc++.a",
+                     "lib/CP1255.so", "lib/CP1258.so", "lib/gconv-modules.cache",
+                     "tmp/check-locales", "usr/share/message.cat"):
             with self.subTest(path=path), self.assertRaises(ValueError):
                 check({"Env": env}, [path])
 

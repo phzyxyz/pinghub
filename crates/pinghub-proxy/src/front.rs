@@ -294,7 +294,7 @@ fn sync_listeners(
     }
 }
 
-fn listener_key(entry: &pinghub_config::CompiledEntry) -> String {
+pub(crate) fn listener_key(entry: &pinghub_config::CompiledEntry) -> String {
     let mut hasher = DefaultHasher::new();
     entry.name.hash(&mut hasher);
     entry.listen.hash(&mut hasher);
@@ -543,11 +543,12 @@ async fn serve_one(
             }
         }
     };
-    book.set(key.clone(), (address, tls));
-    let _listed = Listed { key, book };
     tracing::info!(%listen, tls, "http listener");
     #[cfg(target_os = "linux")]
     let streams = tls.then(|| crate::workers::Multiplexed::new(&proxy, &workers));
+    book.set(key.clone(), (address, tls));
+    share.accepting(&release, crate::inherit::Accepting::Http(key.clone()));
+    let _listed = Listed { key, book };
     let protocol = ConnectionProtocol::HttpTcp;
     let mut previous = None;
     let mut refusals = RefusalBudget::default();

@@ -59,6 +59,7 @@ pub struct BoundListener {
 
 type InstallListeners = Box<dyn FnOnce() + Send>;
 type StageListeners = Arc<dyn Fn(&pinghub_config::CompiledSnapshot) -> Result<InstallListeners, String> + Send + Sync>;
+type ListenersReady = Arc<dyn Fn(&pinghub_config::CompiledSnapshot) -> bool + Send + Sync>;
 
 pub const BUILD_ID: &str = env!("PINGHUB_BUILD_ID");
 
@@ -84,6 +85,7 @@ pub struct Admin {
     /// Parses upstream certificates before the new snapshot is published.
     pub prepare_tls: Option<Arc<dyn Fn(&pinghub_config::CompiledSnapshot) + Send + Sync>>,
     pub stage_listeners: Option<StageListeners>,
+    pub listeners_ready: Option<ListenersReady>,
     write: tokio::sync::Mutex<()>,
     migration: tokio::sync::Mutex<()>,
     deployment: tokio::sync::Mutex<()>,
@@ -141,6 +143,7 @@ impl Admin {
             applied: tokio::sync::watch::channel(0).0,
             prepare_tls: None,
             stage_listeners: None,
+            listeners_ready: None,
             write: tokio::sync::Mutex::new(()),
             migration: tokio::sync::Mutex::new(()),
             deployment: tokio::sync::Mutex::new(()),

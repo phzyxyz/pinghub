@@ -169,8 +169,9 @@ def check_runtime(config, paths):
         raise ValueError("Review container environment and locale settings")
     for path in paths:
         parts = Path(path).parts
-        if ({"locale", "locales", "locale-archive", "gconv"} & set(parts)
-                or any(p.startswith(("libstdc++", "libc++", "libsupc++")) for p in parts)
+        if ({"locale", "locales", "locale-archive", "gconv", "check-locales"} & set(parts)
+                or any(p.startswith(("libstdc++", "libc++", "libsupc++", "gconv-modules",
+                                     "CP1255.", "CP1258.")) for p in parts)
                 or path.endswith((".mo", ".gmo", ".cat"))):
             raise ValueError(f"Review unexpected C++ or locale content: {path}")
 
@@ -268,7 +269,8 @@ def build(image, output, *, distribution=False):
             if (data["architecture"] != arch or data["rootfs"]["diff_ids"] != info["RootFS"]["Layers"]
                     or data["config"]["Labels"] != labels):
                 raise ValueError("Saved image does not match the inventory")
-            if distribution:
+            if distribution or client_version:
+                check_layers(data["rootfs"]["diff_ids"])
                 if len(manifest["Layers"]) != len(data["rootfs"]["diff_ids"]):
                     raise ValueError("Unexpected layer count in saved image")
                 for layer in manifest["Layers"]:

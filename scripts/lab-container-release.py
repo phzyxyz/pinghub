@@ -89,8 +89,26 @@ def run(engine, image, backend, old):
         cmd(*compose, 'up', '-d')
         cid = cmd(*compose, 'ps', '-q').splitlines()[-1]
         ready(cid, setup)
+        # Probe from inside the network namespace, just like Compose. The
+        # management endpoint may already be serving while TLS initializes.
+        probe = ['exec', cid, 'curl', '-q', '--noproxy', '*', '--silent', '--max-time', '2',
+                 '-o', '/dev/null', '-w', '%{http_code}', 'http://127.0.0.1:9080/api/session?ready=1']
+        deadline = time.monotonic() + 15
+        while True:
+            status = cmd(*probe)
+            if status == '204':
+                break
+            require(status == '503' and time.monotonic() < deadline,
+                    'Listener readiness failed with HTTP ' + status)
+            time.sleep(.2)
         require(cmd('exec', cid, 'id', '-u') == '10001', 'Unexpected user')
         info = json.loads(cmd('inspect', cid))[0]
+        require(info['RestartCount'] == 0, 'Unexpected container restart')
+        health = info['Config']['Healthcheck']['Test']
+        require(health[0] == 'CMD' and '--fail' in health and health[-1] == probe[-1],
+                'Compose must fail closed on listener errors')
+        cmd('exec', cid, *health[1:])
+        print('PASS loopback readiness, Compose health command and no restarts')
         opts = info['HostConfig']
         require(opts['ReadonlyRootfs'] and any('no-new-privileges' in s for s in opts['SecurityOpt']),
                 'Check read-only filesystem and no-new-privileges')

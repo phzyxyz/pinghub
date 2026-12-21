@@ -231,6 +231,21 @@ pub(super) async fn require_session(
         )
             .into_response();
     }
+    // Older images ignore this query and return their ordinary session view.
+    // Check the actual peer after the dashboard network policy. Never expose
+    // addresses, sign-in state or backend details to the readiness probe.
+    if path == "/api/session" && request.uri().query() == Some("ready=1")
+        && matches!(*request.method(), Method::GET | Method::HEAD)
+    {
+        let status = if !peer.is_some_and(|ip| ip.is_loopback()) {
+            StatusCode::FORBIDDEN
+        } else if state.listeners_ready.as_ref().is_some_and(|ready| ready(&state.snapshot.load())) {
+            StatusCode::NO_CONTENT
+        } else {
+            StatusCode::SERVICE_UNAVAILABLE
+        };
+        return (status, [(header::CACHE_CONTROL, "no-store")]).into_response();
+    }
     // A reverse proxy on this machine also connects from loopback. Never
     // infer permission to scrape from the configured bind address alone.
     if path == "/metrics"

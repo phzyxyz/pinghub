@@ -25,6 +25,24 @@ struct LiveSocket {
     addr: SocketAddr,
     listener: Arc<TcpListener>,
     release: Arc<AtomicBool>,
+    accepting: Option<Accepting>,
+}
+
+// A reservation can queue connections before its protocol is initialized.
+// Only the task owning the accept loop can mark that socket ready.
+#[derive(PartialEq)]
+pub(crate) enum Accepting {
+    Http(String),
+    Tunnel(u64),
+}
+
+impl Accepting {
+    pub(crate) fn tunnel(name: &str, target: SocketAddr, client_ca: &str) -> Self {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let mut hash = DefaultHasher::new();
+        (name, target, client_ca).hash(&mut hash);
+        Self::Tunnel(hash.finish())
+    }
 }
 
 impl ListenerShare {
@@ -38,6 +56,47 @@ impl ListenerShare {
             udp_pending: Mutex::new(HashMap::new()),
             udp_live: Mutex::new(std::collections::HashSet::new()),
         }
+    }
+
+    /// Cold start only, before any workers run. Queue incoming HTTP connections
+    /// during local certificate loading. A busy port must not block repairs in
+    /// the console or prevent the remaining listeners from starting.
+    pub fn reserve_http(&self, snapshot: &pinghub_config::CompiledSnapshot) {
+        let mut pending = self.pending.lock().unwrap();
+        for entry in snapshot.entry_points.values().filter(|e| e.tcp_target.is_none()) {
+            if let std::collections::hash_map::Entry::Vacant(slot) = pending.entry(entry.listen) {
+                if let Ok(listener) = bind_tcp(entry.listen) {
+                    slot.insert(listener);
+                }
+                // The normal listener loop logs and retries failed binds.
+            }
+        }
+    }
+
+    pub(crate) fn accepting(&self, owner: &Arc<AtomicBool>, kind: Accepting) {
+        let mut live = self.live.lock().unwrap();
+        if let Some(item) = live.iter_mut().find(|item| Arc::ptr_eq(&item.release, owner)) {
+            item.accepting = Some(kind);
+        }
+    }
+
+    /// Queried only by the management probe, never during request forwarding.
+    pub fn ready(&self, snapshot: &pinghub_config::CompiledSnapshot) -> bool {
+        let Ok(live) = self.live.try_lock() else { return false };
+        let Ok(udp) = self.udp_live.try_lock() else { return false };
+        !snapshot.entry_points.is_empty() && snapshot.entry_points.values().all(|entry| {
+            let kind = match entry.tcp_target {
+                Some(target) => Accepting::tunnel(&entry.name, target, &entry.client_ca_pem),
+                None => {
+                    if entry.tls && entry.client_ca_pem.is_empty() && !udp.contains(&entry.listen) {
+                        return false;
+                    }
+                    Accepting::Http(crate::front::listener_key(entry))
+                }
+            };
+            live.iter().any(|item| item.addr == entry.listen && !released(&item.release)
+                && item.accepting.as_ref() == Some(&kind))
+        })
     }
 
     pub fn stage(self: &Arc<Self>, next: &pinghub_config::CompiledSnapshot) -> Result<Box<dyn FnOnce() + Send>, String> {
@@ -328,7 +387,7 @@ pub(crate) async fn bind_or_inherit(share: &ListenerShare, listen: SocketAddr) -
         Arc::new(TcpListener::from_std(bind_tcp(listen)?)?)
     };
     let release = Arc::new(AtomicBool::new(false));
-    live.push(LiveSocket { addr: listen, listener: listener.clone(), release: release.clone() });
+    live.push(LiveSocket { addr: listen, listener: listener.clone(), release: release.clone(), accepting: None });
     if pending.is_empty() { share.mark_ready(); }
     Ok((listener, release))
 }
@@ -340,6 +399,49 @@ pub(crate) fn released(flag: &AtomicBool) -> bool {
 #[cfg(test)]
 mod activation_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn queued_tcp_is_not_ready_until_the_right_protocol_is_accepting() {
+        let addr = bind_tcp("127.0.0.1:0".parse().unwrap()).unwrap().local_addr().unwrap();
+        let config = pinghub_config::load_yaml(&format!(
+            "entryPoints:\n  web:\n    address: \"{addr}\"\n"
+        )).unwrap();
+        let mut current = pinghub_config::compile(&config, 1);
+        let share = ListenerShare::new();
+        share.reserve_http(&current);
+        assert!(!share.ready(&current));
+        // The kernel can accept a handshake before the issuer finishes.
+        let _queued = tokio::time::timeout(std::time::Duration::from_secs(2),
+            tokio::net::TcpStream::connect(addr)).await.unwrap().unwrap();
+        let (listener, owner) = bind_or_inherit(&share, addr).await.unwrap();
+        let _accepted = tokio::time::timeout(std::time::Duration::from_secs(2),
+            listener.accept()).await.unwrap().unwrap();
+        assert!(!share.ready(&current));
+        let http = |s: &pinghub_config::CompiledSnapshot| {
+            Accepting::Http(crate::front::listener_key(&s.entry_points["web"]))
+        };
+        share.accepting(&owner, http(&current));
+        assert!(share.ready(&current));
+        current.entry_points.get_mut("web").unwrap().tls = true;
+        assert!(!share.ready(&current));
+        share.accepting(&owner, http(&current));
+        assert!(!share.ready(&current));
+        share.activate_udp(addr, |_| Ok(())).unwrap();
+        assert!(share.ready(&current));
+        share.release_udp(addr);
+        assert!(!share.ready(&current));
+        current.entry_points.get_mut("web").unwrap().client_ca_pem = "fixture".into();
+        share.accepting(&owner, http(&current));
+        assert!(share.ready(&current)); // Client certificates disable QUIC.
+        current.entry_points.get_mut("web").unwrap().tcp_target = Some(addr);
+        assert!(!share.ready(&current));
+        share.accepting(&owner, Accepting::tunnel("web", addr, "fixture"));
+        assert!(share.ready(&current));
+        share.release();
+        assert!(!share.ready(&current));
+        share.untrack(&owner);
+        assert!(!share.ready(&current));
+    }
 
     #[test]
     fn stage_cannot_observe_a_gap_while_udp_is_starting() {

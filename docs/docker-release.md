@@ -43,6 +43,15 @@ installed components, use `cat /usr/share/pinghub/runtime.tsv` and
 Shell scripts requiring extra programs need a purpose-built application
 image. Keep a writable data volume at /app/data for UID 10001.
 
+The launcher selects the C locale and clears inherited message catalog
+and character conversion search paths. Do not mount custom locale data
+or replace the launcher if you rely on this runtime profile. The build
+checks for C++ and message catalog dependencies and runs a conversion
+probe as the service user inside the assembled filesystem. The probe
+must find UTF-8 and reject CP1255, CP1258 and the yi_US locales.
+Package metadata and scanner findings are retained. These checks limit
+exposure while awaiting upstream updates. They do not patch glibc.
+
 ## Build for redistribution
 
 From a clean, trusted Git checkout on the target platform, with Docker,

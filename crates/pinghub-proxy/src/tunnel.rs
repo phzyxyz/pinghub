@@ -261,12 +261,7 @@ async fn serve_shared(
     impl Drop for Registration {
         fn drop(&mut self) { self.0.untrack(&self.1); }
     }
-    let _registration = Registration(share, release.clone());
-    if let Some(ready) = ready {
-        if ready.send(listener.local_addr().unwrap_or(tunnel.listen)).is_err() {
-            return;
-        }
-    }
+    let registration = Registration(share, release.clone());
     install_default_crypto_provider();
     let resolver: Arc<dyn ResolvesServerCert> = tunnel.resolver.clone();
     let config = if tunnel.client_ca_pem.is_empty() {
@@ -281,6 +276,14 @@ async fn serve_shared(
         }
     };
     let acceptor = TlsAcceptor::from(Arc::new(config));
+    registration.0.accepting(&release, crate::inherit::Accepting::tunnel(
+        &tunnel.name, tunnel.target, &tunnel.client_ca_pem,
+    ));
+    if let Some(ready) = ready {
+        if ready.send(listener.local_addr().unwrap_or(tunnel.listen)).is_err() {
+            return;
+        }
+    }
     tracing::info!(listen = %tunnel.listen, target = %tunnel.target, name = %tunnel.name, "tcp tunnel");
     let protocol = ConnectionProtocol::Tunnel;
     let mut previous = None;

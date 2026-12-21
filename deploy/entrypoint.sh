@@ -1,5 +1,9 @@
 #!/bin/sh
 set -eu
+# The minimal image only ships the C locale. Do this before starting any
+# child, even when Compose passes through locale settings from the host.
+export LANG=C LC_ALL=C
+unset LANGUAGE NLSPATH LOCPATH GCONV_PATH
 umask 077
 mkdir -p /app/data
 if [ ! -f /app/data/config.yaml ]; then

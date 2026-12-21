@@ -2,6 +2,8 @@
 
 ## 0.1.3 (unreleased)
 
+- Queue HTTP connections during startup and report container readiness only when the configured listeners are active. Check a real application route before cutover.
+- Keep container locale settings isolated from the host and verify the shipped character converters and libraries during assembly.
 - Give ready WebSocket and gRPC streams a turn during sustained HTTP contention on single-core Linux. Preserve socket ownership and avoid idle wake tracking.
 - Reduce HTTP header copies and idle allocations. Keep early CONNECT bytes and reject unsolicited protocol switches.
 - Strip client-supplied identity values when using forward authentication. Reject unsafe routing, connection and framing headers in the trusted response list.

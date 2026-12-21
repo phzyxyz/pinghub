@@ -19,7 +19,7 @@ services:
     volumes:
       - pinghub-data:/app/data
     healthcheck:
-      test: ["CMD", "curl", "--silent", "--show-error", "--max-time", "3", "--output", "/dev/null", "http://127.0.0.1:9080/api/session"]
+      test: ["CMD", "curl", "-q", "--noproxy", "*", "--fail", "--location", "--max-redirs", "0", "--silent", "--show-error", "--max-time", "3", "--output", "/dev/null", "http://127.0.0.1:9080/api/session?ready=1"]
       interval: 30s
       timeout: 5s
       retries: 3

@@ -98,11 +98,30 @@ cat runtime.tsv
 cat /tmp/programs /tmp/unique > /tmp/objects
 while read -r elf; do
     readelf -W -d --dyn-syms "/rootfs$elf" > /tmp/elf
-    if grep -Eq 'libstdc\+\+|GLIBCXX_|CXXABI_|UND[[:space:]]+(__)?catopen(@|$)' /tmp/elf; then
+    if grep -Eq 'lib(std|sup)?c\+\+|GLIBCXX_|CXXABI_|UND[[:space:]]+(__)?catopen(@|$)' /tmp/elf; then
         echo "Review C++ or locale catalog dependency in $elf" >&2
         exit 1
     fi
 done < /tmp/objects
+# Check what the assembled libc actually loads. Leave the probe and all
+# build tools outside the runtime layer.
+cat > /tmp/locales.c <<'C'
+#include <iconv.h>
+#include <locale.h>
+#include <string.h>
+int main(void) {
+    const char *locale = setlocale(LC_ALL, "");
+    if (!locale || strcmp(locale, "C")) return 1;
+    if (setlocale(LC_CTYPE, "yi_US") || setlocale(LC_CTYPE, "yi_US.CP1255") ||
+        setlocale(LC_CTYPE, "yi_US.CP1258")) return 2;
+    if (iconv_open("CP1255", "UTF-8") != (iconv_t)-1 ||
+        iconv_open("CP1258", "UTF-8") != (iconv_t)-1) return 3;
+    return iconv_open("UTF-8", "UTF-8") == (iconv_t)-1;
+}
+C
+cc -Wall -Werror /tmp/locales.c -o /rootfs/tmp/check-locales
+LANG=C LC_ALL=C chroot --userspec=10001:10001 /rootfs /tmp/check-locales
+rm /rootfs/tmp/check-locales
 chroot /rootfs /usr/local/bin/curl -V
 chroot /rootfs /usr/local/bin/pinghubd --version
 ASSEMBLE
@@ -123,4 +142,6 @@ WORKDIR /app
 # Only the built-in C locale is present in the scratch filesystem.
 ENV PINGHUB_ADMIN_USER=admin LANG=C LC_ALL=C
 EXPOSE 80 443 443/udp 9080
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+    CMD ["curl", "-q", "--noproxy", "*", "--fail", "--location", "--max-redirs", "0", "--silent", "--show-error", "--max-time", "3", "--output", "/dev/null", "http://127.0.0.1:9080/api/session?ready=1"]
 ENTRYPOINT ["/usr/local/bin/pinghub-entrypoint"]
