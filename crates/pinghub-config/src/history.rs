@@ -106,7 +106,7 @@ impl HistoryStore {
                 continue;
             };
             let Ok(id) = stem.parse::<u64>() else { continue };
-            let text = fs::read_to_string(entry.path())?;
+            let Some(text) = pinghub_private::read_private(&entry.path())? else { continue };
             let mut item = serde_json::from_str::<HistoryItem>(&text)
                 .unwrap_or(HistoryItem { id, saved_at_unix: 0, audit: None });
             item.id = id;
@@ -118,10 +118,9 @@ impl HistoryStore {
 
     pub fn load_yaml(&self, id: u64) -> std::io::Result<Option<String>> {
         let path = self.history_dir().join(format!("{id:06}.json"));
-        if !path.exists() {
+        let Some(text) = pinghub_private::read_private(&path)? else {
             return Ok(None);
-        }
-        let text = fs::read_to_string(path)?;
+        };
         let value: serde_json::Value = serde_json::from_str(&text)
             .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
         Ok(value
@@ -179,13 +178,44 @@ pub fn ensure_parent(path: &Path) -> std::io::Result<()> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn records_and_restores_a_snapshot() {
+    fn test_dir() -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
             "pinghub-history-{}",
-            std::process::id()
+            pinghub_private::random_hex::<16>().unwrap()
         ));
-        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir(&dir).unwrap();
+        dir
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn refuse_linked_snapshots_before_reading_or_changing_permissions() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let dir = test_dir();
+        let store = HistoryStore::new(&dir);
+        assert!(store.load_yaml(1).unwrap().is_none());
+        fs::create_dir(store.history_dir()).unwrap();
+        let snapshot = store.history_dir().join("000001.json");
+        let other = dir.join("other");
+        fs::write(&other, r#"{"yaml":"unrelated"}"#).unwrap();
+        fs::set_permissions(&other, fs::Permissions::from_mode(0o644)).unwrap();
+        for hard in [false, true] {
+            if hard {
+                fs::hard_link(&other, &snapshot).unwrap();
+            } else {
+                symlink(&other, &snapshot).unwrap();
+            }
+            assert!(store.load_yaml(1).is_err());
+            assert!(store.list().is_err());
+            assert_eq!(fs::metadata(&other).unwrap().permissions().mode() & 0o777, 0o644);
+            fs::remove_file(&snapshot).unwrap();
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn records_and_restores_a_snapshot() {
+        let dir = test_dir();
         let store = HistoryStore::new(&dir);
         let yaml = r#"
 entryPoints:

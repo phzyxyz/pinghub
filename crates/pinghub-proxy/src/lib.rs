@@ -95,8 +95,6 @@ pub use peers::PeerTable;
 pub use tls::CertResolver;
 pub use front::{serve_http, serve_http_shared, serve_http_when_applied, serve_http_with_metrics, serve_http_on_workers};
 pub use inherit::ListenerShare;
-#[cfg(unix)]
-pub use inherit::close_inherited;
 pub use tunnel::{serve_tunnel, serve_tunnels, serve_tunnels_when_applied, serve_tunnels_shared, Tunnel};
 pub use upstream_tls::prepare as prepare_upstream_tls;
 

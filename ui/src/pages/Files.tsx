@@ -1,3 +1,4 @@
+import { cdnUrl } from "../cdnUrl";
 import { IconButton } from "../icons";
 import { useEffect, useState } from "react";
 import { api, type FileCdnView } from "../api";
@@ -116,17 +117,17 @@ function FileDesk({ cdn, base, onBack, onReload, onError }: { cdn: FileCdnView; 
         <p className="hint">Replacing a path keeps the previous bytes as a version. Private CDNs need a signed link. Downloads accept Range: bytes=.</p>
       </article>
       {cdn.assets.map((asset) => {
-        const url = `${base}/cdn/f/${cdn.name}/${asset.path}`;
+        const url = cdnUrl(base, "f", cdn.name, asset.path);
         return (
           <article className="card" key={asset.path}>
             <div className="svc-head">
               <div>
                 <strong>{asset.path}</strong>
                 <p className="hint">v{asset.version} · previous {asset.versions.join(", ") || "none"} · {formatBytes(asset.bytes)} · {asset.downloads} downloads</p>
-                <p className="mono">{asset.sha256.slice(0, 16)} · {url}</p>
+                <p className="mono">{asset.sha256.slice(0, 16)} · {url ?? "Invalid asset URL"}</p>
               </div>
               <div className="actions">
-                <IconButton icon={copied === asset.path ? "check" : "copy"} label={copied === asset.path ? "Copied" : "Copy"} onClick={() => void copy(asset.path, url)} />
+                {url && <IconButton icon={copied === asset.path ? "check" : "copy"} label={copied === asset.path ? "Copied" : "Copy"} onClick={() => void copy(asset.path, url)} />}
                 <button className="btn ghost" type="button" onClick={() => api.signCdnFile(cdn.name, asset.path, 3600).then((body) => navigator.clipboard.writeText(body.url)).catch((reason: Error) => onError(reason.message))}>Sign 1h</button>
                 <button className="btn danger" type="button" onClick={() => { if (window.confirm(`Delete ${asset.path}?`)) api.deleteCdnFile(cdn.name, asset.path).then(onReload).catch((reason: Error) => onError(reason.message)); }}>Delete</button>
               </div>

@@ -2,7 +2,7 @@
 // Start pinghubd --demo first, then:
 //   node scripts/playwright-e2e.mjs
 
-import { createHmac } from "node:crypto";
+import { createHmac, randomBytes } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -151,13 +151,14 @@ await check("a pipeline run prints its marker and stores an artifact", async () 
 });
 
 await check("a signed webhook queues a run and a bad signature does not", async () => {
+  const hookSecret = randomBytes(32).toString("hex");
   const yaml = [
     "source:",
     "  kind: path",
     `  path: ${work}`,
     "triggers:",
     "- webhook:",
-    "    secret: e2e-hook-secret",
+    `    secret: "${hookSecret}"`,
     "workflows:",
     "- name: ship",
     "  jobs:",
@@ -171,7 +172,7 @@ await check("a signed webhook queues a run and a bad signature does not", async 
   const saved = await page.request.put(`${BASE}/api/pipelines/${hookName}`, { data: { yaml } });
   if (!saved.ok()) throw new Error(await saved.text());
   const body = JSON.stringify({ ref: "refs/heads/release" });
-  const mac = createHmac("sha256", "e2e-hook-secret").update(body).digest("hex");
+  const mac = createHmac("sha256", hookSecret).update(body).digest("hex");
   const anon = await browser.newContext();
   const rejected = await anon.request.post(`${BASE}/api/pipelines/${hookName}/webhook`, { data: body });
   if (rejected.status() !== 401) throw new Error(`bad signature status ${rejected.status()}`);

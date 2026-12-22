@@ -29,9 +29,8 @@ impl Drop for Stop {
 
 #[test]
 fn each_lane_stays_open_and_a_database_uses_the_tls_tunnel() {
-    let dir = std::env::temp_dir().join(format!("pinghub-lanes-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = std::env::temp_dir().join(format!("pinghub-lanes-{}", pinghub_private::random_hex::<16>().unwrap()));
+    std::fs::create_dir(&dir).unwrap();
     let upstream = TcpListener::bind("127.0.0.1:0").unwrap();
     let echo = TcpListener::bind("127.0.0.1:0").unwrap();
     let grpc_origin = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -109,11 +108,12 @@ admin:
     let log_path = dir.join("pinghubd.log");
     let log = std::fs::File::create(&log_path).unwrap();
     let bin = env!("CARGO_BIN_EXE_pinghubd");
+    let password = pinghub_private::random_hex::<32>().unwrap();
     let child = Command::new(bin)
         .arg("--config")
         .arg(&config_path)
         .current_dir(&dir)
-        .env("PINGHUB_ADMIN_PASSWORD", "lane-test")
+        .env("PINGHUB_ADMIN_PASSWORD", &password)
         .env("PINGHUB_HOST_ADDRESS", format!("127.0.0.1:{host_port}"))
         .env("RUST_LOG", "warn")
         .stdout(Stdio::from(log.try_clone().unwrap()))
@@ -200,7 +200,7 @@ admin:
                 break;
             }
         }
-        insights(admin_port)
+        insights(admin_port, &password)
     };
     {
         let (lock, cv) = &*release;
@@ -221,7 +221,7 @@ admin:
             fail(format!("insights missed an open {lane} connection with age and bytes: {insights}"));
         }
     }
-    let payload = self::insights(admin_port);
+    let payload = self::insights(admin_port, &password);
     let data: serde_json::Value = serde_json::from_str(payload.split_once("\r\n\r\n").unwrap().1).unwrap();
     for (label, minimum) in [("1.0", 1), ("1.1", 1), ("2", 4)] {
         assert!(protocol_count(&data["protocols"]["http"], label) >= minimum, "{payload}");
@@ -314,8 +314,8 @@ fn exchange(address: &str, request: &str, marker: &str, limit: Duration) -> (Str
     (String::from_utf8_lossy(&got).into_owned(), Some(socket))
 }
 
-fn insights(admin_port: u16) -> String {
-    let body = r#"{"user":"admin","password":"lane-test"}"#;
+fn insights(admin_port: u16, password: &str) -> String {
+    let body = serde_json::json!({"user": "admin", "password": password}).to_string();
     let login_request = format!(
         "POST /api/login HTTP/1.1\r\nHost: localhost\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
         body.len()

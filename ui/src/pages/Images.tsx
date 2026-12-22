@@ -1,3 +1,4 @@
+import { cdnUrl } from "../cdnUrl";
 import { IconButton } from "../icons";
 import { useEffect, useMemo, useState } from "react";
 import { api, type ImageCdnView } from "../api";
@@ -83,7 +84,9 @@ function CdnDesk({ cdn, base, onBack, onReload, onError }: { cdn: ImageCdnView; 
       onError((reason as Error).message);
     }
   }
-  const [preset, setPreset] = useState("thumb");
+  const presets = Object.keys(cdn.presets);
+  const [selection, setPreset] = useState("thumb");
+  const preset = presets.includes(selection) ? selection : "";
   const folders = useMemo(() => Array.from(new Set(cdn.assets.map((asset) => asset.path.includes("/") ? asset.path.slice(0, asset.path.lastIndexOf("/")) : ""))), [cdn.assets]);
   const shown = cdn.assets.filter((asset) => !folder || asset.path.startsWith(`${folder}/`) || asset.path.startsWith(folder));
   const hitRate = cdn.hits + cdn.misses === 0 ? "—" : `${Math.round((cdn.hits / (cdn.hits + cdn.misses)) * 100)}%`;
@@ -110,8 +113,8 @@ function CdnDesk({ cdn, base, onBack, onReload, onError }: { cdn: ImageCdnView; 
         <div className="form-grid">
           <label><span>Folder prefix</span><input value={folder} onChange={(event) => setFolder(event.target.value)} placeholder="blog/2026" /></label>
           <label><span>Preset for copied URLs</span>
-            <select value={preset} onChange={(event) => setPreset(event.target.value)}>
-              {Object.keys(cdn.presets).map((name) => <option key={name}>{name}</option>)}
+            <select value={preset} onChange={(event) => setPreset(presets[event.currentTarget.selectedIndex] ?? "")}>
+              {presets.map((name) => <option key={name}>{name}</option>)}
               <option value="">original</option>
             </select>
           </label>
@@ -132,23 +135,23 @@ function CdnDesk({ cdn, base, onBack, onReload, onError }: { cdn: ImageCdnView; 
         )}
       </article>
       {shown.map((asset) => {
-        const url = `${base}/cdn/i/${cdn.name}/${asset.path}${preset ? `?preset=${preset}` : ""}`;
+        const url = cdnUrl(base, "i", cdn.name, asset.path, preset);
         return (
           <article className="card" key={asset.path}>
             <div className="svc-head">
               <div>
                 <strong>{asset.path}</strong>
                 <p className="hint">{asset.width}×{asset.height} · {formatBytes(asset.bytes)} · {asset.contentType}</p>
-                <p className="mono">{url}</p>
+                <p className="mono">{url ?? "Invalid asset URL"}</p>
               </div>
               <div className="actions">
-                <IconButton icon={copied === asset.path ? "check" : "copy"} label={copied === asset.path ? "Copied" : "Copy"} onClick={() => void copy(asset.path, url)} />
+                {url && <IconButton icon={copied === asset.path ? "check" : "copy"} label={copied === asset.path ? "Copied" : "Copy"} onClick={() => void copy(asset.path, url)} />}
                 <button className="btn ghost" type="button" onClick={() => api.signCdnImage(cdn.name, asset.path, 3600).then((body) => navigator.clipboard.writeText(body.url)).catch((reason: Error) => onError(reason.message))}>Sign 1h</button>
                 <button className="btn ghost" type="button" onClick={() => api.purgeCdnImages(cdn.name, asset.path).then(onReload).catch((reason: Error) => onError(reason.message))}>Purge</button>
                 <button className="btn danger" type="button" onClick={() => { if (window.confirm(`Delete ${asset.path}?`)) api.deleteCdnImage(cdn.name, asset.path).then(onReload).catch((reason: Error) => onError(reason.message)); }}>Delete</button>
               </div>
             </div>
-            <img alt="" className="frame" src={url} />
+            {url && <img alt="" className="frame" src={url} referrerPolicy="strict-origin" />}
           </article>
         );
       })}
