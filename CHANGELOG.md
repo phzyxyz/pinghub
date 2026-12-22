@@ -1,5 +1,18 @@
 # Release notes
 
+## 0.1.4
+
+### Action required for storage and signed downloads
+
+**Upgrading preserves your storage secret.** If Pinghub 0.1.3 or earlier generated it, rotate it after the upgrade and update every bearer and SigV4 client. Independently provisioned secrets need no replacement solely for this change. Reissue all earlier signed file and image links and purge older protected responses from any caches. Review the [upgrade and recovery steps](docs/runtime.md#storage-credentials-and-upgrades) before switching traffic.
+
+### Security fixes
+
+- Generate storage secrets with operating system randomness. Preserve the current key if rotation fails. Require recent identity verification to reveal a storage secret.
+- Enforce the supported SigV4 scope and timestamp window. Scope signed downloads to the file or image catalog, prevent caching of protected content and restrict directory listings.
+- Hide API key prefixes in the editor and preserve distinct saved keys. Reject empty credentials and unresolved placeholders before applying a configuration.
+- Protect private state during replacement and remove reserved daemon secrets from inherited child environments. Review any jobs that previously relied on these variables and configure their application credentials explicitly.
+
 ## [0.1.3](https://github.com/phzyxyz/pinghub/releases/tag/v0.1.3)
 
 - Queue HTTP connections during startup and report container readiness only when the configured listeners are active. Check a real application route before cutover.
