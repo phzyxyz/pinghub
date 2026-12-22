@@ -1,6 +1,6 @@
 # Release notes
 
-## 0.1.4
+## [0.1.4](https://github.com/phzyxyz/pinghub/releases/tag/v0.1.4)
 
 ### Action required for storage and signed downloads
 
