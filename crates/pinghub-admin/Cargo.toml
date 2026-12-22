@@ -33,7 +33,8 @@ pinghub-observe = { path = "../pinghub-observe" }
 pinghub-host = { path = "../pinghub-host" }
 pinghub-supervisor = { path = "../pinghub-supervisor" }
 pinghub-cicd = { path = "../pinghub-cicd" }
-rust-embed = "8"
+# The console serves asset bytes, never the builder's file creation or modification times.
+rust-embed = { version = "8", features = ["deterministic-timestamps"] }
 serde.workspace = true
 serde_json.workspace = true
 serde_yaml.workspace = true
