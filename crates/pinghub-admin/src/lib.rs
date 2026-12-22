@@ -1322,9 +1322,8 @@ mod tests {
 
     #[tokio::test]
     async fn two_config_edits_both_stick() {
-        let root = std::env::temp_dir().join(format!("pinghub-admin-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root).unwrap();
+        let root = std::env::temp_dir().join(format!("pinghub-admin-{}", pinghub_private::random_hex::<16>().unwrap()));
+        std::fs::create_dir(&root).unwrap();
         let snapshot = Arc::new(arc_swap::ArcSwap::from_pointee(pinghub_config::compile(&Config::default(), 1)));
         let (traces, _) = TraceHub::open();
         let admin = Arc::new(Admin::new(
@@ -1337,7 +1336,7 @@ mod tests {
             traces,
             Arc::new(ChainEnv::new()),
             "admin".into(),
-            "secret".into(),
+            pinghub_private::random_hex::<32>().unwrap(),
             Arc::new(arc_swap::ArcSwap::from_pointee(Vec::new())),
             Arc::new(|| {}),
             pinghub_supervisor::Supervisor::open(root.join("run")).unwrap(),
@@ -1359,9 +1358,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_removed_route_leaves_the_overview_when_config_is_applied() {
-        let root = std::env::temp_dir().join(format!("pinghub-admin-retain-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root).unwrap();
+        let root = std::env::temp_dir().join(format!("pinghub-admin-retain-{}", pinghub_private::random_hex::<16>().unwrap()));
+        std::fs::create_dir(&root).unwrap();
         let snapshot = Arc::new(arc_swap::ArcSwap::from_pointee(pinghub_config::compile(&Config::default(), 1)));
         let (traces, _) = TraceHub::open();
         let metrics = Arc::new(Metrics::new());
@@ -1391,7 +1389,7 @@ mod tests {
             traces,
             Arc::new(ChainEnv::new()),
             "admin".into(),
-            "secret".into(),
+            pinghub_private::random_hex::<32>().unwrap(),
             Arc::new(arc_swap::ArcSwap::from_pointee(Vec::new())),
             Arc::new(|| {}),
             pinghub_supervisor::Supervisor::open(root.join("run")).unwrap(),

@@ -1,7 +1,7 @@
 //! The listen socket moves to a new pinghubd process. After the first process
 //! exits, the same port still answers.
 
-#![cfg(windows)]
+#![cfg(any(unix, windows))]
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -9,11 +9,18 @@ use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
+fn stop_process(pid: u32) {
+    assert!(pid > 1);
+    #[cfg(windows)]
+    let _ = Command::new("taskkill").args(["/PID", &pid.to_string(), "/F"]).status();
+    #[cfg(unix)]
+    let _ = Command::new("/bin/kill").args(["-KILL", &pid.to_string()]).status();
+}
+
 #[test]
 fn a_new_process_keeps_serving_after_the_old_one_exits() {
-    let dir = std::env::temp_dir().join(format!("pinghub-upgrade-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = std::env::temp_dir().join(format!("pinghub-upgrade-{}", pinghub_private::random_hex::<16>().unwrap()));
+    std::fs::create_dir(&dir).unwrap();
     let upstream = TcpListener::bind("127.0.0.1:0").unwrap();
     let upstream_port = upstream.local_addr().unwrap().port();
     thread::spawn(move || {
@@ -53,11 +60,12 @@ admin:
     std::fs::write(&config_path, yaml).unwrap();
     let log_path = dir.join("parent.log");
     let log = std::fs::File::create(&log_path).unwrap();
+    let password = pinghub_private::random_hex::<32>().unwrap();
     let mut parent = Command::new(env!("CARGO_BIN_EXE_pinghubd"))
         .arg("--config")
         .arg(&config_path)
         .current_dir(&dir)
-        .env("PINGHUB_ADMIN_PASSWORD", "upgrade-test")
+        .env("PINGHUB_ADMIN_PASSWORD", &password)
         .env("PINGHUB_HOST_ADDRESS", format!("127.0.0.1:{host_port}"))
         .env("RUST_LOG", "warn")
         .stdout(Stdio::from(log.try_clone().unwrap()))
@@ -65,10 +73,10 @@ admin:
         .spawn()
         .expect("spawn pinghubd");
 
-    let parent_pid = parent.id().to_string();
+    let parent_pid = parent.id();
     let log_path_fail = log_path.clone();
     let fail = move |message: String| -> ! {
-        let _ = Command::new("taskkill").args(["/PID", &parent_pid, "/F"]).status();
+        stop_process(parent_pid);
         let log = std::fs::read_to_string(&log_path_fail).unwrap_or_default();
         panic!("{message}\n--- parent log ---\n{log}");
     };
@@ -77,7 +85,7 @@ admin:
         fail(format!("127.0.0.1:{http_port} did not answer"));
     }
 
-    let login_body = r#"{"user":"admin","password":"upgrade-test"}"#;
+    let login_body = serde_json::json!({"user": "admin", "password": password}).to_string();
     let login = http(
         admin_port,
         &format!(
@@ -99,8 +107,9 @@ admin:
         .split("child ")
         .nth(1)
         .and_then(|rest| rest.split_whitespace().next())
-        .unwrap_or("0")
-        .to_string();
+        .and_then(|value| value.parse::<u32>().ok())
+        .filter(|pid| *pid > 1 && *pid != parent_pid)
+        .unwrap_or_else(|| fail("missing replacement PID".into()));
 
     let _ = parent.kill();
     let _ = parent.wait();
@@ -114,10 +123,13 @@ admin:
         }
         thread::sleep(Duration::from_millis(100));
     }
-    let _ = Command::new("taskkill").args(["/PID", &pid, "/F"]).status();
+    stop_process(pid);
+    assert!(!std::fs::read_dir(&dir).unwrap().flatten()
+        .any(|file| file.file_name().to_string_lossy().starts_with(".pinghub-handoff-")));
     if !still {
-        fail(format!("the port stopped answering after the first process exited: {last}"));
+        panic!("the port stopped answering after the first process exited: {last}");
     }
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 fn free_port() -> u16 {

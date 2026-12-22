@@ -70,6 +70,7 @@ jobs:
         run: |
           npm ci --no-audit --no-fund
           node node_modules/typescript/bin/tsc --noEmit
+          node --test cdnUrl.test.mjs
           npm run build
           python ../scripts/check-console-size.py
 

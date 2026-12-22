@@ -326,6 +326,27 @@ fn format_errors(errors: &[pinghub_config::ValidationError]) -> String {
 mod tests {
     use super::{load_yaml, SERVER};
 
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn handoff_files_are_private_unique_and_scoped() {
+        let config = std::env::temp_dir().join("config.yaml");
+        let one = super::HandoffDir::new(&config).unwrap();
+        let two = super::HandoffDir::new(&config).unwrap();
+        assert_ne!(one.0, two.0);
+        let path = one.0.clone();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o700);
+        }
+        for name in ["ready", "sockets.txt", "sockets.tmp"] {
+            std::fs::write(path.join(name), b"test").unwrap();
+        }
+        drop(one);
+        assert!(!path.exists());
+        assert!(two.0.is_dir());
+    }
+
     #[test]
     fn the_proxy_uses_one_worker_per_core_up_to_a_cap() {
         assert_eq!(super::worker_threads_from(0), 1);
@@ -615,84 +636,39 @@ fn wait_for_file(path: &std::path::Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-#[cfg(unix)]
-fn spawn_replacement(listeners: Arc<ListenerShare>, config: PathBuf, demo: bool, password: String) -> Result<String, String> {
-    let inherited = listeners.duplicate_for_child().map_err(|error| error.to_string())?;
-    let dir = std::env::temp_dir().join(format!(
-        "pinghub-handoff-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0)
-    ));
-    std::fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
-    let sockets = dir.join("sockets.txt");
-    pinghub_proxy::ListenerShare::save_fd_handoff(&sockets, &inherited).map_err(|error| error.to_string())?;
-    let ready = dir.join("ready");
-    let log_path = dir.join("child.log");
-    let log = std::fs::File::create(&log_path).map_err(|error| error.to_string())?;
-    let admin = free_port().map_err(|error| error.to_string())?;
-    let host = free_port().map_err(|error| error.to_string())?;
-    let exe = std::env::current_exe().map_err(|error| error.to_string())?;
-    let mut command = std::process::Command::new(exe);
-    command.arg("--config").arg(&config);
-    if demo {
-        command.arg("--demo");
+// Use the operator's state directory, including its inherited ACL on Windows.
+// Never reuse another process's handoff directory, even on a name collision.
+#[cfg(any(unix, windows))]
+struct HandoffDir(PathBuf);
+
+#[cfg(any(unix, windows))]
+impl HandoffDir {
+    fn new(config: &std::path::Path) -> std::io::Result<Self> {
+        let parent = config.parent().ok_or_else(|| std::io::Error::other("missing config directory"))?;
+        let path = parent.join(format!(".pinghub-handoff-{}", pinghub_private::random_hex::<16>()?));
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+        builder.create(&path)?;
+        Ok(Self(path))
     }
-    command
-        .arg("--inherit")
-        .arg(&sockets)
-        .arg("--admin-port")
-        .arg(format!("127.0.0.1:{admin}"))
-        .env("PINGHUB_HOST_ADDRESS", format!("127.0.0.1:{host}"))
-        .env("PINGHUB_ADMIN_PASSWORD", password)
-        .env("PINGHUB_READY_FILE", &ready)
-        .stdout(std::process::Stdio::from(log.try_clone().map_err(|error| error.to_string())?))
-        .stderr(std::process::Stdio::from(log));
-    let spawned = command.spawn();
-    if spawned.is_err() {
-        for (_, fd) in &inherited {
-            pinghub_proxy::close_inherited(*fd);
-        }
-    }
-    let mut child = spawned.map_err(|error| error.to_string())?;
-    let pid = child.id();
-    let started = std::time::Instant::now();
-    while !ready.exists() {
-        if child.try_wait().ok().flatten().is_some() || started.elapsed() > std::time::Duration::from_secs(40) {
-            let _ = child.kill();
-            let _ = child.wait();
-            for (_, fd) in &inherited {
-                pinghub_proxy::close_inherited(*fd);
-            }
-            return Err(format!("child {pid} did not take the listeners\n{}", log_tail(&log_path)));
-        }
-        std::thread::sleep(std::time::Duration::from_millis(50));
-    }
-    for (_, fd) in &inherited {
-        pinghub_proxy::close_inherited(*fd);
-    }
-    let management = std::net::SocketAddr::from(([127, 0, 0, 1], admin));
-    if child.try_wait().ok().flatten().is_some() ||
-        std::net::TcpStream::connect_timeout(&management, std::time::Duration::from_secs(2)).is_err() {
-        let _ = child.kill();
-        let _ = child.wait();
-        return Err("Replacement failed management readiness. Original listeners retained.".into());
-    }
-    listeners.release();
-    Ok(format!("child {pid} is serving the listeners, admin http://127.0.0.1:{admin}"))
 }
 
-#[cfg(windows)]
+#[cfg(any(unix, windows))]
+impl Drop for HandoffDir {
+    fn drop(&mut self) {
+        for name in ["ready", "sockets.txt", "sockets.tmp"] {
+            let _ = std::fs::remove_file(self.0.join(name));
+        }
+        let _ = std::fs::remove_dir(&self.0);
+    }
+}
+
+#[cfg(any(unix, windows))]
 fn spawn_replacement(listeners: Arc<ListenerShare>, config: PathBuf, demo: bool, password: String) -> Result<String, String> {
-    let dir = std::env::temp_dir().join(format!(
-        "pinghub-handoff-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0)
-    ));
-    std::fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
-    let sockets = dir.join("sockets.txt");
-    let ready = dir.join("ready");
-    let log_path = dir.join("child.log");
-    let log = std::fs::File::create(&log_path).map_err(|error| error.to_string())?;
+    let dir = HandoffDir::new(&config).map_err(|error| error.to_string())?;
+    let sockets = dir.0.join("sockets.txt");
+    let ready = dir.0.join("ready");
     let admin = free_port().map_err(|error| error.to_string())?;
     let host = free_port().map_err(|error| error.to_string())?;
     let exe = std::env::current_exe().map_err(|error| error.to_string())?;
@@ -708,22 +684,27 @@ fn spawn_replacement(listeners: Arc<ListenerShare>, config: PathBuf, demo: bool,
         .arg(format!("127.0.0.1:{admin}"))
         .env("PINGHUB_HOST_ADDRESS", format!("127.0.0.1:{host}"))
         .env("PINGHUB_ADMIN_PASSWORD", password)
-        .env("PINGHUB_READY_FILE", &ready)
-        .stdout(std::process::Stdio::from(log.try_clone().map_err(|error| error.to_string())?))
-        .stderr(std::process::Stdio::from(log));
-    let mut child = command.spawn().map_err(|error| error.to_string())?;
+        .env("PINGHUB_READY_FILE", &ready);
+    // Inherit the daemon's log sink. Startup diagnostics can contain private
+    // setup details and must never be copied into an admin API error.
+    #[cfg(unix)]
+    let spawned = listeners.spawn_with_listeners(command, &sockets);
+    #[cfg(windows)]
+    let spawned = command.spawn();
+    let mut child = spawned.map_err(|error| error.to_string())?;
     let pid = child.id();
+    #[cfg(windows)]
     if let Err(error) = listeners.save_handoff(&sockets, pid) {
         let _ = child.kill();
         let _ = child.wait();
-        return Err(format!("{error}\n{}", log_tail(&log_path)));
+        return Err(error.to_string());
     }
     let started = std::time::Instant::now();
-    while !ready.exists() {
+    while std::fs::read(&ready).as_deref().ok() != Some(b"ok") {
         if child.try_wait().ok().flatten().is_some() || started.elapsed() > std::time::Duration::from_secs(40) {
             let _ = child.kill();
             let _ = child.wait();
-            return Err(format!("child {pid} did not take the listeners\n{}", log_tail(&log_path)));
+            return Err(format!("child {pid} did not take the listeners. Check the daemon logs."));
         }
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
@@ -741,12 +722,6 @@ fn spawn_replacement(listeners: Arc<ListenerShare>, config: PathBuf, demo: bool,
 fn free_port() -> std::io::Result<u16> {
     let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
     Ok(listener.local_addr()?.port())
-}
-
-fn log_tail(path: &std::path::Path) -> String {
-    let text = std::fs::read_to_string(path).unwrap_or_default();
-    let count = text.chars().count();
-    text.chars().skip(count.saturating_sub(2000)).collect()
 }
 
 struct AdminTask {

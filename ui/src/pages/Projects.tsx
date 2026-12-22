@@ -382,7 +382,6 @@ function ServiceForm({
         ignoreWatch: lines(ignoreWatch),
         filterEnv: lines(filterEnv),
         instances: parseInstances(instances),
-        schedule: draft.kind === "cron" ? draft.schedule : draft.schedule,
       };
     } catch (reason) {
       setBusy(false);

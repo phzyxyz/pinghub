@@ -176,6 +176,31 @@ async function deep(browserType, name) {
     blame();
   });
 
+  await check(name + " keeps CDN previews inside the selected asset and preset", async () => {
+    const asset = { path: "a %?#.png", bytes: 64, width: 1, height: 1, contentType: "image/png" };
+    const cdn = { name: "photos", project: "shop", hits: 0, misses: 0, bytesOut: 0, cacheFiles: 0,
+      presets: { thumb: {}, "small&w=800": {} }, assets: [asset, { ...asset, path: "../bad.png" }] };
+    const pattern = BASE + "/cdn/i/photos/**";
+    const image = route => route.fulfill({ status: 204 });
+    await page.route(pattern, image);
+    try {
+      await page.route("**/api/image-cdns", route => route.fulfill({ json: { base: BASE, cdns: [cdn] } }), { times: 1 });
+      await page.goto(BASE + "/#/images");
+      await page.getByRole("button", { name: /^photos/ }).click();
+      await page.getByText("Invalid asset URL").waitFor();
+      const request = page.waitForRequest(r => r.url().startsWith(BASE + "/cdn/i/photos/") && r.url().includes("preset=small"));
+      await page.getByLabel("Preset for copied URLs").selectOption({ label: "small&w=800" });
+      const preview = await request;
+      const url = new URL(preview.url());
+      if (url.pathname !== "/cdn/i/photos/a%20%25%3F%23.png" || url.search !== "?preset=small%26w%3D800" ||
+          await page.locator("img.frame").count() !== 1 || await preview.headerValue("referer") !== BASE + "/") {
+        throw new Error("Unexpected CDN preview URL, referrer or asset count");
+      }
+    } finally {
+      await page.unroute(pattern, image);
+    }
+  });
+
   await check(name + " adds a proxy directly, preserves settings on Back and opens local help", async () => {
     await page.goto(BASE + "/#/overview");
     await page.getByRole("link",{name:"Add reverse proxy"}).click();

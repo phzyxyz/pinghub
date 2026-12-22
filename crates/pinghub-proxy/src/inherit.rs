@@ -215,19 +215,36 @@ impl ListenerShare {
     }
 
     #[cfg(unix)]
-    pub fn duplicate_for_child(&self) -> io::Result<Vec<(SocketAddr, i32)>> {
-        use std::os::unix::io::IntoRawFd;
-        let live = self.live.lock().unwrap_or_else(|poison| poison.into_inner());
-        if live.is_empty() {
-            return Err(io::Error::new(io::ErrorKind::NotFound, "no listeners to hand off"));
+    pub fn spawn_with_listeners(
+        &self,
+        mut command: std::process::Command,
+        path: &std::path::Path,
+    ) -> io::Result<std::process::Child> {
+        use std::os::unix::{io::AsRawFd, process::CommandExt};
+        // Keep every duplicate owned and close-on-exec in the parent. Other
+        // workloads may be starting concurrently, even if this spawn fails.
+        let mut sockets = Vec::new();
+        let mut entries = Vec::new();
+        {
+            let live = self.live.lock().unwrap_or_else(|poison| poison.into_inner());
+            for item in live.iter() {
+                let socket = socket2::SockRef::from(item.listener.as_ref()).try_clone()?;
+                entries.push((item.addr, socket.as_raw_fd()));
+                sockets.push(socket);
+            }
         }
-        let mut out = Vec::with_capacity(live.len());
-        for item in live.iter() {
-            let dup = socket2::SockRef::from(item.listener.as_ref()).try_clone()?;
-            dup.set_cloexec(false)?;
-            out.push((item.addr, dup.into_raw_fd()));
+        Self::save_fd_handoff(path, &entries)?;
+        // SAFETY: after fork only change fd flags with fcntl. No locks,
+        // allocation or logging. The closure owns the sockets until spawn.
+        unsafe {
+            command.pre_exec(move || {
+                for socket in &sockets {
+                    socket.set_cloexec(false)?;
+                }
+                Ok(())
+            });
         }
-        Ok(out)
+        command.spawn()
     }
 
     #[cfg(unix)]
@@ -316,16 +333,9 @@ pub fn adopt_fd(fd: i32) -> io::Result<std::net::TcpListener> {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "listener handoff fd is negative"));
     }
     let listener = unsafe { std::net::TcpListener::from_raw_fd(fd) };
+    socket2::SockRef::from(&listener).set_cloexec(true)?;
     listener.set_nonblocking(true)?;
     Ok(listener)
-}
-
-#[cfg(unix)]
-pub fn close_inherited(fd: i32) {
-    use std::os::unix::io::FromRawFd;
-    if fd >= 0 {
-        unsafe { drop(std::net::TcpListener::from_raw_fd(fd)) };
-    }
 }
 
 #[cfg(windows)]

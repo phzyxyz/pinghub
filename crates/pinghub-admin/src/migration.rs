@@ -1517,6 +1517,13 @@ async fn probe_all(
     Ok(())
 }
 
+// RFC 6455 requires a fresh, randomly selected 16-byte nonce for each handshake.
+fn websocket_nonce() -> Option<String> {
+    let mut nonce = [0; 16];
+    getrandom::getrandom(&mut nonce).ok()?;
+    Some(data_encoding::BASE64.encode(&nonce))
+}
+
 async fn probe_one(
     probe: &Probe,
     public: Listener,
@@ -1578,6 +1585,7 @@ async fn probe_one(
     if probe.stream.as_deref() == Some("sse") {
         command.args(["--no-buffer", "--header", "Accept: text/event-stream"]);
     } else if probe.stream.as_deref() == Some("websocket") {
+        let Some(key) = websocket_nonce() else { return false };
         command.args([
             "--http1.1",
             "--header",
@@ -1587,7 +1595,7 @@ async fn probe_one(
             "--header",
             "Sec-WebSocket-Version: 13",
             "--header",
-            "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==",
+            &format!("Sec-WebSocket-Key: {key}"),
         ]);
     }
     command.arg(format!("{scheme}://{host}:{port}{path}"));
@@ -1706,6 +1714,13 @@ fn probe_location_matches(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn websocket_probes_use_independent_nonces() {
+        let first = websocket_nonce().unwrap();
+        assert_eq!(data_encoding::BASE64.decode(first.as_bytes()).unwrap().len(), 16);
+        assert_ne!(first, websocket_nonce().unwrap());
+    }
 
     #[tokio::test]
     async fn plain_http_probe_uses_the_status_after_early_hints() {
