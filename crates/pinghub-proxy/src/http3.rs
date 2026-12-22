@@ -777,7 +777,27 @@ mod tests {
     use tokio::net::TcpListener;
 
     use super::*;
-    use crate::{serve_http, CertResolver, Hub, PeerTable};
+    use crate::{serve_http_shared, CertResolver, Hub, ListenerShare, PeerTable};
+
+    // A free TCP port may already belong to another UDP service. Stage both
+    // sockets before starting the client and hand them to the server intact.
+    fn stage_h3(yaml: impl Fn(SocketAddr) -> String) -> (SocketAddr, Arc<ArcSwap<CompiledSnapshot>>, Arc<ListenerShare>) {
+        let share = Arc::new(ListenerShare::new());
+        let mut last = String::new();
+        for _ in 0..32 {
+            let addr = std::net::UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+            let config = pinghub_config::load_yaml(&yaml(addr)).unwrap_or_else(|errors| panic!("{errors:?}"));
+            let snapshot = pinghub_config::compile(&config, 1);
+            match share.stage(&snapshot) {
+                Ok(install) => {
+                    install();
+                    return (addr, Arc::new(ArcSwap::from_pointee(snapshot)), share);
+                }
+                Err(error) => last = error,
+            }
+        }
+        panic!("Could not stage loopback TCP and UDP listeners: {last}");
+    }
 
     #[test]
     fn an_http3_request_chunk_keeps_its_buffer() {
@@ -882,9 +902,6 @@ mod tests {
             let _ = socket.write_all(head.as_bytes()).await;
             let _ = socket.write_all(body).await;
         });
-        let listen = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let listen_addr = listen.local_addr().unwrap();
-        drop(listen);
         let dir = std::env::temp_dir().join(format!("pinghub-h3-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let store = CertStore::open(&dir).unwrap();
@@ -892,7 +909,7 @@ mod tests {
         let resolver = Arc::new(CertResolver::new());
         resolver.publish(&store);
         let storage = dir.display().to_string().replace('\\', "/");
-        let yaml = format!(
+        let yaml = |listen_addr| format!(
             r#"
 entryPoints:
   websecure:
@@ -923,8 +940,7 @@ http:
           - url: http://{upstream_addr}
 "#
         );
-        let config = pinghub_config::load_yaml(&yaml).unwrap_or_else(|errors| panic!("{errors:?}"));
-        let snapshot = Arc::new(ArcSwap::from_pointee(pinghub_config::compile(&config, 1)));
+        let (listen_addr, snapshot, share) = stage_h3(yaml);
         let policy = snapshot.load().entry_points["websecure"]
             .concurrency_overrides.compiled().unwrap().clone();
         let metrics = Arc::new(Metrics::new());
@@ -939,7 +955,7 @@ http:
         );
         let proxy = Arc::new(http_proxy(&Arc::new(ServerConf::default()), hub));
         let (stop, shutdown) = watch::channel(false);
-        let task = tokio::spawn(serve_http(snapshot, proxy, resolver, Arc::new(|_| {}), shutdown));
+        let task = tokio::spawn(serve_http_shared(snapshot, proxy, resolver, Arc::new(|_| {}), share, shutdown));
 
         let mut roots = RootCertStore::empty();
         let pem = ca_pem(&store).unwrap();
@@ -1286,17 +1302,14 @@ http:
     }
 
     async fn h3_server(upstream_addr: std::net::SocketAddr) -> (std::net::SocketAddr, std::path::PathBuf, watch::Sender<bool>, tokio::task::JoinHandle<()>, quinn::Endpoint) {
-        let listen = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let listen_addr = listen.local_addr().unwrap();
-        drop(listen);
-        let dir = std::env::temp_dir().join(format!("pinghub-h3-{}-{}", std::process::id(), listen_addr.port()));
+        let dir = std::env::temp_dir().join(format!("pinghub-h3-{}-{}", std::process::id(), upstream_addr.port()));
         let _ = std::fs::remove_dir_all(&dir);
         let store = CertStore::open(&dir).unwrap();
         store.put(issue_local(&store, "localhost").unwrap()).unwrap();
         let resolver = Arc::new(CertResolver::new());
         resolver.publish(&store);
         let storage = dir.display().to_string().replace('\\', "/");
-        let yaml = format!(
+        let yaml = |listen_addr| format!(
             r#"
 entryPoints:
   websecure:
@@ -1323,8 +1336,7 @@ http:
           - url: http://{upstream_addr}
 "#
         );
-        let config = pinghub_config::load_yaml(&yaml).unwrap_or_else(|errors| panic!("{errors:?}"));
-        let snapshot = Arc::new(ArcSwap::from_pointee(pinghub_config::compile(&config, 1)));
+        let (listen_addr, snapshot, share) = stage_h3(yaml);
         let hub = Hub::new(
             snapshot.clone(),
             Arc::new(PeerTable::new()),
@@ -1336,7 +1348,7 @@ http:
         );
         let proxy = Arc::new(http_proxy(&Arc::new(ServerConf::default()), hub));
         let (stop, shutdown) = watch::channel(false);
-        let task = tokio::spawn(serve_http(snapshot, proxy, resolver, Arc::new(|_| {}), shutdown));
+        let task = tokio::spawn(serve_http_shared(snapshot, proxy, resolver, Arc::new(|_| {}), share, shutdown));
         let mut roots = RootCertStore::empty();
         let pem = ca_pem(&store).unwrap();
         for cert in rustls_pki_types::CertificateDer::pem_slice_iter(pem.as_bytes()) {
