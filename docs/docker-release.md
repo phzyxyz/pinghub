@@ -101,7 +101,7 @@ architecture. This process prepares files locally and performs no push.
 
 ```sh
 set -eu
-version=0.1.4
+version=0.1.5
 revision=$(git rev-parse "v$version^{commit}")
 work=$(mktemp -d)
 python3 scripts/container_release.py "$revision" "$work/context.tar"

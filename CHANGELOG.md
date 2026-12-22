@@ -1,5 +1,18 @@
 # Release notes
 
+## 0.1.5
+
+### Security fixes
+
+- Isolate live upgrade files in a unique directory beside the configuration. On Unix, restrict the directory to its owner and pass listener descriptors only to the replacement process. Keep startup diagnostics out of dashboard error messages.
+- Read configuration history through the private file reader. On Unix, reject symbolic links and hard-linked snapshots before reading them or changing their permissions.
+- Validate image and file CDN origins and encode each asset path segment. Preserve literal characters in filenames and keep preview settings separate from the path.
+- Generate a fresh WebSocket handshake nonce for each migration check.
+
+### Before upgrading
+
+For live upgrades, give the daemon write access to its configuration directory and restrict access to trusted administrators and the service account. For a read-only configuration mount, use your service manager to restart Pinghub. If a replacement fails, check the daemon logs. When upgrading from 0.1.3 or earlier, also follow the [storage credential instructions](docs/runtime.md#storage-credentials-and-upgrades) for 0.1.4.
+
 ## [0.1.4](https://github.com/phzyxyz/pinghub/releases/tag/v0.1.4)
 
 ### Action required for storage and signed downloads
