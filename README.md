@@ -18,7 +18,7 @@ Use the [signature verification guide](docs/releases.md) before unpacking an arc
 Pull the public Linux image for AMD64 or ARM64 without signing in.
 
 ```sh
-docker pull ghcr.io/phzyxyz/pinghub:0.1.4
+docker pull ghcr.io/phzyxyz/pinghub:0.1.5
 ```
 
 Use the [signed, digest-pinned Compose guide](docs/container-install.md) to start

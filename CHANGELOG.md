@@ -1,6 +1,6 @@
 # Release notes
 
-## 0.1.5
+## [0.1.5](https://github.com/phzyxyz/pinghub/releases/tag/v0.1.5)
 
 ### Security fixes
 
