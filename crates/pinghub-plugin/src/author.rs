@@ -37,6 +37,11 @@ pub fn feed(name: &str) -> Result<()> {
 }
 
 pub fn fixtures(dir: &Path) -> Result<Value> {
+    Ok(checked_source(dir)?.0)
+}
+
+// The exact files that pass fixture evaluation are the files we sign.
+pub fn checked_source(dir: &Path) -> Result<(Value, package::Files)> {
     let files = package::load(dir)?;
     let key = Ed25519KeyPair::from_seed_unchecked(&[0; 32]).unwrap();
     let (info, files) = package::open(&package::pack(files, &key)?, None)?;
@@ -59,13 +64,10 @@ pub fn fixtures(dir: &Path) -> Result<Value> {
     let mut results = vec![];
     for path in cases {
         let case = path.strip_prefix(dir)?.to_string_lossy();
-        let meta = path.symlink_metadata()?;
-        ensure!(
-            meta.is_file() && meta.len() <= 65536,
-            "{case}: expected a regular fixture up to 64 KiB"
-        );
-        let f: Value = serde_json::from_slice(&fs::read(&path)?)
-            .with_context(|| format!("{case}: invalid JSON"))?;
+        let input = pinghub_private::read_author_input(&path, 65536)
+            .with_context(|| format!("{case}: expected a regular fixture up to 64 KiB"))?;
+        let f: Value =
+            serde_json::from_slice(&input).with_context(|| format!("{case}: invalid JSON"))?;
         ensure!(f.get("data").is_some(), "{case}: missing data");
         let values = package::evaluate(&files, &f["data"])
             .with_context(|| format!("{case}: evaluation failed"))?;
@@ -91,25 +93,29 @@ pub fn fixtures(dir: &Path) -> Result<Value> {
             .all(Option::is_none),
         "Missing values must stay missing"
     );
-    Ok(json!({"manifest":info["manifest"],"panels":info["panels"],"cases":results}))
+    Ok((
+        json!({"manifest":info["manifest"],"panels":info["panels"],"cases":results}),
+        files,
+    ))
 }
 
 pub fn inspect(path: &str) -> Result<Value> {
-    ensure!(
-        fs::metadata(path)?.len() <= package::LIMIT as u64,
-        "Package exceeds 512 KiB"
-    );
-    let (mut info, _) = package::open(&fs::read(path)?, None)?;
+    Ok(open_signed(path)?.0)
+}
+
+fn open_signed(path: &str) -> Result<(Value, package::Files)> {
+    let bytes = pinghub_private::read_author_input(Path::new(path), package::LIMIT)
+        .context("Expected a regular package up to 512 KiB")?;
+    let (mut info, files) = package::open(&bytes, None)?;
     info["fingerprint"] = json!(format!(
         "{:x}",
         Sha256::digest(STANDARD.decode(info["publisher"].as_str().unwrap())?)
     ));
-    Ok(info)
+    Ok((info, files))
 }
 
 pub fn compare(dir: &str, path: &str) -> Result<Value> {
-    let info = inspect(path)?;
-    let (_, files) = package::open(&fs::read(path)?, None)?;
+    let (info, files) = open_signed(path)?;
     ensure!(
         package::load(Path::new(dir))? == files,
         "Source files differ from signed package"
@@ -122,7 +128,12 @@ pub fn preview(dir: &str) -> Result<()> {
     let data = serde_json::to_string(&f)?.replace('<', "\\u003c");
     let dest = Path::new(dir).join("preview.html");
     let html = include_str!("preview.html").replace("PH_FIXTURES", &data);
-    fs::write(&dest, html)?;
+    match dest.symlink_metadata() {
+        Ok(m) => ensure!(m.is_file(), "Expected a regular preview file"),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+        Err(e) => return Err(e.into()),
+    }
+    pinghub_private::write_atomic(&dest, html.as_bytes())?;
     println!("{}", dest.display());
     Ok(())
 }

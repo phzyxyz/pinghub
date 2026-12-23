@@ -21,6 +21,18 @@ with tempfile.TemporaryDirectory() as tmp:
     run('new','queue','--source','feed')
     run('preview','queue')
     assert 'PH_FIXTURES' not in (work/'queue/preview.html').read_text()
+    preview = work/'queue/preview.html'
+    preview.unlink()
+    target = work/'keep'
+    target.write_text('untouched')
+    preview.hardlink_to(target)
+    run('preview','queue')
+    assert target.read_text() == 'untouched'
+    if sys.platform != 'win32':
+        preview.unlink()
+        preview.symlink_to(target)
+        run('preview','queue',ok=False)
+        assert target.read_text() == 'untouched'
     run('keygen','dev.phkey')
     run('pack','queue','dev.phkey','one.phplug')
     run('pack','queue','dev.phkey','two.phplug')

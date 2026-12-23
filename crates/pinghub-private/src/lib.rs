@@ -187,27 +187,11 @@ pub fn bounded_input(
     if !path.is_absolute() {
         return Err(bad());
     }
-    let mut opts = OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        opts.custom_flags(0x0020_0000);
-    }
     let parent = fs::symlink_metadata(path.parent().ok_or_else(bad)?)?;
     if !parent.is_dir() {
         return Err(bad());
     }
-    let file = opts.open(path)?;
-    let meta = file.metadata()?;
-    if !meta.is_file() || meta.len() > limit as u64 {
-        return Err(bad());
-    }
+    let (file, meta) = open_regular(path, limit)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
@@ -228,10 +212,55 @@ pub fn bounded_input(
     {
         use std::os::windows::fs::MetadataExt;
         let _ = (secret, feed);
-        if (meta.file_attributes() | parent.file_attributes()) & 0x400 != 0 {
+        if parent.file_attributes() & 0x400 != 0 {
             return Err(bad());
         }
     }
+    read_opened(file, meta, limit)
+}
+
+/// Read public authoring inputs without imposing daemon ownership or
+/// directory-mode restrictions. Never use this for secrets or live feeds.
+pub fn read_author_input(path: &Path, limit: usize) -> io::Result<Vec<u8>> {
+    let (file, meta) = open_regular(path, limit)?;
+    read_opened(file, meta, limit).map(|(bytes, _)| bytes)
+}
+
+fn open_regular(path: &Path, limit: usize) -> io::Result<(fs::File, fs::Metadata)> {
+    let bad = || io::Error::other("Unsafe input file");
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        opts.custom_flags(0x0020_0000);
+    }
+    let file = opts.open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.len() > limit as u64 {
+        return Err(bad());
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if meta.file_attributes() & 0x400 != 0 {
+            return Err(bad());
+        }
+    }
+    Ok((file, meta))
+}
+
+fn read_opened(
+    file: fs::File,
+    meta: fs::Metadata,
+    limit: usize,
+) -> io::Result<(Vec<u8>, fs::Metadata)> {
+    let bad = || io::Error::other("Unsafe input file");
     let mut bytes = Vec::new();
     file.take(limit as u64 + 1).read_to_end(&mut bytes)?;
     if bytes.len() > limit || bytes.len() as u64 != meta.len() {

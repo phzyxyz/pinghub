@@ -72,32 +72,46 @@ async fn read() -> Result<Policy> {
     }
     Ok(p)
 }
-fn bundles() -> Vec<Value> {
-    serde_json::from_slice(include_bytes!(concat!(env!("OUT_DIR"), "/bundled.json")))
-        .unwrap_or_default()
+// Only immutable, release-pinned bytes are indexed. Always read operator
+// policy and private publisher keys afresh, including for scheduled checks.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Bundle<'a> {
+    manifest: Value,
+    package: &'a str,
+    publisher: &'a str,
+    digest: &'a str,
+}
+fn bundles() -> &'static [Bundle<'static>] {
+    static INDEX: std::sync::OnceLock<Vec<Bundle<'static>>> = std::sync::OnceLock::new();
+    INDEX.get_or_init(|| {
+        serde_json::from_slice(include_bytes!(concat!(env!("OUT_DIR"), "/bundled.json")))
+            .unwrap_or_default()
+    })
 }
 pub(super) fn catalog() -> Vec<Value> {
     bundles()
-        .into_iter()
-        .map(|mut b| {
-            b.as_object_mut().unwrap().remove("package");
-            b
+        .iter()
+        .map(|b| {
+            json!({
+                "manifest": b.manifest, "publisher": b.publisher, "digest": b.digest
+            })
         })
         .collect()
 }
 pub(super) fn bundled(id: &str) -> Result<String> {
     bundles()
-        .into_iter()
-        .find(|b| b["manifest"]["id"] == id)
-        .and_then(|b| b["package"].as_str().map(String::from))
+        .iter()
+        .find(|b| b.manifest["id"] == id)
+        .map(|b| b.package.to_owned())
         .ok_or_else(|| "No such bundled monitor".into())
 }
 fn official(package: &str, info: &Value) -> bool {
     bundles().iter().any(|b| {
-        b["package"] == package
-            && b["publisher"] == info["publisher"]
-            && b["digest"] == info["digest"]
-            && b["manifest"] == info["manifest"]
+        info["digest"] == b.digest
+            && info["publisher"] == b.publisher
+            && b.package == package
+            && info["manifest"] == b.manifest
     })
 }
 pub(super) async fn authorize(package: &str, info: &Value) -> Result<()> {
@@ -145,6 +159,17 @@ pub(super) async fn doctor() -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn pin_requires_exact_bytes_and_metadata() {
+        for mut info in catalog() {
+            assert!(info.get("package").is_none());
+            let bytes = bundled(info["manifest"]["id"].as_str().unwrap()).unwrap();
+            assert!(official(&bytes, &info));
+            assert!(!official("", &info));
+            info["manifest"]["permissions"] = json!([]);
+            assert!(!official(&bytes, &info));
+        }
+    }
     #[test]
     fn scopes_never_combine_and_revocation_wins() {
         let info = json!({"publisher":"A","digest":"D","manifest":{"id":"local.a","source":"feed","permissions":["feed.read","dashboard.panel"]}});

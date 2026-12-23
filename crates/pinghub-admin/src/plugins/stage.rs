@@ -73,7 +73,30 @@ impl Manager {
             generation: b.generation,
             deadline: Instant::now() + Duration::from_secs(ttl),
         });
+        self.review_changed.notify_one();
         Ok(response)
+    }
+
+    // One timer for the single review slot. Never spawn a task per preview
+    // and never retain a package indefinitely after the client disconnects.
+    pub(super) async fn expire_reviews(&self) {
+        loop {
+            let deadline = {
+                let mut slot = self.staged.lock().await;
+                if slot.as_ref().is_some_and(|r| r.deadline <= Instant::now()) {
+                    *slot = None;
+                }
+                slot.as_ref().map(|r| r.deadline)
+            };
+            if let Some(deadline) = deadline {
+                tokio::select! {
+                    _ = tokio::time::sleep_until(deadline.into()) => {},
+                    _ = self.review_changed.notified() => {},
+                }
+            } else {
+                self.review_changed.notified().await;
+            }
+        }
     }
     pub(super) async fn take(&self, b: &Action) -> Result<Revision> {
         let mut slot = self.staged.lock().await;
@@ -164,4 +187,27 @@ pub(super) async fn read_once(
         return Err("No usable readings. Check the input and panel mappings.".into());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn abandoned_review_releases_its_slot_without_another_request() {
+        let path = std::env::temp_dir().join(pinghub_private::random_hex::<16>().unwrap());
+        let manager = Manager::new(&path);
+        *manager.staged.lock().await = Some(Review {
+            revision: Revision::blank(String::new(), json!({})),
+            token: "unused".into(),
+            generation: 0,
+            deadline: Instant::now(),
+        });
+        tokio::select! {
+            biased;
+            _ = manager.expire_reviews() => panic!("review cleanup exited"),
+            _ = tokio::task::yield_now() => {}
+        }
+        assert!(manager.staged.lock().await.is_none());
+    }
 }

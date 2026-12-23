@@ -166,14 +166,13 @@ fn run() -> Result<()> {
         ["public-key",file]=>println!("{}",encode(key(file)?.public_key().as_ref())),
         ["test"|"dev",dir]=>println!("Fixture passed: {}",check(Path::new(dir))?),
         ["pack",dir,keyfile,dest]=>{
-            check(Path::new(dir))?;
-            let bytes=package::pack(package::load(Path::new(dir))?,&key(keyfile)?)?;
+            let (_,files)=author::checked_source(Path::new(dir))?;
+            let bytes=package::pack(files,&key(keyfile)?)?;
             let (info,_)=package::open(&bytes,None)?;
             fs::OpenOptions::new().write(true).create_new(true).open(dest)?.write_all(&bytes)?;
             println!("{}",serde_json::to_string_pretty(&info)?)
         }
         ["inspect",file]=>{
-            ensure!(fs::metadata(file)?.len()<=package::LIMIT as u64,"Package exceeds 512 KiB");
             println!("{}",serde_json::to_string_pretty(&author::inspect(file)?)?)
         }
         _=>bail!("Usage: pinghub-plugin new NAME [--wasm | --source feed] | keygen PRIVATE.key | public-key PRIVATE.key | dev DIR | test DIR [--json] | preview DIR | lint DIR | compare DIR FILE | diff OLD NEW | pack DIR PRIVATE.key OUTPUT.phplug | inspect FILE"),

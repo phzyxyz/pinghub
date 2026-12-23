@@ -182,6 +182,7 @@ pub(super) struct Manager {
     damaged: Vec<String>,
     pending: std::sync::Mutex<BTreeMap<String, Arc<Notify>>>,
     staged: Mutex<Option<stage::Review>>,
+    review_changed: Notify,
     broker: hostinger::Broker,
     failure: Option<String>,
     slots: Semaphore,
@@ -329,6 +330,7 @@ impl Manager {
             damaged,
             pending: Default::default(),
             staged: Default::default(),
+            review_changed: Notify::new(),
             broker: Default::default(),
             failure,
             slots: Semaphore::new(2),
@@ -803,7 +805,11 @@ async fn perform(s: &Arc<Admin>, mut b: Action) -> Result<Value> {
 }
 
 pub(super) async fn monitor(s: Arc<Admin>) {
-    tokio::join!(lane(s.clone(), false), lane(s, true));
+    tokio::join!(
+        lane(s.clone(), false),
+        lane(s.clone(), true),
+        s.plugins.expire_reviews()
+    );
 }
 async fn lane(s: Arc<Admin>, provider: bool) {
     let schedule = &s.plugins.schedule[provider as usize];

@@ -6,7 +6,6 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs,
     io::{Cursor, Read, Write},
     path::Path,
 };
@@ -21,7 +20,7 @@ const FILES: [&str; 5] = [
     "LICENSE",
     "plugin.wasm",
 ];
-type Files = BTreeMap<String, Vec<u8>>;
+pub(super) type Files = BTreeMap<String, Vec<u8>>;
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Manifest {
@@ -159,14 +158,15 @@ pub fn load(dir: &Path) -> Result<Files> {
     let mut files = Files::new();
     for name in FILES {
         let path = dir.join(name);
-        if name == "plugin.wasm" && !path.exists() {
+        let input = pinghub_private::read_author_input(&path, LIMIT);
+        if name == "plugin.wasm"
+            && input
+                .as_ref()
+                .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+        {
             continue;
         }
-        ensure!(
-            path.symlink_metadata()?.is_file() && path.metadata()?.len() <= LIMIT as u64,
-            "Invalid package input"
-        );
-        files.insert(name.to_string(), fs::read(&path).with_context(|| name)?);
+        files.insert(name.to_string(), input.with_context(|| name)?);
     }
     Ok(files)
 }
