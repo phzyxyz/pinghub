@@ -157,6 +157,21 @@ class PluginTest(unittest.TestCase):
         self.assertTrue(self.call(rollback)["enabled"])
         self.assertEqual(self.call(None)["plugins"][0]["info"]["digest"],first["digest"])
 
+        # Both retained slots are occupied. The third package must survive
+        # a review without replacing either, even when no upload is repeated.
+        path.write_text(json.dumps({**json.loads(path.read_text()),"version":"0.3.0"}))
+        third=dict(self.bundle("example","third"),generation=5,action="try")
+        confirm={k:v for k,v in third.items() if k!="package"}
+        trial=self.call(third)
+        self.call(dict(confirm,action="cancel",ticket=trial["ticket"]))
+        self.assertEqual(self.call(None)["plugins"][0]["previous"]["digest"],second["digest"])
+        trial=self.call(third)
+        self.call(dict(confirm,action="update",ticket=trial["ticket"],grants=[]),400)
+        self.assertTrue(self.call(dict(confirm,action="update",ticket=trial["ticket"]))["enabled"])
+        self.assertEqual(self.call(None)["plugins"][0]["info"]["digest"],third["digest"])
+        self.assertTrue(self.call(dict(first,generation=6,action="rollback"))["enabled"])
+        self.assertFalse(list(self.f.path.rglob(".review-*")))
+
     def test_damage_isolation_and_feed_freshness(self):
         first=self.bundle("example","first")
         self.call(first)

@@ -5,6 +5,7 @@ use std::time::Instant;
 // commit, including samples collected while the operator is reviewing.
 pub(super) struct Review {
     revision: Revision,
+    overflow: Option<std::fs::File>,
     token: String,
     generation: u64,
     deadline: Instant,
@@ -13,6 +14,55 @@ impl Review {
     pub(super) fn id(&self) -> &str {
         self.revision.id()
     }
+}
+
+// A second upgrade already has an active and rollback revision. Hold
+// only the approval metadata and latest reading in memory while waiting.
+// The private file has no reusable pathname and never becomes live state.
+fn park(root: &Path, revision: &mut Revision) -> Result<std::fs::File> {
+    use std::io::{Seek, Write};
+    check_root(root)?;
+    let path = root.join(format!(
+        ".review-{}",
+        pinghub_private::random_hex::<16>().map_err(|_| "Cannot create review name")?
+    ));
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // FILE_FLAG_DELETE_ON_CLOSE. No other process can reopen the file.
+        options.share_mode(0).custom_flags(0x0400_0000);
+    }
+    let mut file = options
+        .open(&path)
+        .map_err(|_| "Cannot create private review file")?;
+    #[cfg(unix)]
+    std::fs::remove_file(&path).map_err(|_| "Cannot unlink review file")?;
+    let data = (
+        std::mem::take(&mut revision.package),
+        std::mem::take(&mut revision.history),
+    );
+    let mut writer = std::io::BufWriter::new(&mut file);
+    serde_json::to_writer(&mut writer, &data).map_err(|_| "Cannot stage monitor update")?;
+    writer.flush().map_err(|_| "Cannot stage monitor update")?;
+    drop(writer);
+    if file
+        .stream_position()
+        .map_err(|_| "Cannot measure review")?
+        > MAX_STATE as u64
+    {
+        return Err("Staged monitor exceeds storage budget".into());
+    }
+    file.sync_data()
+        .and_then(|_| file.rewind())
+        .map_err(|_| "Cannot persist review")?;
+    Ok(file)
 }
 
 pub(super) struct Reservation<'a> {
@@ -53,7 +103,28 @@ impl Manager {
         }
         Ok(())
     }
-    pub(super) async fn stage(&self, b: &Action, r: Revision) -> Result<Value> {
+    pub(super) async fn stage(
+        &self,
+        b: &Action,
+        mut r: Revision,
+        old: &Option<Arc<Entry>>,
+    ) -> Result<Value> {
+        policy::check(&r).await?;
+        let overflow = if old.as_ref().is_some_and(|e| e.previous.is_some()) {
+            let root = self.root.clone();
+            let (meta, file) = tokio::task::spawn_blocking(move || {
+                let file = park(&root, &mut r)?;
+                Ok::<_, String>((r, file))
+            })
+            .await
+            .map_err(|_| "Review storage interrupted")??;
+            r = meta;
+            Some(file)
+        } else {
+            None
+        };
+        let _gate = self.change.lock().await;
+        self.unchanged(b, old).await?;
         let token = pinghub_private::random_hex::<24>().map_err(|_| "Cannot issue review")?;
         let ttl = r.interval.min(120);
         let response = json!({"ticket":token,"expires":now()+ttl,"latest":r.latest,"binding":r.binding,
@@ -69,6 +140,7 @@ impl Manager {
         }
         *slot = Some(Review {
             revision: r,
+            overflow,
             token,
             generation: b.generation,
             deadline: Instant::now() + Duration::from_secs(ttl),
@@ -111,7 +183,27 @@ impl Manager {
             return Err("Expired or mismatched review. Check readings again.".into());
         }
         approve(b, &v.revision)?;
-        Ok(slot.take().unwrap().revision)
+        let Review {
+            mut revision,
+            overflow,
+            deadline,
+            ..
+        } = slot.take().unwrap();
+        drop(slot);
+        if b.action != "cancel" {
+            if let Some(file) = overflow {
+                (revision.package, revision.history) = tokio::task::spawn_blocking(move || {
+                    serde_json::from_reader(std::io::BufReader::new(file))
+                        .map_err(|_| "Cannot read staged package")
+                })
+                .await
+                .map_err(|_| "Review read interrupted")??;
+                if Instant::now() >= deadline {
+                    return Err("Review expired. Check readings again.".into());
+                }
+            }
+        }
+        Ok(revision)
     }
     pub(super) async fn clear(&self, id: &str) {
         let mut slot = self.staged.lock().await;
@@ -199,6 +291,7 @@ mod tests {
         let manager = Manager::new(&path);
         *manager.staged.lock().await = Some(Review {
             revision: Revision::blank(String::new(), json!({})),
+            overflow: None,
             token: "unused".into(),
             generation: 0,
             deadline: Instant::now(),

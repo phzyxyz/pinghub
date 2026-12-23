@@ -16,6 +16,8 @@ Open **Runtime → Plugins → Add monitor → System readings**. Check the requ
 
 Authenticate as described below. Use add, try or update with a local file as well. Enable, disable, disconnect, rollback and remove take an ID. Use the existing JSON workflow in automation. For a staged change post action try with the same approval as install, plus the candidate package or builtin ID. Supply the chosen machine for a VPS. Commit with activate or update, or discard with cancel. Repeat the ID, generation, digest and grants plus ticket. Do not log the ticket. A ticket authorizes no unauthenticated operation.
 
+A pending review expires after the shorter of the sample interval and two minutes. When a rollback revision already exists, Pinghub keeps the candidate package and its history in a private temporary file in the monitor directory. The file is unlinked on Unix or marked for deletion on close on Windows. If staging fails, the installed pair stays unchanged. Cancel, expiration and restart discard the review.
+
 [Create a monitor](monitor-author.md) · [Backup and queue exporters](../plugins/README.md)
 
 ## Operator policy

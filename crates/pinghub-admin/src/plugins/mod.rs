@@ -618,7 +618,9 @@ async fn perform(s: &Arc<Admin>, mut b: Action) -> Result<Value> {
                 }
                 Entry {
                     active: rev,
-                    previous: if changed {
+                    previous: if b.action == "try" || b.action == "machines" {
+                        None
+                    } else if changed {
                         Some(old.active.clone())
                     } else {
                         old.previous.clone()
@@ -677,10 +679,7 @@ async fn perform(s: &Arc<Admin>, mut b: Action) -> Result<Value> {
                 approve(&b, &e.active)?;
                 tokio::select! {res=stage::read_once(s,&mut e.active,b.machine.as_ref())=>res?,_=reservation.as_ref().unwrap().cancel.notified()=>return Err("Collection cancelled".into())}
                 if b.action == "try" {
-                    let _gate = m.change.lock().await;
-                    m.unchanged(&b, &previous).await?;
-                    policy::check(&e.active).await?;
-                    return m.stage(&b, e.active).await;
+                    return m.stage(&b, e.active, &previous).await;
                 }
                 e.enabled = true;
                 e.due = now() + e.active.interval;
