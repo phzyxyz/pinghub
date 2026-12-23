@@ -154,6 +154,9 @@ pub(super) async fn read_once(
         r.binding = Some(vm);
     }
     samples::collect(s, r, true).await?;
+    if !samples::fresh(r) {
+        return Err("No fresh observation. Check the source.".into());
+    }
     if !r.latest["values"]
         .as_array()
         .is_some_and(|v| v.iter().any(Value::is_number))

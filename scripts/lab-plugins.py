@@ -18,6 +18,10 @@ spec.loader.exec_module(lab)
 @unittest.skipUnless(lab.BIN, "Set PINGHUB_BIN")
 class PluginTest(unittest.TestCase):
     def setUp(self):
+        if os.name != "nt":
+            # External inputs belong to the operator. Use private creation modes
+            # without changing the daemon's inherited directory umask.
+            self.addCleanup(os.umask,os.umask(0o077))
         self.tmp = tempfile.TemporaryDirectory(prefix="pinghub-plugins-")
         self.addCleanup(self.tmp.cleanup)
         self.path = Path(self.tmp.name)
@@ -37,7 +41,11 @@ class PluginTest(unittest.TestCase):
         self.addCleanup(env.stop)
         self.test = lab.ReliabilityTest("test_external_route_ownership")
         self.addCleanup(self.test.doCleanups)
+        if os.name != "nt":
+            os.umask(0o002)
         self.test.setUp()
+        if os.name != "nt":
+            os.umask(0o077)
         self.f = self.test.fixture
 
     def tool(self, *args):
@@ -60,6 +68,21 @@ class PluginTest(unittest.TestCase):
         status, result, _ = self.f.request(path, data)
         self.assertEqual(status, expected, str(result)[:300])
         return result
+
+    @unittest.skipIf(os.name=="nt","Unix permissions")
+    def test_private_state_and_inputs(self):
+        pkg=self.bundle("example","private")
+        self.policy.chmod(0o664)
+        self.call(pkg,400)
+        self.policy.chmod(0o600)
+        self.call(pkg)
+        state=next(self.f.path.rglob("local.example.json"))
+        self.assertEqual(state.parent.stat().st_mode & 0o777,0o700)
+        self.assertEqual(state.stat().st_mode & 0o777,0o600)
+        self.keys.chmod(0o664)
+        self.call(dict(pkg,generation=1,action="enable"),400)
+        self.keys.chmod(0o600)
+        self.call(dict(pkg,generation=1,action="enable"))
 
     def test_offline_trial_and_revocation(self):
         self.keys.unlink()

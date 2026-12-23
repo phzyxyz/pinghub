@@ -2,6 +2,17 @@ use super::{input, now, runner, Admin, Result, Revision};
 use serde_json::{json, Value};
 use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
 
+pub(super) fn fresh(r: &Revision) -> bool {
+    let limit = if r.source() == "hostinger" {
+        (r.interval + 600).max(900)
+    } else {
+        r.interval * 2 + 10
+    };
+    let at = now();
+    r.latest["timestamp"]
+        .as_u64()
+        .is_some_and(|t| t <= at && at - t <= limit)
+}
 pub(super) fn matches_vm(a: &Value, b: &Value) -> bool {
     a["id"].as_u64().is_some_and(|id| id > 0) && a["id"] == b["id"] && a["created"] == b["created"]
 }
@@ -72,6 +83,7 @@ pub(super) async fn collect(s: &Arc<Admin>, r: &mut Revision, enrolling: bool) -
             if !matches_vm(machine, &vm) {
                 return Err("VPS identity changed. Reconnect to continue.".into());
             }
+            super::policy::check(r).await?;
             let data = s.plugins.broker.sample(id).await?;
             let p = &data["point"];
             if r.latest["timestamp"].as_u64() > p["timestamp"].as_u64() {

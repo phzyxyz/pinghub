@@ -136,14 +136,7 @@ impl Entry {
         let a = &self.active;
         let l = &a.latest;
         let provider = a.source() == "hostinger";
-        let age = now().saturating_sub(l["timestamp"].as_u64().unwrap_or(0));
-        let stale = self.error.is_some()
-            || age
-                > if provider {
-                    (a.interval + 600).max(900)
-                } else {
-                    a.interval * 2 + 10
-                };
+        let stale = self.error.is_some() || !samples::fresh(a);
         let state = if !self.enabled && self.errors >= 8 {
             "paused"
         } else if !self.enabled {
@@ -375,7 +368,15 @@ impl Manager {
             if bytes.len() > MAX_STATE {
                 return Err("Plugin state exceeds storage budget".into());
             }
-            std::fs::create_dir_all(&path).map_err(|_| "Cannot create plugin directory")?;
+            let mut dir = std::fs::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                dir.mode(0o700);
+            }
+            dir.recursive(true)
+                .create(&path)
+                .map_err(|_| "Cannot create plugin directory")?;
             check_root(&path)?;
             pinghub_private::write_atomic(&path.join(format!("{}.json", copy.active.id())), &bytes)
                 .map_err(|_| "Cannot persist plugin state. Prior revision retained.")?;
@@ -543,6 +544,9 @@ async fn perform(s: &Arc<Admin>, mut b: Action) -> Result<Value> {
     if !valid_id(&b.id) {
         return Err("Invalid package ID".into());
     }
+    if m.root.symlink_metadata().is_ok() {
+        check_root(&m.root)?;
+    }
     if m.damaged.contains(&b.id) {
         return Err("Repair damaged state before changing this monitor".into());
     }
@@ -680,6 +684,9 @@ async fn perform(s: &Arc<Admin>, mut b: Action) -> Result<Value> {
                 e.due = now() + e.active.interval;
             }
             "activate" | "update" => {
+                if !samples::fresh(&e.active) {
+                    return Err("The observation is stale. Check readings again.".into());
+                }
                 if hostinger {
                     let vm = e.active.binding.as_ref().ok_or("Confirm VPS")?;
                     let actual = m
