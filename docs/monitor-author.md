@@ -31,7 +31,7 @@ Prefer a numeric feed. If it cannot work, propose a reviewed core adapter with a
 
 ## Review and maintenance
 
-The directory pilot contains built-ins only. Community intake stays closed until independent reviewers and a recovery drill are in place. Prepare a versioned record using plugins/schemas/record.json. Supply an immutable HTTPS artifact, exact source commit, issue tracker, security contact, license, prerequisites, grants and platform evidence. Authors maintain the package and exporter separately. No external code runs during directory metadata inspection.
+The directory pilot contains built-ins only. Community intake stays closed until independent reviewers and a recovery drill are in place. Prepare a versioned record using plugins/schemas/record.json. Set status to `experimental`. Only maintainers assign a review status. Include the full 40-character commit as a separate path segment in the HTTPS source link. Supply an immutable HTTPS artifact, exact source commit, issue tracker, security contact, license, prerequisites, grants and platform evidence. Authors maintain the package and exporter separately. No external code runs during directory metadata inspection.
 
     python3 scripts/monitor-directory.py /path/to/pinghub-plugin --submission record.json monitor.phplug
 

@@ -652,20 +652,33 @@ async fn perform(s: &Arc<Admin>, mut b: Action) -> Result<Value> {
             "install" => {}
             "machines" if hostinger => {
                 verify(&e.active).await?;
-                return m.broker.machines().await;
+                let pending = reservation.as_ref().unwrap();
+                return tokio::select! {
+                    result = m.broker.machines() => {
+                        let data = result?;
+                        policy::check(&e.active).await?;
+                        Ok(data)
+                    }
+                    _ = pending.cancel.notified() => Err("Collection cancelled".into()),
+                };
             }
             "inventory" if hostinger && e.enabled => {
                 if b.grants.as_deref() != Some(&["provider.inventory.read".into()]) {
                     return Err("Approve this inventory read".into());
                 }
                 verify(&e.active).await?;
-                let id = e
-                    .active
-                    .binding
-                    .as_ref()
-                    .and_then(|v| v["id"].as_u64())
-                    .ok_or("No VM selected")?;
-                return m.broker.inventory(id).await;
+                let binding = e.active.binding.as_ref().ok_or("No VM selected")?;
+                let pending = reservation.as_ref().unwrap();
+                return tokio::select! {
+                    result = m.broker.inventory(binding) => {
+                        let data = result?;
+                        policy::check(&e.active).await?;
+                        let _gate = m.change.lock().await;
+                        m.unchanged(&b, &previous).await?;
+                        Ok(data)
+                    }
+                    _ = pending.cancel.notified() => Err("Collection cancelled".into()),
+                };
             }
             "enable" | "try" => {
                 if e.enabled
@@ -747,6 +760,9 @@ async fn perform(s: &Arc<Admin>, mut b: Action) -> Result<Value> {
             "rollback" => {
                 let prior = e.previous.as_mut().ok_or("No previous revision")?;
                 approve(&b, prior)?;
+                if prior.info["publisher"] != e.active.info["publisher"] {
+                    return Err("Rollback publisher does not match the installed monitor".into());
+                }
                 verify(prior).await?;
                 std::mem::swap(&mut e.active, prior);
                 samples::trim(&mut e.active);

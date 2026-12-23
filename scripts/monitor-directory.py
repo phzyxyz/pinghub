@@ -46,7 +46,7 @@ def validate(record, info, size):
     schema=json.loads((ROOT/'plugins/schemas/record.json').read_text())
     require(set(record)==set(schema['required']), 'Missing or extra directory fields')
     for k,v in record.items():
-        require(isinstance(v,{'integer':int,'string':str,'array':list}[schema['properties'][k]['type']]), 'Invalid field '+k)
+        require(type(v) is {'integer':int,'string':str,'array':list}[schema['properties'][k]['type']], 'Invalid field '+k)
         if isinstance(v,list):
             require(len(v)<=32 and (v or k=='testedHosts') and all(isinstance(x,str) for x in v), k)
         for x in (v if isinstance(v,list) else [v]):
@@ -54,12 +54,19 @@ def validate(record, info, size):
                 require(0<len(x)<=512 and x.isprintable() and x.strip()==x,'Invalid text '+k)
     require(record['status'] in schema['properties']['status']['enum'], 'Invalid review state')
     require(date.fromisoformat(record['reviewDate'])<=date.today(),'Future review date')
-    require(re.fullmatch('[0-9a-f]{40}',record['commit']) and record['commit'] in record['sourceURL'],'Pin source commit')
+    require(re.fullmatch('[0-9a-f]{40}',record['commit']), 'Expected a full source commit')
     for k in ('sourceURL','issues','security','artifact'):
         if k=='artifact' and record[k]=='builtin:'+record['digest'] and record['id'] in SOURCES:
             continue
-        u=urlsplit(record[k])
-        require(u.scheme=='https' and u.hostname and not u.username and not u.password and not u.query and not u.fragment,'Invalid URL '+k)
+        url = record[k]
+        u = urlsplit(url)
+        require(u.scheme == 'https' and u.hostname and u.username is None and u.port != 0
+                and not any(c.isspace() or c in '\\?#' for c in url), 'Invalid URL '+k)
+        if k == 'sourceURL':
+            parts = u.path.split('/')
+            require(record['commit'] in parts and not any(
+                part.lower().replace('%2e', '.') in ('.', '..') for part in parts
+            ), 'Pin source commit in the source path')
     if record['status']=='reviewed':
         require(record['testedHosts'],'Review requires compatibility evidence')
 
@@ -74,10 +81,12 @@ def main():
         return json.loads(subprocess.check_output([a.tool,*args]))
     if a.submission:
         path,asset=a.submission
+        require(all(p.is_file() and not p.is_symlink() for p in (path,asset)), 'Expected regular submission files')
         require(path.stat().st_size<=16384 and asset.stat().st_size<=524288,'Input too large')
         record=json.loads(path.read_text())
         validate(record,read('inspect',asset),asset.stat().st_size)
-        require(not record['id'].startswith('org.pinghub.'),'Reserved namespace')
+        require(record['id'] != 'org.pinghub' and not record['id'].startswith('org.pinghub.'),'Reserved namespace')
+        require(record['status'] == 'experimental', 'Only maintainers assign a review status')
         for existing in RECORDS.glob('*.json'):
             old=json.loads(existing.read_text())
             if old['id']==record['id']:

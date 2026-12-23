@@ -31,6 +31,10 @@ fn text(v: &Value) -> Value {
 }
 pub(super) fn machine(v: &Value) -> Result<Value> {
     let id = valid_id(v["id"].as_u64().unwrap_or_default())?;
+    let created = text(&v["created_at"]);
+    if !created.as_str().is_some_and(|s| !s.trim().is_empty()) {
+        return Err("Missing VPS creation time. Cannot verify identity.".into());
+    }
     let mut ips = Vec::new();
     for group in ["ipv4", "ipv6"] {
         for ip in v[group].as_array().into_iter().flatten().take(4) {
@@ -44,7 +48,7 @@ pub(super) fn machine(v: &Value) -> Result<Value> {
     }
     Ok(
         json!({"id":id,"hostname":text(&v["hostname"]),"plan":text(&v["plan"]),"state":text(&v["state"]),
-        "created":text(&v["created_at"]),"cpus":v["cpus"].as_u64().filter(|n|*n>0),"memoryMB":v["memory"].as_u64(),
+        "created":created,"cpus":v["cpus"].as_u64().filter(|n|*n>0),"memoryMB":v["memory"].as_u64(),
         "diskMB":v["disk"].as_u64(),"bandwidthMB":v["bandwidth"].as_u64(),"ips":ips,"firewall":v["firewall_group_id"].as_u64()}),
     )
 }
@@ -218,7 +222,12 @@ impl Broker {
             .await?;
         metrics(&v, now())
     }
-    pub(super) async fn inventory(&self, id: u64) -> Result<Value> {
+    pub(super) async fn inventory(&self, binding: &Value) -> Result<Value> {
+        let id = binding["id"].as_u64().ok_or("No VM selected")?;
+        let actual = self.details(id).await?;
+        if !super::samples::matches_vm(binding, &actual) {
+            return Err("VPS identity changed. Reconnect to continue.".into());
+        }
         let path = format!("v1/virtual-machines/{}", valid_id(id)?);
         let backups = self.get(&format!("{path}/backups")).await?;
         let snapshot = self.get(&format!("{path}/snapshot")).await?;
@@ -271,17 +280,37 @@ mod tests {
         let sample = broker.sample(42).await.unwrap();
         assert_eq!(sample["point"]["cpu_usage"]["avg"], 66.5);
         assert_eq!(sample["point"]["bandwidth"]["out"], 132);
-        let inventory = broker.inventory(42).await.unwrap();
+        let mut replaced = chosen.clone();
+        replaced["created"] = json!("different");
+        assert!(broker
+            .inventory(&replaced)
+            .await
+            .unwrap_err()
+            .contains("identity changed"));
+        let inventory = broker.inventory(chosen).await.unwrap();
         assert!(inventory["snapshot"].is_null());
         assert_eq!(inventory["backups"][0], "yesterday");
         assert!(!inventory.to_string().contains("secret"));
     }
+    #[test]
+    fn missing_identity_is_never_a_match() {
+        for missing in [Value::Null, json!(""), json!(" "), json!(false)] {
+            let vm = json!({"id":42, "created":missing, "created_at":missing});
+            assert!(machine(&vm).is_err());
+            assert!(!super::super::samples::matches_vm(&vm, &vm));
+        }
+    }
+
     #[tokio::test]
     async fn rate_limit_blocks_requests_across_operations() {
         let broker = Broker::default();
         broker.retry.store(now() + 60, Ordering::Relaxed);
         assert!(broker.machines().await.unwrap_err().contains("pause"));
-        assert!(broker.inventory(42).await.unwrap_err().contains("pause"));
+        assert!(broker
+            .inventory(&json!({"id":42}))
+            .await
+            .unwrap_err()
+            .contains("pause"));
     }
 }
 

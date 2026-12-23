@@ -55,7 +55,7 @@ try {
   const installed = (await (await page.request.get(url)).json()).plugins[0];
   assert.equal(installed.info.manifest.source, "hostinger");
   // Simulate only provider-backed actions. No API token or public network is used.
-  const vm = { id: 24, hostname: "demo.example.test", plan: "KVM 4", ips: ["192.0.2.42"], cpus: 4, memoryMB: 16384, diskMB: 200000, bandwidthMB: 8000000, state: "running" };
+  const vm = { id: 24, created: "2026-01-01T00:00:00Z", hostname: "demo.example.test", plan: "KVM 4", ips: ["192.0.2.42"], cpus: 4, memoryMB: 16384, diskMB: 200000, bandwidthMB: 8000000, state: "running" };
   let bound;
   let polls = 0;
   await page.route("**/api/plugins**", async route => {
@@ -91,7 +91,7 @@ try {
   });
   assert.ok(await button("Confirm VPS and enable").isDisabled());
   await button("List my VPS instances").click();
-  await page.getByRole("radio").check();
+  await page.getByRole("radio", { name: /Created 2026-01-01T00:00:00Z/ }).check();
   await button("Confirm VPS and enable").click();
   await page.getByText("Throttling observed").waitFor();
   await button("Read backups, snapshot and actions").click();

@@ -42,7 +42,7 @@ A damaged record stays in place and counts toward the eight slots. Stop the serv
 
 ## Hostinger VPS
 
-For the bundled pilot, skip local signing. Set the token path as below and select Hostinger VPS under Add monitor. Check the VM ID, creation identity, hostname and IP before approving. Tokens inherit account privileges. Use a separate account and minimum access where available. The integration is experimental until compared with live hPanel readings.
+For the bundled pilot, skip local signing. Set the token path as below and select Hostinger VPS under Add monitor. Check the VM ID, creation time, hostname and IP before approving. Pinghub requires both the VM ID and creation time to match before collecting readings or retrieving recovery inventory. If the VM was replaced, reconnect it after verifying the new details in hPanel. Tokens inherit account privileges. Use a separate account and minimum access where available. The integration is experimental until compared with live hPanel readings.
 
 ### Optional private signing from source
 

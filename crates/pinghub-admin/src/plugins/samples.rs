@@ -14,7 +14,10 @@ pub(super) fn fresh(r: &Revision) -> bool {
         .is_some_and(|t| t <= at && at - t <= limit)
 }
 pub(super) fn matches_vm(a: &Value, b: &Value) -> bool {
-    a["id"].as_u64().is_some_and(|id| id > 0) && a["id"] == b["id"] && a["created"] == b["created"]
+    a["id"].as_u64().is_some_and(|id| id > 0)
+        && a["id"] == b["id"]
+        && a["created"].as_str().is_some_and(|s| !s.trim().is_empty())
+        && a["created"] == b["created"]
 }
 
 fn window(r: &Revision, rows: impl IntoIterator<Item = Value>) -> Vec<Value> {

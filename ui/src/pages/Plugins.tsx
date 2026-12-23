@@ -12,7 +12,7 @@ type Info = {
   defaults: { intervalSeconds: number; retentionDays: number };
   panels: { label: string; unit: string }[];
 };
-type Machine = { id: number; hostname: string; plan: string; ips: string[]; cpus?: number; state: string;
+type Machine = { id: number; created: string; hostname: string; plan: string; ips: string[]; cpus?: number; state: string;
   memoryMB?: number; diskMB?: number; bandwidthMB?: number; firewall?: number };
 type Inventory = { backups: string[]; snapshot?: string; expires?: string; actions: { at: string; name: string; state: string }[] };
 type Entry = {
@@ -126,7 +126,7 @@ function Context({ latest }: { latest: NonNullable<Detail["latest"]> }) {
 }
 
 function machineName(m: Machine) {
-  return [m.hostname || "Unnamed VPS", "#" + m.id, m.plan, m.state, ...m.ips].filter(Boolean).join(" · ");
+  return [m.hostname || "Unnamed VPS", "#" + m.id, m.plan, m.state, ...m.ips, m.created && "Created " + m.created].filter(Boolean).join(" · ");
 }
 
 function Monitor({ detail: d, configured, busy, operate }: {
@@ -166,7 +166,7 @@ function Monitor({ detail: d, configured, busy, operate }: {
           {machines && (machines.length ? <fieldset><legend>Which VPS should Pinghub monitor?</legend>
             {machines.map(m => <label key={m.id}><input type="radio" name="vps" checked={vm?.id === m.id} onChange={() => setVM(m)} /> {machineName(m)}</label>)}
           </fieldset> : <p>No VPS instances returned.</p>)}
-          {vm && binding && binding.id !== vm.id && <p className="warn">Switching VPS clears the saved readings for the previous machine.</p>}
+          {vm && binding && (binding.id !== vm.id || binding.created !== vm.created) && <p className="warn">Switching VPS clears the saved readings for the previous machine.</p>}
         </>}
         <button className="btn" disabled={busy || (provider && !vm)} onClick={() => change("enable", { ...approve(info), machine: vm })}>
           {provider ? "Confirm VPS and enable" : "Approve and enable"}

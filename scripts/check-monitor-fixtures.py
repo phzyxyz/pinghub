@@ -38,7 +38,24 @@ with tempfile.TemporaryDirectory() as tmp:
     run('pack','queue','dev.phkey','two.phplug')
     assert (work/'one.phplug').read_bytes()==(work/'two.phplug').read_bytes()
     assert json.loads(run('diff','one.phplug','two.phplug'))=={}
-    run('compare','queue','one.phplug')
+    info = json.loads(run('compare','queue','one.phplug'))
+    # Private submissions must not grant themselves a reviewed badge.
+    import runpy
+    directory = Path(__file__).with_name("monitor-directory.py").resolve()
+    fields = runpy.run_path(str(directory))["identity"](info, (work/'one.phplug').stat().st_size)
+    template = json.loads(Path('plugins/directory/org.pinghub.system@0.1.0.json').read_text())
+    record = {**template, **fields, "artifact":"https://example.test/queue.phplug"}
+    def submit(change, expected):
+        (work/"record.json").write_text(json.dumps({**record, **change}))
+        result = subprocess.run([sys.executable,directory,tool,'--submission','record.json','one.phplug'],
+                                cwd=work, capture_output=True)
+        assert (result.returncode == 0) == expected, change
+    submit({}, True)
+    for change in [{"apiVersion":True}, {"sourceURL":"https://"+record["commit"]+".example.test/main"},
+                   {"sourceURL":record["sourceURL"]+"/../%2e%2e/main"},
+                   {"issues":"https://user@example.test/issues"},
+                   {"status":"reviewed","testedHosts":["unverified"]}]:
+        submit(change, False)
     for file,key,bad in [('manifest','apiVersion',2),('manifest','id','con.bad'),('manifest','permissions',['feed.read']),
                          ('manifest','minimumIntervalSeconds',29),('config.schema','intervalSeconds',10),
                          ('config.schema','retentionDays',8),('fixture','expected',[0])]:

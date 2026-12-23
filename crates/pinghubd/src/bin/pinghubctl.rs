@@ -147,10 +147,15 @@ fn interactive(base: &str, token: &str, action: &str, target: &str) -> Result<()
         body.as_object_mut().unwrap().remove("package");
         body.as_object_mut().unwrap().remove("builtin");
         body["ticket"] = ticket;
-        if action == "try" || confirmation("Enable scheduled monitoring?", "enable").is_err() {
+        let approval = if action == "try" {
+            Ok(())
+        } else {
+            confirmation("Enable scheduled monitoring?", "enable")
+        };
+        if action == "try" || approval.is_err() {
             body["action"] = json!("cancel");
             post(&body)?;
-            return Ok(());
+            return approval;
         }
         body["action"] = json!(if action == "update" {
             "update"
@@ -195,7 +200,7 @@ fn run() -> Result<()> {
         arg == "--help" || matches!(arg.as_str(), "migrate" | "plugins") && args.len() == 1
     }) {
         println!("{}\n", pinghub_trust::HELP);
-        println!("pinghubctl plugins list | browse | doctor | show ID | inspect FILE | review FILE | try FILE | add FILE | update FILE | enable ID | disable ID | rollback ID | remove ID | install FILE APPROVAL.json | apply ACTION.json");
+        println!("pinghubctl plugins list | browse | doctor | show ID | inspect FILE | review FILE | try FILE | add FILE | update FILE | enable ID | disable ID | disconnect ID | rollback ID | remove ID | install FILE APPROVAL.json | apply ACTION.json");
         println!("pinghubctl migrate list | preview PLAN.json | show ID | watch ID | start ID | cancel ID | rollback ID");
         println!(
             "For plugins and migration, set PINGHUB_ADMIN_PASSWORD and optionally PINGHUB_ADMIN_USER or PINGHUB_ADMIN_URL. For MFA, set PINGHUB_ADMIN_CODE to a fresh authenticator code."
