@@ -1,0 +1,33 @@
+{
+  "id": "org.pinghub.backup-status",
+  "version": "0.1.0",
+  "name": "Backup status",
+  "source": "feed",
+  "permissions": [
+    "feed.read",
+    "dashboard.panel"
+  ],
+  "apiVersion": 1,
+  "publisher": "qmlyO871UliegobtV/JAkTwiWT+XRXEN90ggU9DDnbs=",
+  "digest": "4bab00b13593bb83e3dacd395c433c6b82ab38101cf4763052711abd896623a4",
+  "bytes": 13307,
+  "fingerprint": "6ebb36edad1dcb3f4a20f03d4f2e99c7aa3b3848e36c64b7f83a86ae1f99aecc",
+  "purpose": "Check the last backup outcome, duration, bytes and age.",
+  "maintainer": "Phzyx",
+  "issues": "https://github.com/phzyxyz/pinghub/issues",
+  "security": "https://github.com/phzyxyz/pinghub/security/policy",
+  "license": "Apache-2.0",
+  "sourceURL": "https://github.com/phzyxyz/pinghub/tree/00f55d8f1359b238b5f8a4fe272fb621aa697b5f/plugins/backup",
+  "commit": "00f55d8f1359b238b5f8a4fe272fb621aa697b5f",
+  "artifact": "builtin:4bab00b13593bb83e3dacd395c433c6b82ab38101cf4763052711abd896623a4",
+  "testedHosts": [],
+  "platforms": [
+    "Linux",
+    "macOS",
+    "Windows"
+  ],
+  "requires": "External backup writer",
+  "reviewDate": "2026-12-23",
+  "changes": "Initial offline pilot",
+  "status": "experimental"
+}

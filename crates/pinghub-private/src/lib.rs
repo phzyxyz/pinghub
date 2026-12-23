@@ -174,3 +174,75 @@ mod tests {
         }
     }
 }
+
+/// Read-only external inputs. Validate the handle used for the read, including
+/// its timestamp. Do not chmod externally managed files or follow leaf links.
+pub fn bounded_input(
+    path: &Path,
+    limit: usize,
+    secret: bool,
+    feed: bool,
+) -> io::Result<(Vec<u8>, fs::Metadata)> {
+    let bad = || io::Error::other("Unsafe input file");
+    if !path.is_absolute() {
+        return Err(bad());
+    }
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        opts.custom_flags(0x0020_0000);
+    }
+    let parent = fs::symlink_metadata(path.parent().ok_or_else(bad)?)?;
+    if !parent.is_dir() {
+        return Err(bad());
+    }
+    let file = opts.open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.len() > limit as u64 {
+        return Err(bad());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        // SAFETY: geteuid takes no arguments and has no preconditions.
+        let uid = unsafe { libc::geteuid() };
+        if meta.mode() & (if secret { 0o027 } else { 0o022 }) != 0
+            || parent.mode() & 0o022 != 0
+            || (!feed
+                && [meta.uid(), parent.uid()]
+                    .iter()
+                    .any(|v| *v != 0 && *v != uid))
+            || (feed && meta.uid() != uid && meta.uid() != 0 && meta.uid() != parent.uid())
+        {
+            return Err(bad());
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        let _ = (secret, feed);
+        if (meta.file_attributes() | parent.file_attributes()) & 0x400 != 0 {
+            return Err(bad());
+        }
+    }
+    let mut bytes = Vec::new();
+    file.take(limit as u64 + 1).read_to_end(&mut bytes)?;
+    if bytes.len() > limit || bytes.len() as u64 != meta.len() {
+        return Err(bad());
+    }
+    Ok((bytes, meta))
+}
+
+#[cfg(unix)]
+pub fn owned(meta: &fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    // SAFETY: geteuid takes no arguments and has no preconditions.
+    meta.uid() == unsafe { libc::geteuid() }
+}

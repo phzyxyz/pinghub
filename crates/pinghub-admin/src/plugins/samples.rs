@@ -1,4 +1,4 @@
-use super::{limited_file, now, runner, Admin, Result, Revision};
+use super::{input, now, runner, Admin, Result, Revision};
 use serde_json::{json, Value};
 use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
 
@@ -101,7 +101,7 @@ pub(super) async fn collect(s: &Arc<Admin>, r: &mut Revision, enrolling: bool) -
             let dir = std::env::var_os("PINGHUB_PLUGIN_FEEDS")
                 .ok_or("Set PINGHUB_PLUGIN_FEEDS on the server")?;
             let path = PathBuf::from(dir).join(format!("{}.json", r.id()));
-            let meta = tokio::fs::symlink_metadata(&path)
+            let (bytes, meta) = input(&path, 65536, false, true)
                 .await
                 .map_err(|_| "Feed unavailable")?;
             if !meta.is_file() {
@@ -117,12 +117,14 @@ pub(super) async fn collect(s: &Arc<Admin>, r: &mut Revision, enrolling: bool) -
                 return Err("Feed timestamp is in the future".into());
             }
             latest["timestamp"] = json!(modified.min(now()));
-            serde_json::from_slice(&limited_file(&path, 65536).await?)
-                .map_err(|_| "Invalid feed JSON")?
+            if now().saturating_sub(modified) > r.interval * 2 + 10 {
+                return Err("Feed is stale. Check the writer.".into());
+            }
+            serde_json::from_slice(&bytes).map_err(|_| "Invalid feed JSON")?
         }
         _ => return Err("Unsupported source".into()),
     };
-    let mut info = runner::invoke(&r.package, data).await?;
+    let mut info = runner::evaluate(r, data).await?;
     let values = info["values"].take();
     info["values"] = r.info["values"].clone();
     if info != r.info {
@@ -136,6 +138,7 @@ pub(super) async fn collect(s: &Arc<Admin>, r: &mut Revision, enrolling: bool) -
         point.extend(values.as_array().ok_or("Invalid output")?.iter().cloned());
         rows.push(Value::Array(point));
     }
+    latest["collectedAt"] = json!(now());
     latest["values"] = values;
     // Keep one prior local sample for impact comparison, never a nested history.
     if r.latest["local"].is_object() && r.latest["timestamp"] != latest["timestamp"] {

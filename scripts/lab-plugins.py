@@ -28,7 +28,9 @@ class PluginTest(unittest.TestCase):
         self.pub = self.tool("keygen", self.key)
         self.keys.write_text(self.pub)
         self.tool("new", "example")
-        env = patch.dict(os.environ, PINGHUB_PLUGIN_KEYS=str(self.keys),
+        self.policy=self.path / "policy.json"
+        self.policy.write_text('{}')
+        env = patch.dict(os.environ, PINGHUB_PLUGIN_POLICY=str(self.policy), PINGHUB_PLUGIN_KEYS=str(self.keys),
                          PINGHUB_PLUGIN_FEEDS=str(self.path),
                          PINGHUB_HOSTINGER_TOKEN_FILE=str(self.path / "absent"))
         env.start()
@@ -58,6 +60,114 @@ class PluginTest(unittest.TestCase):
         status, result, _ = self.f.request(path, data)
         self.assertEqual(status, expected, str(result)[:300])
         return result
+
+    def test_offline_trial_and_revocation(self):
+        self.keys.unlink()
+        catalog = self.ctl("browse")
+        self.assertEqual(len(catalog), 3)
+        self.assertFalse(self.ctl("doctor")["localKeys"])
+        item = catalog[0]
+        identity = item["manifest"]["id"]
+        self.assertEqual(identity, "org.pinghub.system")
+        review = self.call({"builtin":identity}, path="plugins/inspect")
+        self.assertTrue(review["review"]["bundled"])
+        approve = dict(id=identity,generation=0,digest=item["digest"],grants=item["manifest"]["permissions"])
+        trial = self.call(dict(approve, builtin=identity,action="try"))
+        self.assertEqual(self.call(None)["plugins"],[])
+        self.assertTrue(trial["latest"]["collectedAt"])
+        activate = dict(approve, action="activate",ticket=trial["ticket"])
+        self.call(dict(activate,ticket="bad"),400)
+        self.call(dict(activate,grants=[]),400)
+        self.assertTrue(self.call(activate)["enabled"])
+        self.call(activate,400)
+        self.assertTrue(self.call(None,path="plugins/tools/doctor")["handoffBlocked"])
+        self.call(dict(approve,generation=1,action="disable"))
+        for rule in ({"disableBuiltins":True},{"revokedDigests":[item["digest"]]},
+                     {"revokedPublishers":[item["publisher"]]}):
+            self.policy.write_text(json.dumps(rule))
+            view=self.call({"builtin":identity},path="plugins/inspect")
+            self.assertFalse(view["review"]["trusted"])
+            self.call(dict(approve,generation=2,action="enable"),400)
+        self.assertEqual(self.f.proxied(),(200,b"ok"))
+
+    def test_review_is_separate_from_authority(self):
+        pkg=self.bundle("example","first")
+        self.policy.write_text('{"scopes":[]}')
+        result=self.call({"package":pkg["package"]},path="plugins/inspect")
+        self.assertTrue(result["review"]["signatureValid"])
+        self.assertFalse(result["review"]["trusted"])
+        self.call(pkg,400)
+        self.policy.write_text(json.dumps({"scopes":[dict(publisher=self.pub.strip(),ids=[pkg["id"]],
+                                                        grants=pkg["grants"],sources=["system"])]}))
+        trial=self.call(dict(pkg,action="try"))
+        final=dict(pkg,action="activate",ticket=trial["ticket"])
+        self.policy.write_text('{"scopes":[]}')
+        self.call(final,400)
+        self.assertEqual(self.call(None)["plugins"],[])
+        self.policy.write_text('{}')
+        self.call(final,400)
+        self.call(pkg)
+
+    def test_live_update_preserves_settings_and_rollback(self):
+        first=self.bundle("example","first")
+        self.call(first)
+        self.call(dict(first,generation=1,action="configure",interval=90,retention=3,alerts=True))
+        self.call(dict(first,generation=2,action="enable"))
+        path=self.path/"example/manifest.json"
+        path.write_text(json.dumps({**json.loads(path.read_text()),"version":"0.2.0"}))
+        second=dict(self.bundle("example","second"),generation=3,action="try")
+        self.call(dict(second,grants=[]),400)
+        trial=self.call(second)
+        self.assertEqual(self.call(None)["plugins"][0]["info"]["digest"],first["digest"])
+        self.call(dict(second,ticket=trial["ticket"],action="cancel"))
+        self.call(dict(second,ticket=trial["ticket"],action="update"),400)
+        trial=self.call(second)
+        update=dict(second,action="update",ticket=trial["ticket"])
+        updated=self.call(update)
+        self.assertEqual((updated["interval"],updated["retention"],updated["alerts"]),(90,3,True))
+        self.assertTrue(updated["enabled"])
+        self.call(update,400)
+        rollback=dict(first,generation=4,action="rollback")
+        self.policy.write_text(json.dumps({"revokedDigests":[first["digest"]]}))
+        self.call(rollback,400)
+        self.policy.write_text("{}")
+        self.assertTrue(self.call(rollback)["enabled"])
+        self.assertEqual(self.call(None)["plugins"][0]["info"]["digest"],first["digest"])
+
+    def test_damage_isolation_and_feed_freshness(self):
+        first=self.bundle("example","first")
+        self.call(first)
+        self.f.stop()
+        state=next(self.f.path.rglob('local.example.json'))
+        damage=state.with_name("local.broken.json")
+        damage.write_text("{")
+        self.f.start(self.test.log)
+        listing=self.call(None)
+        self.assertEqual(listing['damaged'],['local.broken'])
+        self.assertEqual(listing['plugins'][0]['info']['digest'],first['digest'])
+        self.assertEqual(damage.read_text(),"{")
+        self.tool("new","queue","--source","feed")
+        q=dict(self.bundle('queue','queue'),action='try')
+        feed=self.path/'local.queue.json'
+        feed.write_text('{"queued":0}')
+        os.utime(feed,(1,1))
+        self.call(q,400)
+        feed.write_text('{"queued":false}')
+        self.call(q,400)
+        feed.write_text('{"queued":0}')
+        if os.name!='nt':
+            link=feed.with_suffix(".bak")
+            feed.rename(link)
+            feed.symlink_to(link)
+            self.call(q,400)
+            feed.unlink()
+            link.rename(feed)
+        trial=self.call(q)
+        self.assertEqual(trial["latest"]["values"],[0,None,None,None])
+        self.f.stop()
+        self.f.start(self.test.log)
+        self.call(dict(q,action="activate",ticket=trial["ticket"]),400)
+        self.assertEqual(self.f.proxied(),(200,b"ok"))
 
     def test_lifecycle(self):
         f = self.f

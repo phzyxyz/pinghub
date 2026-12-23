@@ -16,28 +16,186 @@ fn package(path: &str) -> Result<String> {
     use base64::Engine;
     use std::io::Read;
     let mut bytes = Vec::new();
-    std::fs::File::open(path)?.take(524_289).read_to_end(&mut bytes)?;
+    std::fs::File::open(path)?
+        .take(524_289)
+        .read_to_end(&mut bytes)?;
     if bytes.len() > 524_288 {
         bail!("Plugin exceeds 512 KiB.");
     }
     Ok(base64::engine::general_purpose::STANDARD.encode(bytes))
 }
 
+fn package_input(source: &str) -> Result<Value> {
+    Ok(if let Some(id) = source.strip_prefix("builtin:") {
+        json!({"builtin":id})
+    } else {
+        json!({"package":package(source)?})
+    })
+}
+fn confirmation(prompt: &str, word: &str) -> Result<()> {
+    use std::io::IsTerminal;
+    if !std::io::stdin().is_terminal() {
+        bail!("Use an explicit approval file in automation.")
+    }
+    eprintln!("{prompt} Type {word} to continue.");
+    let mut answer = String::new();
+    std::io::stdin().read_line(&mut answer)?;
+    if answer.trim() != word {
+        bail!("Cancelled.")
+    }
+    Ok(())
+}
+fn interactive(base: &str, token: &str, action: &str, target: &str) -> Result<()> {
+    let get = |path: &str| call(base, "GET", path, None, Some(token)).map(|r| r.1);
+    let post =
+        |body: &Value| call(base, "POST", "/api/plugins", Some(body), Some(token)).map(|r| r.1);
+    let file = matches!(action, "try" | "update" | "add");
+    let mut body = if file {
+        package_input(target)?
+    } else {
+        json!({})
+    };
+    let index = get("/api/plugins")?;
+    let info = if file {
+        call(
+            base,
+            "POST",
+            "/api/plugins/inspect",
+            Some(&body),
+            Some(token),
+        )?
+        .1
+    } else {
+        Value::Null
+    };
+    let id = if file {
+        info["manifest"]["id"]
+            .as_str()
+            .context("Missing package ID")?
+    } else {
+        target
+    };
+    let old = index["plugins"]
+        .as_array()
+        .context("Missing plugin list")?
+        .iter()
+        .find(|p| p["info"]["manifest"]["id"] == id);
+    if old.is_none() && !matches!(action, "try" | "add") {
+        bail!("No such monitor")
+    }
+    if old.is_some() && action == "add" {
+        bail!("Already installed. Use update.")
+    }
+    let current = old.unwrap_or(&Value::Null);
+    let selected = if file {
+        &info
+    } else if action == "rollback" {
+        &current["previous"]
+    } else {
+        &current["info"]
+    };
+    if selected.is_null() {
+        bail!("No revision to review")
+    }
+    if file && selected["review"]["trusted"] != true {
+        bail!("Cannot approve. {}", selected["review"]["reason"])
+    }
+    if action == "update" {
+        eprintln!(
+            "Installed settings and grant set\n{}",
+            serde_json::to_string_pretty(current)?
+        );
+    }
+    eprintln!(
+        "Requested revision\n{}",
+        serde_json::to_string_pretty(selected)?
+    );
+    body["id"] = json!(id);
+    body["generation"] = json!(current["generation"].as_u64().unwrap_or(0));
+    body["digest"] = selected["digest"].clone();
+    body["grants"] = selected["manifest"]["permissions"].clone();
+    if selected["manifest"]["source"] == "hostinger"
+        && (file || action == "enable" || action == "rollback" && current["enabled"] == true)
+    {
+        confirmation(
+            "Read the VPS list with the configured Hostinger token?",
+            "list",
+        )?;
+        body["action"] = json!("machines");
+        let choices = post(&body)?;
+        eprintln!(
+            "{}\nEnter the VM ID to confirm.",
+            serde_json::to_string_pretty(&choices)?
+        );
+        let mut line = String::new();
+        std::io::stdin().read_line(&mut line)?;
+        let id = line.trim().parse::<u64>()?;
+        body["machine"] = choices
+            .as_array()
+            .context("No machines")?
+            .iter()
+            .find(|m| m["id"] == id)
+            .context("Unknown VM")?
+            .clone();
+    }
+    if file || action == "enable" {
+        confirmation("Allow one read with these permissions?", "read")?;
+        body["action"] = json!("try");
+        let mut sample = post(&body)?;
+        let ticket = sample["ticket"].take();
+        eprintln!("{}", serde_json::to_string_pretty(&sample)?);
+        body.as_object_mut().unwrap().remove("package");
+        body.as_object_mut().unwrap().remove("builtin");
+        body["ticket"] = ticket;
+        if action == "try" || confirmation("Enable scheduled monitoring?", "enable").is_err() {
+            body["action"] = json!("cancel");
+            post(&body)?;
+            return Ok(());
+        }
+        body["action"] = json!(if action == "update" {
+            "update"
+        } else {
+            "activate"
+        });
+    } else {
+        confirmation(
+            if action == "remove" {
+                "Delete both revisions and history?"
+            } else {
+                "Apply the reviewed action?"
+            },
+            action,
+        )?;
+        body["action"] = json!(if action == "remove" {
+            "uninstall"
+        } else {
+            action
+        });
+    }
+    println!("{}", serde_json::to_string_pretty(&post(&body)?)?);
+    Ok(())
+}
 fn run() -> Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     if matches!(args.first().map(String::as_str), Some("trust" | "untrust")) {
         return pinghub_trust::run(&args);
     }
-    if args.first().is_some_and(|arg| arg == "--version" || arg == "-V") {
-        println!("pinghubctl {} ({})", env!("CARGO_PKG_VERSION"), option_env!("PINGHUB_BUILD_ID").unwrap_or("local"));
-        return Ok(());
-    }
     if args
         .first()
-        .is_none_or(|arg| arg == "--help" || matches!(arg.as_str(), "migrate" | "plugins") && args.len() == 1)
+        .is_some_and(|arg| arg == "--version" || arg == "-V")
     {
+        println!(
+            "pinghubctl {} ({})",
+            env!("CARGO_PKG_VERSION"),
+            option_env!("PINGHUB_BUILD_ID").unwrap_or("local")
+        );
+        return Ok(());
+    }
+    if args.first().is_none_or(|arg| {
+        arg == "--help" || matches!(arg.as_str(), "migrate" | "plugins") && args.len() == 1
+    }) {
         println!("{}\n", pinghub_trust::HELP);
-        println!("pinghubctl plugins list | show ID | inspect FILE | install FILE APPROVAL.json | apply ACTION.json");
+        println!("pinghubctl plugins list | browse | doctor | show ID | inspect FILE | review FILE | try FILE | add FILE | update FILE | enable ID | disable ID | rollback ID | remove ID | install FILE APPROVAL.json | apply ACTION.json");
         println!("pinghubctl migrate list | preview PLAN.json | show ID | watch ID | start ID | cancel ID | rollback ID");
         println!(
             "For plugins and migration, set PINGHUB_ADMIN_PASSWORD and optionally PINGHUB_ADMIN_USER or PINGHUB_ADMIN_URL. For MFA, set PINGHUB_ADMIN_CODE to a fresh authenticator code."
@@ -45,21 +203,63 @@ fn run() -> Result<()> {
         return Ok(());
     }
     let (method, path, body, watch) = match args.as_slice() {
+        [root, action] if root == "plugins" && matches!(action.as_str(), "doctor" | "browse") => (
+            "GET",
+            format!(
+                "/api/plugins/tools/{}",
+                if action == "browse" {
+                    "catalog"
+                } else {
+                    "doctor"
+                }
+            ),
+            None,
+            false,
+        ),
+        [root, action, _]
+            if root == "plugins"
+                && matches!(
+                    action.as_str(),
+                    "try"
+                        | "add"
+                        | "update"
+                        | "enable"
+                        | "disable"
+                        | "rollback"
+                        | "remove"
+                        | "disconnect"
+                ) =>
+        {
+            ("INTERACTIVE", String::new(), None, false)
+        }
         [root, action] if root == "plugins" && action == "list" => {
             ("GET", "/api/plugins".to_string(), None, false)
         }
         [root, action, id] if root == "plugins" && action == "show" => {
-            if !id.starts_with(|c: char| c.is_ascii_lowercase()) || !id.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'.')) {
+            if !id.starts_with(|c: char| c.is_ascii_lowercase())
+                || !id
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'.'))
+            {
                 bail!("Invalid plugin ID.");
             }
             ("GET", format!("/api/plugins/{id}"), None, false)
         }
-        [root, action, file] if root == "plugins" && action == "inspect" => {
-            ("POST", "/api/plugins/inspect".into(), Some(json!({"package": package(file)?})), false)
+        [root, action, file]
+            if root == "plugins" && matches!(action.as_str(), "inspect" | "review") =>
+        {
+            (
+                "POST",
+                "/api/plugins/inspect".into(),
+                Some(package_input(file)?),
+                false,
+            )
         }
         [root, action, file, approval] if root == "plugins" && action == "install" => {
             let mut plan: Value = serde_json::from_slice(&std::fs::read(approval)?)?;
-            if !plan.is_object() { bail!("Expected an approval object."); }
+            if !plan.is_object() {
+                bail!("Expected an approval object.");
+            }
             plan["action"] = json!("install");
             plan["package"] = json!(package(file)?);
             ("POST", "/api/plugins".into(), Some(plan), false)
@@ -124,7 +324,9 @@ fn run() -> Result<()> {
         base,
         "POST",
         "/api/login",
-        Some(&json!({"user": user, "password": password, "code": std::env::var("PINGHUB_ADMIN_CODE").unwrap_or_default()})),
+        Some(
+            &json!({"user": user, "password": password, "code": std::env::var("PINGHUB_ADMIN_CODE").unwrap_or_default()}),
+        ),
         None,
     )?;
     let token = login
@@ -144,6 +346,9 @@ fn run() -> Result<()> {
                 .then_some(cookie)
         })
         .ok_or_else(|| anyhow!("Login response is missing a session cookie."))?;
+    if method == "INTERACTIVE" {
+        return interactive(base, token, &args[1], &args[2]);
+    }
     if !watch {
         let (_, response) = call(base, method, &path, body.as_ref(), Some(token))?;
         println!("{}", serde_json::to_string_pretty(&response)?);

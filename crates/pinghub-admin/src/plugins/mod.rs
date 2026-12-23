@@ -1,7 +1,9 @@
 //! Optional control-plane monitors. Proxy workers never call a plugin.
 mod hostinger;
+mod policy;
 mod runner;
 mod samples;
+mod stage;
 
 use crate::{msg, Admin};
 use axum::{
@@ -19,10 +21,7 @@ use std::{
     sync::Arc,
     time::Duration,
 };
-use tokio::{
-    io::AsyncReadExt,
-    sync::{Mutex, Notify, RwLock, Semaphore},
-};
+use tokio::sync::{Mutex, Notify, RwLock, Semaphore};
 
 type Result<T> = std::result::Result<T, String>;
 const MAX_PLUGINS: usize = 8;
@@ -42,35 +41,27 @@ pub(crate) fn routes(router: Router<Arc<Admin>>) -> Router<Arc<Admin>> {
             "/api/plugins/inspect",
             post(inspect).layer(DefaultBodyLimit::max(740_000)),
         )
+        .route(
+            "/api/plugins/tools/catalog",
+            get(|| async { Json(policy::catalog()) }),
+        )
+        .route("/api/plugins/tools/doctor", get(doctor))
         .route("/api/plugins/{id}", get(detail))
 }
 pub(super) async fn limited_file(path: &Path, limit: usize) -> Result<Vec<u8>> {
-    let mut buf = Vec::new();
-    if !path.is_absolute()
-        || !tokio::fs::metadata(path)
-            .await
-            .is_ok_and(|m| m.is_file() && m.len() <= limit as u64)
-    {
-        return Err("Expected an absolute path to a bounded regular file".into());
-    }
-    let f = tokio::fs::File::open(path)
+    Ok(input(path, limit, false, false).await?.0)
+}
+async fn input(
+    path: &Path,
+    limit: usize,
+    secret: bool,
+    feed: bool,
+) -> Result<(Vec<u8>, std::fs::Metadata)> {
+    let file = path.to_owned();
+    tokio::task::spawn_blocking(move || pinghub_private::bounded_input(&file, limit, secret, feed))
         .await
-        .map_err(|_| "File unavailable")?;
-    if !f
-        .metadata()
-        .await
-        .is_ok_and(|m| m.is_file() && m.len() <= limit as u64)
-    {
-        return Err("Invalid file or size".into());
-    }
-    f.take(limit as u64 + 1)
-        .read_to_end(&mut buf)
-        .await
-        .map_err(|_| "Cannot read file")?;
-    if buf.len() > limit {
-        return Err("File too large".into());
-    }
-    Ok(buf)
+        .map_err(|_| "Read interrupted")?
+        .map_err(|_| "Check input file, ownership, permissions and size".into())
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -133,6 +124,8 @@ impl Entry {
             "previous":self.previous.as_ref().map(|r|&r.info),"enabled":self.enabled,"generation":self.generation,
             "next":self.due,"error":self.error,"failures":self.errors,"summary":self.summary()});
         if details {
+            v["effectiveSeconds"] = json!((a.retention * 86400).min(a.interval * 2016));
+            v["pointLimitReached"] = json!(a.history.len() >= 2016);
             v["latest"] = a.latest.clone();
             v["history"] = json!(a.history);
             v["audit"] = json!(self.audit);
@@ -192,7 +185,10 @@ pub(super) struct Manager {
     root: PathBuf,
     entries: RwLock<Entries>,
     pub(super) change: Mutex<()>,
-    schedule: Notify,
+    schedule: [Notify; 2],
+    damaged: Vec<String>,
+    pending: std::sync::Mutex<BTreeMap<String, Arc<Notify>>>,
+    staged: Mutex<Option<stage::Review>>,
     broker: hostinger::Broker,
     failure: Option<String>,
     slots: Semaphore,
@@ -208,11 +204,38 @@ fn valid_id(id: &str) -> bool {
                     .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
         })
 }
-fn open(root: &Path) -> Result<Entries> {
+fn check_root(root: &Path) -> Result<()> {
+    let meta = root
+        .symlink_metadata()
+        .map_err(|_| "Cannot inspect monitor directory")?;
+    if !meta.is_dir() {
+        return Err("Unsafe plugin directory".into());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.mode() & 0o022 != 0 || !pinghub_private::owned(&meta) {
+            return Err("Check plugin directory ownership and write permissions".into());
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if meta.file_attributes() & 0x400 != 0 {
+            return Err("Plugin storage cannot be a reparse point".into());
+        }
+    }
+    Ok(())
+}
+fn open(root: &Path) -> Result<(Entries, Vec<String>)> {
+    let mut damaged = vec![];
+    if root.symlink_metadata().is_ok() {
+        check_root(root)?
+    }
     let mut map = Entries::new();
     let files = match std::fs::read_dir(root) {
         Ok(files) => files,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(map),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((map, damaged)),
         Err(_) => return Err("Cannot read plugin storage".into()),
     };
     for file in files {
@@ -220,60 +243,99 @@ fn open(root: &Path) -> Result<Entries> {
         if path.extension().and_then(|s| s.to_str()) != Some("json") {
             continue;
         }
-        let id = path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .ok_or("Invalid plugin entry name")?;
-        if !valid_id(id)
-            || map.len() >= MAX_PLUGINS
-            || !path
-                .symlink_metadata()
-                .is_ok_and(|m| m.is_file() && m.len() <= MAX_STATE as u64)
-        {
-            return Err("Invalid plugin storage entry".into());
+        let id = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+        if map.len() + damaged.len() >= MAX_PLUGINS {
+            return Err("Too many monitor files. Inspect plugin storage.".into());
         }
-        let text = pinghub_private::read_private(&path)
-            .map_err(|_| "Cannot read saved plugin")?
-            .ok_or("Missing saved plugin")?;
-        let mut entry: Entry = serde_json::from_str(&text).map_err(|_| {
-            "Damaged plugin state. Repair the saved file before enabling collection."
-        })?;
-        if entry.active.id() != id
-            || !(30..=86400).contains(&entry.active.interval)
-            || !(1..=7).contains(&entry.active.retention)
-        {
-            return Err("Invalid saved plugin settings".into());
+        let load = || -> Result<Entry> {
+            if !valid_id(id)
+                || !path
+                    .symlink_metadata()
+                    .is_ok_and(|m| m.is_file() && m.len() <= MAX_STATE as u64)
+            {
+                return Err("Invalid plugin storage entry".into());
+            }
+            let text = pinghub_private::read_private(&path)
+                .map_err(|_| "Cannot read saved plugin")?
+                .ok_or("Missing saved plugin")?;
+            let mut entry: Entry = serde_json::from_str(&text).map_err(|_| {
+                "Damaged plugin state. Repair the saved file before enabling collection."
+            })?;
+            if entry.active.id() != id
+                || !(30..=86400).contains(&entry.active.interval)
+                || !(1..=7).contains(&entry.active.retention)
+            {
+                return Err("Invalid saved plugin settings".into());
+            }
+            if entry.generation >= 9_007_199_254_740_991
+                || entry.previous.as_ref().is_some_and(|r| {
+                    r.id() != id
+                        || !(1..=7).contains(&r.retention)
+                        || !(30..=86400).contains(&r.interval)
+                })
+            {
+                return Err("Invalid saved plugin revision".into());
+            }
+            samples::trim(&mut entry.active);
+            if let Some(old) = entry.previous.as_mut() {
+                samples::trim(old)
+            }
+            if entry.audit.len() > 32
+                || entry.errors > 8
+                || entry.due > now() + 172800
+                || entry.generation == 0
+                || entry
+                    .previous
+                    .iter()
+                    .chain(std::iter::once(&entry.active))
+                    .any(|r| {
+                        !r.latest.is_null() && !r.latest["values"].is_array()
+                            || !r.info["panels"].is_array()
+                            || !r.info["manifest"]["permissions"].is_array()
+                            || !r.info["publisher"].is_string()
+                            || r.digest().len() != 64
+                            || !data_encoding::BASE64
+                                .decode(r.package.as_bytes())
+                                .is_ok_and(|bytes| {
+                                    use sha2::{Digest, Sha256};
+                                    bytes.len() <= 524288
+                                        && format!("{:x}", Sha256::digest(bytes)) == r.digest()
+                                })
+                    })
+            {
+                return Err("Invalid saved monitor".into());
+            }
+            Ok(entry)
+        };
+        match load() {
+            Ok(e) => {
+                map.insert(id.to_string(), Arc::new(e));
+            }
+            Err(_) => damaged.push(if valid_id(id) {
+                id.to_string()
+            } else {
+                "(invalid filename)".into()
+            }),
         }
-        if entry.generation >= 9_007_199_254_740_991
-            || entry.previous.as_ref().is_some_and(|r| {
-                r.id() != id
-                    || !(1..=7).contains(&r.retention)
-                    || !(30..=86400).contains(&r.interval)
-            })
-        {
-            return Err("Invalid saved plugin revision".into());
-        }
-        samples::trim(&mut entry.active);
-        if let Some(old) = entry.previous.as_mut() {
-            samples::trim(old)
-        }
-        map.insert(id.to_string(), Arc::new(entry));
     }
-    Ok(map)
+    Ok((map, damaged))
 }
 
 impl Manager {
     pub(super) fn new(path: &Path) -> Self {
         let root = path.join("plugins");
-        let (entries, failure) = match open(&root) {
+        let ((entries, damaged), failure) = match open(&root) {
             Ok(m) => (m, None),
-            Err(e) => (Entries::new(), Some(e)),
+            Err(e) => ((Entries::new(), vec![]), Some(e)),
         };
         Self {
             root,
             entries: RwLock::new(entries),
             change: Mutex::new(()),
-            schedule: Notify::new(),
+            schedule: [Notify::new(), Notify::new()],
+            damaged,
+            pending: Default::default(),
+            staged: Default::default(),
             broker: Default::default(),
             failure,
             slots: Semaphore::new(2),
@@ -281,6 +343,8 @@ impl Manager {
     }
     pub(super) fn busy(&self) -> bool {
         self.failure.is_some()
+            || !self.damaged.is_empty()
+            || !self.pending.lock().unwrap().is_empty()
             || self
                 .entries
                 .try_read()
@@ -312,6 +376,7 @@ impl Manager {
                 return Err("Plugin state exceeds storage budget".into());
             }
             std::fs::create_dir_all(&path).map_err(|_| "Cannot create plugin directory")?;
+            check_root(&path)?;
             pinghub_private::write_atomic(&path.join(format!("{}.json", copy.active.id())), &bytes)
                 .map_err(|_| "Cannot persist plugin state. Prior revision retained.")?;
             Ok(())
@@ -319,8 +384,13 @@ impl Manager {
         .await
         .map_err(|_| "Plugin storage interrupted")??;
         self.entries.write().await.insert(id, item);
-        self.schedule.notify_one();
+        self.wake();
         Ok(())
+    }
+    fn wake(&self) {
+        for n in &self.schedule {
+            n.notify_one()
+        }
     }
     async fn lookup(&self, id: &str) -> Result<Arc<Entry>> {
         self.entries
@@ -344,11 +414,14 @@ struct Action {
     alerts: Option<bool>,
     machine: Option<Value>,
     grants: Option<Vec<String>>,
+    builtin: Option<String>,
+    ticket: Option<String>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Upload {
-    package: String,
+    package: Option<String>,
+    builtin: Option<String>,
 }
 
 fn response(res: Result<Value>) -> Response {
@@ -361,13 +434,42 @@ async fn inspect(State(s): State<Arc<Admin>>, Json(upload): Json<Upload>) -> Res
     let Ok(_slot) = s.plugins.slots.try_acquire() else {
         return response(Err("Plugin worker busy".into()));
     };
-    response(runner::invoke(&upload.package, Value::Null).await)
+    response(match source(upload.package, upload.builtin) {
+        Ok(package) => policy::inspect(&package).await,
+        Err(e) => Err(e),
+    })
+}
+fn source(package: Option<String>, builtin: Option<String>) -> Result<String> {
+    match (package, builtin) {
+        (Some(p), None) => Ok(p),
+        (None, Some(id)) => policy::bundled(&id),
+        _ => Err("Select one package".into()),
+    }
+}
+async fn doctor(State(s): State<Arc<Admin>>) -> Response {
+    let m = &s.plugins;
+    let Ok(_slot) = m.slots.try_acquire() else {
+        return response(Err("Plugin worker busy".into()));
+    };
+    let mut v = policy::doctor().await;
+    v["handoffBlocked"] = json!(m.busy());
+    v["damaged"] = json!(m.damaged);
+    v["storageError"] = json!(m.failure);
+    v["enabled"] = json!(m
+        .entries
+        .read()
+        .await
+        .values()
+        .filter(|e| e.enabled)
+        .map(|e| e.active.id())
+        .collect::<Vec<_>>());
+    response(Ok(v))
 }
 async fn index(State(s): State<Arc<Admin>>) -> Json<Value> {
     let m = &s.plugins;
     let entries = m.entries.read().await;
     Json(
-        json!({"plugins":entries.values().map(|p|p.status(false)).collect::<Vec<_>>(),"error":m.failure,
+        json!({"plugins":entries.values().map(|p|p.status(false)).collect::<Vec<_>>(),"error":m.failure,"damaged":m.damaged,
         "trustConfigured":std::env::var_os("PINGHUB_PLUGIN_KEYS").is_some(),
         "tokenConfigured":std::env::var_os("PINGHUB_HOSTINGER_TOKEN_FILE").is_some()}),
     )
@@ -407,7 +509,8 @@ async fn change(State(s): State<Arc<Admin>>, Json(body): Json<Action>) -> Respon
 }
 
 async fn verify(r: &Revision) -> Result<()> {
-    let info = runner::invoke(&r.package, Value::Null).await?;
+    let info = runner::inspect(&r.package).await?;
+    policy::check(r).await?;
     if r.interval
         < info["manifest"]["minimumIntervalSeconds"]
             .as_u64()
@@ -430,194 +533,273 @@ fn approve(body: &Action, r: &Revision) -> Result<()> {
 }
 async fn perform(s: &Arc<Admin>, mut b: Action) -> Result<Value> {
     let m = &s.plugins;
-    let _change = m
+    let gate = m
         .change
         .try_lock()
-        .map_err(|_| "Another plugin operation is in progress")?;
+        .map_err(|_| "Another monitor change is committing")?;
     if let Some(e) = &m.failure {
         return Err(e.clone());
     }
     if !valid_id(&b.id) {
         return Err("Invalid package ID".into());
     }
+    if m.damaged.contains(&b.id) {
+        return Err("Repair damaged state before changing this monitor".into());
+    }
+    let control = matches!(b.action.as_str(), "disable" | "disconnect" | "uninstall");
+    let _permit = if control {
+        None
+    } else {
+        Some(m.slots.try_acquire().map_err(|_| "Plugin worker busy")?)
+    };
+    let reservation = if control {
+        None
+    } else {
+        Some(m.reserve(&b.id)?)
+    };
     let previous = m.lookup(&b.id).await.ok();
     let generation = previous.as_ref().map_or(0, |e| e.generation);
     if b.generation != generation {
         return Err("Plugin changed. Refresh and review the current version.".into());
     }
-    let _permit = m.slots.try_acquire().map_err(|_| "Plugin worker busy")?;
-    let mut e = if b.action == "install" {
-        let package = b.package.take().ok_or("Select a package")?;
-        let info = runner::invoke(&package, Value::Null).await?;
-        let rev = Revision::blank(package, info);
-        if rev.id() != b.id {
-            return Err("Package ID mismatch".into());
+    if control {
+        if let Some(c) = m.pending.lock().unwrap().get(&b.id) {
+            c.notify_one()
         }
-        approve(&b, &rev)?;
-        if let Some(old) = previous {
-            if old.enabled {
-                return Err("Disable the plugin before upgrading".into());
+    }
+    drop(gate);
+    let work = async {
+        let mut candidate = if matches!(b.action.as_str(), "activate" | "cancel" | "update") {
+            let r = m.take(&b).await?;
+            if b.action == "cancel" {
+                return Ok(json!({"cancelled":true}));
             }
-            if old.active.info["publisher"] != rev.info["publisher"] {
-                return Err("Publisher changed".into());
+            if b.action == "update" && previous.is_none() {
+                return Err("No installed monitor".into());
             }
-            let version = |r: &Revision| {
-                semver::Version::parse(r.info["manifest"]["version"].as_str().unwrap_or(""))
-                    .map_err(|_| "Invalid version")
-            };
-            if version(&rev)? <= version(&old.active)? {
-                return Err("Install a newer version or choose rollback".into());
+            verify(&r).await?;
+            Some(r)
+        } else if matches!(b.action.as_str(), "install" | "try" | "machines")
+            && (b.package.is_some() || b.builtin.is_some())
+        {
+            let package = source(b.package.take(), b.builtin.take())?;
+            let info = runner::inspect(&package).await?;
+            let mut r = Revision::blank(package, info);
+            policy::check(&r).await?;
+            if r.id() != b.id {
+                return Err("Package ID mismatch".into());
             }
-            let mut next = (*old).clone();
-            next.previous = Some(next.active);
-            next.active = rev;
-            next
+            approve(&b, &r)?;
+            if let Some(old) = &previous {
+                if b.action == "install" && old.enabled {
+                    return Err("Check readings before updating an enabled monitor".into());
+                }
+                stage::compatible_settings(&mut r, &old.active)?;
+            }
+            Some(r)
         } else {
-            if m.entries.read().await.len() >= MAX_PLUGINS {
-                return Err("Maximum of eight plugins".into());
-            }
-            Entry {
-                active: rev,
-                previous: None,
-                enabled: false,
-                generation: 0,
-                due: 0,
-                errors: 0,
-                error: None,
-                audit: vec![],
-            }
+            None
+        };
+        if b.action == "install" && candidate.is_none() {
+            return Err("Select a package".into());
         }
-    } else {
-        (*previous.ok_or("Plugin not found")?).clone()
-    };
-    let hostinger = e.active.source() == "hostinger";
-    match b.action.as_str() {
-        "install" => {}
-        "machines" if hostinger => {
-            verify(&e.active).await?;
-            return m.broker.machines().await;
-        }
-        "inventory" if hostinger && e.enabled => {
-            if b.grants.as_deref() != Some(&["provider.inventory.read".into()]) {
-                return Err("Approve this inventory read".into());
-            }
-            verify(&e.active).await?;
-            let id = e
-                .active
-                .binding
-                .as_ref()
-                .and_then(|v| v["id"].as_u64())
-                .ok_or("No VM selected")?;
-            return m.broker.inventory(id).await;
-        }
-        "enable" => {
-            if e.enabled {
-                return Err("Already enabled".into());
-            }
-            approve(&b, &e.active)?;
-            verify(&e.active).await?;
-            if hostinger {
-                let requested = b.machine.as_ref().ok_or("Confirm the Hostinger VPS")?;
-                let id = requested["id"].as_u64().ok_or("Invalid VM")?;
-                let vm = m.broker.details(id).await?;
-                if !samples::matches_vm(requested, &vm)
-                    || vm["hostname"] != requested["hostname"]
-                    || vm["plan"] != requested["plan"]
-                    || vm["ips"] != requested["ips"]
-                {
-                    return Err("VPS details changed. Review the VPS again.".into());
+        let mut e = if let Some(r) = candidate.take() {
+            if let Some(old) = &previous {
+                let changed = old.active.digest() != r.digest();
+                let mut rev = r;
+                if changed {
+                    stage::compatible_settings(&mut rev, &old.active)?;
                 }
-                if m.entries
-                    .read()
-                    .await
-                    .values()
-                    .any(|p| p.enabled && p.active.source() == "hostinger")
-                {
-                    return Err("This host already has a Hostinger monitor".into());
+                Entry {
+                    active: rev,
+                    previous: if changed {
+                        Some(old.active.clone())
+                    } else {
+                        old.previous.clone()
+                    },
+                    generation,
+                    enabled: old.enabled,
+                    errors: 0,
+                    error: None,
+                    due: 0,
+                    audit: old.audit.clone(),
                 }
-                if !e
+            } else {
+                Entry {
+                    active: r,
+                    previous: None,
+                    generation: 0,
+                    enabled: false,
+                    errors: 0,
+                    error: None,
+                    due: 0,
+                    audit: vec![],
+                }
+            }
+        } else {
+            (**previous.as_ref().ok_or("Plugin not found")?).clone()
+        };
+        let hostinger = e.active.source() == "hostinger";
+        match b.action.as_str() {
+            "install" => {}
+            "machines" if hostinger => {
+                verify(&e.active).await?;
+                return m.broker.machines().await;
+            }
+            "inventory" if hostinger && e.enabled => {
+                if b.grants.as_deref() != Some(&["provider.inventory.read".into()]) {
+                    return Err("Approve this inventory read".into());
+                }
+                verify(&e.active).await?;
+                let id = e
                     .active
                     .binding
                     .as_ref()
-                    .is_some_and(|old| samples::matches_vm(old, &vm))
+                    .and_then(|v| v["id"].as_u64())
+                    .ok_or("No VM selected")?;
+                return m.broker.inventory(id).await;
+            }
+            "enable" | "try" => {
+                if e.enabled
+                    && (b.action == "enable"
+                        || previous
+                            .as_ref()
+                            .is_some_and(|v| v.active.digest() == e.active.digest()))
                 {
-                    e.active.latest = Value::Null;
-                    e.active.history.clear();
-                    e.due = 0;
+                    return Err("Already enabled".into());
                 }
-                e.active.binding = Some(vm);
+                approve(&b, &e.active)?;
+                tokio::select! {res=stage::read_once(s,&mut e.active,b.machine.as_ref())=>res?,_=reservation.as_ref().unwrap().cancel.notified()=>return Err("Collection cancelled".into())}
+                if b.action == "try" {
+                    let _gate = m.change.lock().await;
+                    m.unchanged(&b, &previous).await?;
+                    policy::check(&e.active).await?;
+                    return m.stage(&b, e.active).await;
+                }
+                e.enabled = true;
+                e.due = now() + e.active.interval;
             }
-            samples::collect(s, &mut e.active, true).await?;
-            e.enabled = true;
-            e.due = now() + e.active.interval;
-        }
-        "disable" => {
-            e.enabled = false;
-            e.due = 0;
-        }
-        "disconnect" if hostinger => {
-            e.enabled = false;
-            e.active.binding = None;
-            e.due = 0;
-            e.active.latest = Value::Null;
-            e.active.history.clear();
-            if let Some(old) = e.previous.as_mut() {
-                old.binding = None;
-                old.history.clear();
-                old.latest = Value::Null;
+            "activate" | "update" => {
+                if hostinger {
+                    let vm = e.active.binding.as_ref().ok_or("Confirm VPS")?;
+                    let actual = m
+                        .broker
+                        .details(vm["id"].as_u64().ok_or("Invalid VM")?)
+                        .await?;
+                    if !samples::matches_vm(vm, &actual)
+                        || ["hostname", "plan", "ips"]
+                            .iter()
+                            .any(|k| vm[*k] != actual[*k])
+                    {
+                        return Err("VPS changed. Review again.".into());
+                    }
+                }
+                let collected = e.active.latest["collectedAt"]
+                    .as_u64()
+                    .ok_or("Missing reading")?;
+                if collected + e.active.interval.min(120) <= now() {
+                    return Err("Stale reading. Review again.".into());
+                }
+                e.enabled = true;
+                e.due = collected + e.active.interval;
             }
-        }
-        "configure" => {
-            let interval = b.interval.ok_or("Choose an interval")?;
-            let retention = b.retention.ok_or("Choose retention")?;
-            let min = e.active.info["manifest"]["minimumIntervalSeconds"]
-                .as_u64()
-                .ok_or("Missing minimum interval")?;
-            if !(min..=86400).contains(&interval) || !(1..=7).contains(&retention) {
-                return Err("Check the interval and retention limits".into());
+            "disable" => {
+                e.enabled = false;
+                e.due = 0;
             }
-            e.active.interval = interval;
-            e.active.retention = retention;
-            e.active.alerts = b.alerts.unwrap_or_default();
-            samples::trim(&mut e.active);
-            if e.enabled {
-                e.due = now() + interval;
+            "disconnect" if hostinger => {
+                e.enabled = false;
+                e.active.binding = None;
+                e.due = 0;
+                e.active.latest = Value::Null;
+                e.active.history.clear();
+                if let Some(old) = e.previous.as_mut() {
+                    old.binding = None;
+                    old.history.clear();
+                    old.latest = Value::Null;
+                }
             }
-        }
-        "rollback" if !e.enabled => {
-            let prior = e.previous.as_mut().ok_or("No previous revision")?;
-            approve(&b, prior)?;
-            verify(prior).await?;
-            std::mem::swap(&mut e.active, prior);
-            samples::trim(&mut e.active);
-        }
-        "uninstall" if !e.enabled => {
-            if b.digest.as_deref() != Some(e.active.digest()) {
-                return Err(
-                    "Confirm the installed digest to remove the plugin and its history".into(),
-                );
+            "configure" => {
+                let interval = b.interval.ok_or("Choose an interval")?;
+                let retention = b.retention.ok_or("Choose retention")?;
+                let min = e.active.info["manifest"]["minimumIntervalSeconds"]
+                    .as_u64()
+                    .ok_or("Missing minimum interval")?;
+                if !(min..=86400).contains(&interval) || !(1..=7).contains(&retention) {
+                    return Err("Check the interval and retention limits".into());
+                }
+                e.active.interval = interval;
+                e.active.retention = retention;
+                e.active.alerts = b.alerts.unwrap_or_default();
+                samples::trim(&mut e.active);
+                if e.enabled {
+                    e.due = now() + interval;
+                }
             }
-            tokio::fs::remove_file(m.root.join(format!("{}.json", b.id)))
+            "rollback" => {
+                let prior = e.previous.as_mut().ok_or("No previous revision")?;
+                approve(&b, prior)?;
+                verify(prior).await?;
+                std::mem::swap(&mut e.active, prior);
+                samples::trim(&mut e.active);
+                if e.enabled {
+                    tokio::select! {res=stage::read_once(s,&mut e.active,b.machine.as_ref())=>res?,_=reservation.as_ref().unwrap().cancel.notified()=>return Err("Collection cancelled".into())}
+                    e.due = now() + e.active.interval;
+                }
+            }
+            "uninstall" if !e.enabled => {
+                if b.digest.as_deref() != Some(e.active.digest()) {
+                    return Err(
+                        "Confirm the installed digest to remove the plugin and its history".into(),
+                    );
+                }
+                let _gate = m.change.lock().await;
+                m.unchanged(&b, &previous).await?;
+                check_root(&m.root)?;
+                tokio::fs::remove_file(m.root.join(format!("{}.json", b.id)))
+                    .await
+                    .map_err(|_| "Could not remove saved plugin")?;
+                m.entries.write().await.remove(&b.id);
+                m.clear(&b.id).await;
+                m.wake();
+                return Ok(json!({"removed":true}));
+            }
+            _ => return Err("Invalid action for this plugin or state".into()),
+        }
+        let _gate = m.change.lock().await;
+        m.unchanged(&b, &previous).await?;
+        if !control && b.action != "configure" {
+            policy::check(&e.active).await?;
+        }
+        if e.enabled
+            && e.active.source() == "hostinger"
+            && m.entries
+                .read()
                 .await
-                .map_err(|_| "Could not remove saved plugin")?;
-            m.entries.write().await.remove(&b.id);
-            m.schedule.notify_one();
-            return Ok(json!({"removed":true}));
+                .values()
+                .any(|p| p.active.id() != b.id && p.enabled && p.active.source() == "hostinger")
+        {
+            return Err("This host already has a Hostinger monitor".into());
         }
-        _ => return Err("Invalid action for this plugin or state".into()),
-    }
-    if b.action != "configure" {
-        e.error = None;
-        e.errors = 0;
-    }
-    e.generation = generation + 1;
-    e.note(&b.action);
-    let result = e.status(false);
-    m.save(e).await?;
-    Ok(result)
+        if b.action != "configure" {
+            e.error = None;
+            e.errors = 0;
+        }
+        e.generation = generation + 1;
+        e.note(&b.action);
+        let result = e.status(false);
+        m.save(e).await?;
+        m.clear(&b.id).await;
+        Ok(result)
+    };
+    work.await
 }
 
 pub(super) async fn monitor(s: Arc<Admin>) {
+    tokio::join!(lane(s.clone(), false), lane(s, true));
+}
+async fn lane(s: Arc<Admin>, provider: bool) {
+    let schedule = &s.plugins.schedule[provider as usize];
     let m = &s.plugins;
     loop {
         let pending = m
@@ -625,16 +807,27 @@ pub(super) async fn monitor(s: Arc<Admin>) {
             .read()
             .await
             .values()
-            .filter(|e| e.enabled)
+            .filter(|e| e.enabled && (e.active.source() == "hostinger") == provider)
             .min_by_key(|e| e.due)
             .cloned();
         let Some(current) = pending else {
-            m.schedule.notified().await;
+            schedule.notified().await;
             continue;
         };
         let delay = current.due.saturating_sub(now()).min(86400);
         if delay > 0 {
-            tokio::select! {_=tokio::time::sleep(Duration::from_secs(delay))=>{},_=m.schedule.notified()=>{}}
+            tokio::select! {_=tokio::time::sleep(Duration::from_secs(delay))=>{},_=schedule.notified()=>{}}
+            continue;
+        }
+        let Ok(reservation) = m.reserve(current.active.id()) else {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            continue;
+        };
+        if !m
+            .lookup(current.active.id())
+            .await
+            .is_ok_and(|e| Arc::ptr_eq(&e, &current))
+        {
             continue;
         }
         let mut next = (*current).clone();
@@ -643,7 +836,7 @@ pub(super) async fn monitor(s: Arc<Admin>) {
             verify(&next.active).await?;
             samples::collect(&s, &mut next.active, false).await
         };
-        let result = tokio::select! {v=future=>v,_=m.schedule.notified()=>continue};
+        let result = tokio::select! {v=future=>v,_=reservation.cancel.notified()=>continue};
         let _change = m.change.lock().await;
         if !m
             .lookup(current.active.id())
@@ -661,7 +854,12 @@ pub(super) async fn monitor(s: Arc<Admin>) {
                 next.errors = 0;
             }
             Err(message) => {
-                next.errors = next.errors.saturating_add(1);
+                let revoked = message.starts_with("Authorization paused.");
+                next.errors = if revoked {
+                    8
+                } else {
+                    next.errors.saturating_add(1)
+                };
                 next.error = Some(message);
                 if next.errors == 1 {
                     next.note("collection failed")
@@ -669,7 +867,11 @@ pub(super) async fn monitor(s: Arc<Admin>) {
                 if next.errors >= 8 {
                     next.enabled = false;
                     next.generation += 1;
-                    next.note("paused after eight failures");
+                    next.note(if revoked {
+                        "authorization paused"
+                    } else {
+                        "paused after eight failures"
+                    });
                 }
             }
         }

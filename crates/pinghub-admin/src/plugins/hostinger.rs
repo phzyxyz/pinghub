@@ -1,5 +1,5 @@
 //! Fixed, read-only provider broker. Neither a package nor the browser supplies a URL.
-use super::{limited_file, now, Result};
+use super::{now, Result};
 use bytes::Bytes;
 use http_body_util::{BodyExt, Empty};
 use hyper_rustls::HttpsConnectorBuilder;
@@ -124,31 +124,7 @@ impl Broker {
     }
 
     async fn fetch(&self, path: &str) -> Result<Value> {
-        let file = std::env::var_os("PINGHUB_HOSTINGER_TOKEN_FILE")
-            .ok_or("Set PINGHUB_HOSTINGER_TOKEN_FILE on the server")?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = tokio::fs::metadata(&file)
-                .await
-                .map_err(|_| "Cannot read Hostinger token file")?
-                .permissions()
-                .mode();
-            if mode & 0o007 != 0 {
-                return Err(
-                    "Restrict the Hostinger token file to the service account or its group".into(),
-                );
-            }
-        }
-        let bytes = limited_file(std::path::Path::new(&file), 8192)
-            .await
-            .map_err(|_| "Cannot read Hostinger token file")?;
-        let secret = std::str::from_utf8(&bytes)
-            .map_err(|_| "Invalid token file")?
-            .trim();
-        if secret.is_empty() || !secret.bytes().all(|c| c.is_ascii_graphic()) {
-            return Err("Invalid Hostinger token".into());
-        }
+        let secret = token().await?;
         let roots = RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
         let tls =
             ClientConfig::builder_with_provider(rustls::crypto::ring::default_provider().into())
@@ -307,4 +283,19 @@ mod tests {
         assert!(broker.machines().await.unwrap_err().contains("pause"));
         assert!(broker.inventory(42).await.unwrap_err().contains("pause"));
     }
+}
+
+pub(super) async fn token() -> Result<String> {
+    let path = std::env::var_os("PINGHUB_HOSTINGER_TOKEN_FILE")
+        .ok_or("Set PINGHUB_HOSTINGER_TOKEN_FILE on the server")?;
+    let (bytes, _) = super::input(std::path::Path::new(&path), 8192, true, false)
+        .await
+        .map_err(|_| "Cannot read Hostinger token. Check ownership and permissions.")?;
+    let secret = std::str::from_utf8(&bytes)
+        .map_err(|_| "Invalid token file")?
+        .trim();
+    if secret.is_empty() || !secret.bytes().all(|c| c.is_ascii_graphic()) {
+        return Err("Invalid Hostinger token".into());
+    }
+    Ok(secret.to_string())
 }

@@ -165,6 +165,8 @@ jobs:
           python scripts/lab-security.py
           python scripts/lab-trust.py
           python scripts/lab-plugins.py
+          python scripts/monitor-directory.py "$(dirname "$PINGHUB_BIN")/pinghub-plugin$([[ "$RUNNER_OS" == Windows ]] && echo .exe || true)"
+          python scripts/check-monitor-fixtures.py "$(dirname "$PINGHUB_BIN")/pinghub-plugin$([[ "$RUNNER_OS" == Windows ]] && echo .exe || true)"
 
       - name: Check the live dashboard and proxy in Chromium
         if: runner.os == 'Linux'

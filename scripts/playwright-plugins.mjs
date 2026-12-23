@@ -15,12 +15,29 @@ try {
   await page.goto(base + "/#/plugins");
   const button = name => page.getByRole("button", { name, exact: true });
   async function install(path) {
+    await button("Add monitor").click();
     await page.locator(".plug-file input:enabled").setInputFiles(path);
     await button("Approve and install").click();
   }
+  await button("Add monitor").click();
+  await page.getByRole("button",{name:/System readings/}).click();
+  await button("Check readings once").click();
+  await button("Enable monitoring").waitFor();
+  for(const theme of ["aurora","clean"]){
+    await page.evaluate(t=>document.documentElement.dataset.theme=t,theme);
+    for(const [width,height] of [[1440,900],[1280,720],[1024,600],[900,900],[850,430],[390,844],[320,640]]){
+      await page.setViewportSize({width,height});
+      assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth),width);
+      if(shots && [1440,850,390].includes(width))await page.screenshot({path:join(shots,"review-"+theme+"-"+width+".png"),fullPage:true});
+    }
+  }
+  await button("Cancel").click();
+  await button("Close").click();
+  await page.setViewportSize({width:1280,height:720});
   await install(system);
   await button("Approve and enable").click();
   await button("Disable").waitFor();
+  await page.getByText("Advanced settings",{exact:true}).click();
   await page.getByLabel("Poll interval (seconds)").fill("120");
   await button("Save settings").click();
   await page.waitForFunction(() => document.querySelector("input[name=interval]")?.defaultValue === "120");
@@ -81,7 +98,7 @@ try {
   await page.getByText(/Recent backups/).waitFor();
   for (const theme of ["aurora", "clean"]) {
     await page.evaluate(t => document.documentElement.dataset.theme = t, theme);
-    for (const [width, height] of [[1440,900],[1024,600],[900,900],[850,430],[390,844]]) {
+    for (const [width, height] of [[1440,900],[1280,720],[1024,600],[900,900],[850,430],[390,844]]) {
       await page.setViewportSize({width,height});
       assert.equal(await page.evaluate(() => document.documentElement.scrollWidth),width,theme + " " + width);
       // Eight readings should always fill their last row at resize breakpoints.

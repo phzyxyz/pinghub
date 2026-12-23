@@ -1,4 +1,5 @@
 //! Local developer CLI and one-shot monitor worker. No sockets or daemon privileges needed.
+mod author;
 mod package;
 mod sandbox;
 use anyhow::{bail, ensure, Context, Result};
@@ -19,7 +20,7 @@ fn encode(b: &[u8]) -> String {
 #[serde(deny_unknown_fields)]
 struct Invocation {
     package: String,
-    trusted: Vec<String>,
+    trusted: Option<Vec<String>>,
     data: Value,
 }
 
@@ -29,31 +30,21 @@ fn worker() -> Result<Value> {
     ensure!(raw.len() <= 1_200_000, "Request exceeds worker budget");
     let input: Invocation = serde_json::from_slice(&raw)?;
     let bytes = STANDARD.decode(input.package)?;
-    let (mut info, files) = package::open(&bytes, Some(&input.trusted))?;
+    let (mut info, files) = package::open(&bytes, input.trusted.as_deref())?;
+    if input.data.is_null() {
+        info["values"] = json!(vec![Value::Null; info["panels"].as_array().unwrap().len()]);
+        return Ok(info);
+    }
+    ensure!(
+        input.trusted.is_some(),
+        "Execution requires a trusted publisher"
+    );
     info["values"] = json!(package::evaluate(&files, &input.data)?);
     Ok(info)
 }
 
 fn check(dir: &Path) -> Result<Value> {
-    let files = package::load(dir)?;
-    // Dry runs use a throwaway key and never need a trusted publisher or real secret.
-    let key = Ed25519KeyPair::from_seed_unchecked(&[0; 32]).unwrap();
-    let bytes = package::pack(files, &key)?;
-    let (_, files) = package::open(&bytes, None)?;
-    let fixture: Value = serde_json::from_slice(&fs::read(dir.join("fixture.json"))?)?;
-    let values = json!(package::evaluate(&files, &fixture["data"])?);
-    ensure!(
-        values == fixture["expected"],
-        "Fixture mismatch. Computed {values}"
-    );
-    // Every panel must tolerate a completely missing sample.
-    ensure!(
-        package::evaluate(&files, &Value::Null)?
-            .iter()
-            .all(Option::is_none),
-        "Missing values must stay missing"
-    );
-    Ok(values)
+    Ok(author::fixtures(dir)?["cases"][0]["values"].clone())
 }
 fn new_project(name: &str, wasm: bool) -> Result<()> {
     ensure!(
@@ -66,6 +57,33 @@ fn new_project(name: &str, wasm: bool) -> Result<()> {
     );
     let root = Path::new(name);
     fs::create_dir(root)?;
+    fs::create_dir(root.join(".vscode"))?;
+    let mut associations = vec![];
+    for (name, file, contents) in [
+        (
+            "config",
+            "config.schema.json",
+            include_str!("../../../plugins/schemas/config.json"),
+        ),
+        (
+            "panels",
+            "panels.json",
+            include_str!("../../../plugins/schemas/panels.json"),
+        ),
+        (
+            "manifest",
+            "manifest.json",
+            include_str!("../../../plugins/schemas/manifest.json"),
+        ),
+    ] {
+        let path = format!(".vscode/{name}.json");
+        fs::write(root.join(&path), contents)?;
+        associations.push(json!({"fileMatch":[file],"url":format!("./{path}")}));
+    }
+    fs::write(
+        root.join(".vscode/settings.json"),
+        serde_json::to_vec_pretty(&json!({"json.schemas":associations}))?,
+    )?;
     for (file, contents) in [
         ("manifest.json", include_str!("../starter/manifest.json")),
         (
@@ -124,6 +142,24 @@ fn run() -> Result<()> {
     let args: Vec<_> = a.iter().map(String::as_str).collect();
     match args.as_slice(){
         ["--version"|"-V"]=>println!("pinghub-plugin {} ({})",env!("CARGO_PKG_VERSION"),option_env!("PINGHUB_BUILD_ID").unwrap_or("local")),
+        ["new",name,"--source","feed"]=>author::feed(name)?,
+        ["preview",dir]=>author::preview(dir)?,
+        ["lint",dir] | ["test",dir,"--json"]=>{
+            match author::fixtures(Path::new(dir)){
+                Ok(report)=>println!("{report}"),
+                Err(e)=>{println!("{}",json!({"error":format!("{e:#}")}));bail!("Invalid package or fixtures")}
+            }
+        }
+        ["compare",dir,file]=>println!("{}",author::compare(dir,file)?),
+        ["diff",a,b]=>{
+            let old=author::inspect(a)?;
+            let next=author::inspect(b)?;
+            let mut changes=json!({});
+            for field in ["manifest","publisher","defaults","panels","digest"]{
+                if old[field]!=next[field]{changes[field]=json!({"from":old[field],"to":next[field]});}
+            }
+            println!("{changes}");
+        }
         ["new",name]=>new_project(name,false)?,
         ["new",name,"--wasm"]=>new_project(name,true)?,
         ["keygen",file]=>println!("{}",keygen(file)?),
@@ -138,9 +174,9 @@ fn run() -> Result<()> {
         }
         ["inspect",file]=>{
             ensure!(fs::metadata(file)?.len()<=package::LIMIT as u64,"Package exceeds 512 KiB");
-            println!("{}",serde_json::to_string_pretty(&package::open(&fs::read(file)?,None)?.0)?)
+            println!("{}",serde_json::to_string_pretty(&author::inspect(file)?)?)
         }
-        _=>bail!("Usage: pinghub-plugin new NAME [--wasm] | keygen PRIVATE.key | public-key PRIVATE.key | dev DIR | test DIR | pack DIR PRIVATE.key OUTPUT.phplug | inspect FILE"),
+        _=>bail!("Usage: pinghub-plugin new NAME [--wasm | --source feed] | keygen PRIVATE.key | public-key PRIVATE.key | dev DIR | test DIR [--json] | preview DIR | lint DIR | compare DIR FILE | diff OLD NEW | pack DIR PRIVATE.key OUTPUT.phplug | inspect FILE"),
     }
     Ok(())
 }

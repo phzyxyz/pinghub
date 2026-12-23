@@ -2,7 +2,47 @@
 
 Pinghub accepts a signed `.phplug` file from a publisher the operator already trusts. Each package adds a read-only monitor under **Runtime → Plugins**. Installation leaves it off. Enablement requires a separate approval and a successful first collection. No plugin can change proxy routes, serve scripts in the dashboard or perform VPS management actions.
 
-## Install the Hostinger reference package
+## First reading
+
+Open **Runtime → Plugins → Add monitor → System readings**. Check the requested access, choose **Check readings once**, then cancel or enable monitoring. Only the latter schedules recurring collection. The review is one use, expires within two minutes or one sampling interval, and is discarded on restart. Approving installation alone leaves collection disabled. No account, key generation or catalog network call is needed for the three bundled examples. Collection requires the admin service but no open browser. In installations without the companion the proxy remains available.
+
+    pinghubctl plugins doctor
+    pinghubctl plugins browse
+    pinghubctl plugins review builtin:org.pinghub.system
+    pinghubctl plugins try builtin:org.pinghub.system
+    pinghubctl plugins add builtin:org.pinghub.system
+    pinghubctl plugins disable org.pinghub.system
+    pinghubctl plugins remove org.pinghub.system
+
+Authenticate as described below. Use add, try or update with a local file as well. Enable, disable, disconnect, rollback and remove take an ID. Use the existing JSON workflow in automation. For a staged change post action try with the same approval as install, plus the candidate package or builtin ID. Supply the chosen machine for a VPS. Commit with activate or update, or discard with cancel. Repeat the ID, generation, digest and grants plus ticket. Do not log the ticket. A ticket authorizes no unauthenticated operation.
+
+[Create a monitor](monitor-author.md) · [Backup and queue exporters](../plugins/README.md)
+
+## Operator policy
+
+Built-in authority applies only to exact embedded signed bytes. A local key file without a scopes policy trusts its publishers for all permitted v1 sources and IDs. Existing private IDs retain their signer. For narrower permissions set PINGHUB_PLUGIN_POLICY to an absolute JSON file. An empty scopes array disables local publishers. Revocation by lowercase package SHA-256 or base64 Ed25519 public key overrides all trust, including built-ins. Replace files atomically. Trust is checked on the next operation or scheduled collection. Offline installs need the operator to import deny entries manually. An authorization failure pauses polling. Restore trust and enable explicitly to recover.
+
+    {
+      "disableBuiltins": false,
+      "revokedDigests": [],
+      "revokedPublishers": [],
+      "scopes": [{
+        "publisher": "REPLACE_WITH_PUBLIC_KEY",
+        "ids": ["example.queue"],
+        "sources": ["feed"],
+        "grants": ["feed.read", "dashboard.panel"]
+      }]
+    }
+
+Use dedicated directories with trusted ancestors and regular files. On Unix protect files and containing directories from group and other writes. Keys and policy belong to root or the service user. A feed may instead belong to its directory owner. Restrict token files to 0600 or 0640. On Windows grant the service account read and only trusted administrators write. Avoid junctions, reparse points and symlink-backed secrets. Bind-mount a real directory read-only into containers, for example --mount type=bind,src=/etc/pinghub/monitors,dst=/monitors,readonly with -e PINGHUB_HOSTINGER_TOKEN_FILE=/monitors/hostinger. Set ACLs and service UID before restart. Copy projected secrets into protected regular files on rotation. Never mount a publishing key. Run doctor after changing the environment.
+
+A damaged record stays in place and counts toward the eight slots. Stop the service, preserve the directory, restore the affected JSON from a known good private backup and restart. Do not hand off listeners with damaged or enabled monitors. For upgrades keep a private pre-upgrade snapshot. A rollback to an older daemon needs its matching companion and pre-upgrade state. Backups remain subject to their own retention.
+
+## Hostinger VPS
+
+For the bundled pilot, skip local signing. Set the token path as below and select Hostinger VPS under Add monitor. Check the VM ID, creation identity, hostname and IP before approving. Tokens inherit account privileges. Use a separate account and minimum access where available. The integration is experimental until compared with live hPanel readings.
+
+### Optional private signing from source
 
 1. For a native release, unpack the archive, add its binary directory to your `PATH` and run the commands in step 2 from that directory. The reference package is included as unsigned source. For a source checkout, build the dashboard and the daemon with its companion at the repository root.
 
@@ -36,7 +76,7 @@ Pinghub accepts a signed `.phplug` file from a publisher the operator already tr
 
    The first change to the daemon environment needs a normal service restart. You can rotate file contents in place. Trust is checked at invocation and the token is read for each Hostinger request. The token stays in the admin service. Regular changes to plugin settings apply without restarting Pinghub. Keep the admin interface private. Run untrusted workloads and builds under a different system identity. Child environment filtering alone cannot protect a file readable by the same OS user.
 
-5. Open **Runtime → Plugins → Inspect package**. Check the publisher key, SHA-256 digest, version, permissions and sample interval. Choose **Approve and install**. Select **List my VPS instances**, compare the ID, address and hostname to hPanel, and confirm the machine running Pinghub. The first machine is never selected automatically. Local metrics describe this Pinghub host even if you accidentally select a different VPS.
+5. Open **Runtime → Plugins → Add monitor → Inspect package**. Check the publisher key, SHA-256 digest, version, permissions and sample interval. Choose **Approve and install**. Select **List my VPS instances**, compare the ID, address and hostname to hPanel, and confirm the machine running Pinghub. The first machine is never selected automatically. Local metrics describe this Pinghub host even if you accidentally select a different VPS.
 
 6. Start with the default five-minute polling interval. Enable **Highlight alerts on System** for visible attention flags on System and Workloads. Alerts are local indicators. Review backups, snapshot dates and recent actions using the separate on-demand inventory button. This reads the first provider result page only. It does not initiate or restore a backup.
 
@@ -51,7 +91,7 @@ The [Hostinger OpenAPI schema](https://developers.hostinger.com/openapi/openapi.
 
 ### Operations and failure handling
 
-Disable cancels scheduled collection and preserves the last sample. Disconnect forgets the VPS binding and clears readings for both revisions. Remove the token file and revoke it in hPanel to revoke account access. Installing a newer version requires disabling the current package and reviewing permissions again. The ID and publisher must match. The preceding revision stays available for explicit rollback and reapproval. A failed enable leaves collection disabled. Uninstall requires the current digest and deletes both revisions, their saved samples and the local action record.
+Disable cancels scheduled collection and preserves the last sample. Disconnect forgets the VPS binding and clears readings for both revisions. Remove the token file and revoke it in hPanel to revoke account access. For a live update inspect a newer package and check readings first. Settings carry over for the same source. A failed check leaves the old monitor running. Installing a replacement disabled requires pausing collection first. The ID and publisher must match. The preceding revision stays available for explicit rollback and reapproval. A failed enable leaves collection disabled. Uninstall requires the current digest and deletes both revisions, their saved samples and the local action record.
 
 Pinghub stores per-package state under the admin history root in `plugins/<id>.json` using a temporary file and rename. Protect this directory like the admin configuration. The cap is eight packages, two concurrent workers, 4 MiB of state per package, 32 audit entries, and up to 2,016 samples per revision. Retention is 1–7 days. The history window is trimmed on collection, settings changes, rollback and startup. Disabled files can remain on disk until then. The dashboard chart displays at most the last 480 points. Disabled monitors generate no background requests.
 

@@ -1,0 +1,38 @@
+<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none';style-src 'unsafe-inline';script-src 'unsafe-inline'">
+<title>Pinghub · Fixture preview</title><style>
+:root{color-scheme:dark;--bg:#101219;--panel:#1c202b;--ink:#f5f7ff;--line:#81ded6}
+:root.light{color-scheme:light;--bg:#efece4;--panel:#fffdf7;--ink:#222631;--line:#116960}
+body{background:var(--bg);color:var(--ink);font:16px system-ui;max-width:1000px;margin:6vh auto;padding:20px}
+header{display:flex;flex-wrap:wrap;gap:16px;align-items:center}button,select{font:inherit;padding:.6em}
+main{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(220px,100%),1fr));gap:14px;margin-top:24px}
+article{padding:20px;background:var(--panel);border-top:2px solid var(--line);overflow-wrap:anywhere}
+strong{display:block;font:600 1.5rem monospace;margin:16px 0}svg{width:100%;color:var(--line)}
+</style><header><b>Pinghub · Offline fixtures</b><select aria-label="Fixture"></select><button>Switch theme</button></header>
+<h1></h1><p>Independent fixture cases in file order. Gaps indicate missing values.</p><main></main>
+<script>
+const f=PH_FIXTURES, select=document.querySelector('select'), main=document.querySelector('main')
+document.querySelector('h1').textContent=f.manifest.name
+document.querySelector('button').onclick=()=>document.documentElement.classList.toggle('light')
+f.cases.forEach(c=>select.add(new Option(c.case)))
+function render(){
+ main.replaceChildren()
+ f.panels.forEach((p,i)=>{
+  const box=document.createElement('article'), val=document.createElement('strong')
+  box.textContent=p.label
+  val.textContent=(f.cases[select.selectedIndex].values[i]??'—')+' '+p.unit
+  box.append(val)
+  const ns='http://www.w3.org/2000/svg',svg=document.createElementNS(ns,'svg'),a=f.cases.map(c=>c.values[i])
+  svg.setAttribute('viewBox','0 0 240 66')
+  const lo=Math.min(0,...a),hi=Math.max(1,...a)
+  a.forEach((n,j)=>{if(n==null)return
+   const r=document.createElementNS(ns,'rect'), w=240/a.length
+   r.setAttribute('x',j*w+w*.12);r.setAttribute('width',w*.76)
+   r.setAttribute('y',64-62*(Math.max(n,0)-lo)/(hi-lo));r.setAttribute('height',Math.max(2,62*Math.abs(n)/(hi-lo)))
+   r.setAttribute('fill','currentColor');r.setAttribute('opacity',j===select.selectedIndex?1:.36);svg.append(r)
+  })
+  box.append(svg);main.append(box)
+ })
+}
+select.onchange=render;render()
+</script></html>
