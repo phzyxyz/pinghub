@@ -172,6 +172,62 @@ class PluginTest(unittest.TestCase):
         self.assertTrue(self.call(dict(first,generation=6,action="rollback"))["enabled"])
         self.assertFalse(list(self.f.path.rglob(".review-*")))
 
+    def test_interrupted_review_and_committed_update(self):
+        def restart():
+            self.f.stop(abrupt=True)
+            self.f.start(self.test.log)
+            self.assertEqual(self.f.proxied(), (200, b"ok"))
+            return self.call(None)["plugins"][0]
+
+        first = self.bundle("example", "first")
+        self.call(first)
+        self.call(dict(first, action="enable", generation=1))
+        manifest = self.path / "example/manifest.json"
+        for generation, version in [(2, "0.2.0"), (3, "0.3.0")]:
+            manifest.write_text(json.dumps({**json.loads(manifest.read_text()), "version": version}))
+            trial = dict(self.bundle("example", version), generation=generation, action="try")
+            confirm = {k: v for k, v in trial.items() if k != "package"}
+            before = self.call(None)["plugins"][0]
+            ticket = self.call(trial)["ticket"]
+            after = restart()
+            for key in ("info", "generation", "previous", "enabled"):
+                self.assertEqual(after.get(key), before.get(key))
+            self.call(dict(confirm, action="update", ticket=ticket), 400)
+            ticket = self.call(trial)["ticket"]
+            self.call(dict(confirm, action="update", ticket=ticket))
+            saved = restart()
+            self.assertEqual(saved["generation"], generation + 1)
+            self.assertEqual(saved["info"]["digest"], trial["digest"])
+            self.assertEqual(saved["previous"]["digest"], before["info"]["digest"])
+            self.assertTrue(saved["enabled"])
+            self.assertFalse(list(self.f.path.rglob(".review-*")))
+
+    def test_publisher_rotation_requires_a_clean_install(self):
+        original = self.bundle("example", "old")
+        self.call(original)
+        self.call(dict(original, action="enable", generation=1))
+        self.call(dict(original, action="disable", generation=2))
+        self.key = self.path / "replacement.key"
+        replacement = self.tool("keygen", self.key)
+        self.keys.write_text(self.pub.strip() + "\n" + replacement)
+        manifest = self.path / "example/manifest.json"
+        manifest.write_text(json.dumps({**json.loads(manifest.read_text()), "version": "0.2.0"}))
+        new = self.bundle("example", "replacement")
+        self.call(dict(new, generation=3, action="try"), 400)
+        self.call(dict(new, generation=3), 400)
+        self.assertEqual(self.call(None)["plugins"][0]["info"]["digest"], original["digest"])
+        self.policy.write_text(json.dumps({"revokedPublishers": [self.pub.strip()]}))
+        self.call(dict(original, action="enable", generation=3), 400)
+        self.call(dict(original, action="uninstall", generation=3))
+        self.call(original, 400)
+        saved = self.call(new)
+        self.assertFalse(saved["enabled"])
+        self.assertIsNone(saved.get("previous"))
+        self.assertEqual(saved["info"]["publisher"], replacement.strip())
+        self.assertEqual(self.call(None, path="plugins/" + new["id"])["history"], [])
+        self.call(dict(new, action="enable", generation=1))
+        self.assertEqual(self.f.proxied(), (200, b"ok"))
+
     def test_damage_isolation_and_feed_freshness(self):
         first=self.bundle("example","first")
         self.call(first)
