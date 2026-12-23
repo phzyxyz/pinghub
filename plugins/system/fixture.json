@@ -1,0 +1,13 @@
+{
+  "data": {
+    "memoryUsed": 1024,
+    "memoryTotal": 2048,
+    "rps": 15,
+    "p95Ms": 22
+  },
+  "expected": [
+    1024.0,
+    15.0,
+    22.0
+  ]
+}

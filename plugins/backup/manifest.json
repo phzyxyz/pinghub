@@ -1,0 +1,12 @@
+{
+  "id": "org.pinghub.backup-status",
+  "name": "Backup status",
+  "version": "0.1.0",
+  "apiVersion": 1,
+  "source": "feed",
+  "permissions": [
+    "feed.read",
+    "dashboard.panel"
+  ],
+  "minimumIntervalSeconds": 60
+}

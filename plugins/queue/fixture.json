@@ -1,0 +1,14 @@
+{
+  "data": {
+    "queued": 128,
+    "oldestWaitSeconds": 84,
+    "failedLastFiveMinutes": 3,
+    "workersReady": 4
+  },
+  "expected": [
+    128.0,
+    84.0,
+    3.0,
+    4.0
+  ]
+}

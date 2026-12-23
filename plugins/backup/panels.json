@@ -1,0 +1,30 @@
+[
+  {
+    "label": "Last success age",
+    "unit": "seconds",
+    "inputs": [
+      "/ageSeconds"
+    ]
+  },
+  {
+    "label": "Run duration",
+    "unit": "seconds",
+    "inputs": [
+      "/durationSeconds"
+    ]
+  },
+  {
+    "label": "Bytes processed",
+    "unit": "bytes",
+    "inputs": [
+      "/sizeBytes"
+    ]
+  },
+  {
+    "label": "Last run succeeded",
+    "unit": "0 or 1",
+    "inputs": [
+      "/success"
+    ]
+  }
+]
