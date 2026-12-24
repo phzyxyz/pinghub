@@ -13,6 +13,14 @@ Change panels.json and fixture.json together. Map /queued, /oldestWaitSeconds, /
 
 ## Sign and verify
 
+Sign and compare the exact source bytes. In a Git project, pin line endings before the first commit. For a repository rooted at your monitor directory, add these lines to `.gitattributes` and commit it alongside the source.
+
+    *.json text eol=lf
+    LICENSE text eol=lf
+    *.wasm binary
+
+When checking an older pinned commit that predates the attributes, extract it with `git archive --format=tar --output=monitor.tar COMMIT plugins` in the Pinghub repository and unpack into a clean directory. This avoids automatic CRLF conversion. Do not edit or normalize a package to make a failed comparison pass.
+
     pinghub-plugin keygen ../dev.phkey
     pinghub-plugin pack queue ../dev.phkey queue.phplug
     pinghub-plugin inspect queue.phplug
