@@ -2,9 +2,13 @@
 
 Pinghub accepts a signed `.phplug` file from a publisher the operator already trusts. Each package adds a read-only monitor under **Runtime → Plugins**. Installation leaves it off. Enablement requires a separate approval and a successful first collection. No plugin can change proxy routes, serve scripts in the dashboard or perform VPS management actions.
 
+## Production feeds
+
+See [Operations monitors](operations-monitors.md) for Cloudflare, container health, database metrics, disk pressure, Uptime Kuma and optional external notifications.
+
 ## First reading
 
-Open **Runtime → Plugins → Add monitor → System readings**. Check the requested access, choose **Check readings once**, then cancel or enable monitoring. Only the latter schedules recurring collection. The review is one use, expires within two minutes or one sampling interval, and is discarded on restart. Approving installation alone leaves collection disabled. No account, key generation or catalog network call is needed for the three bundled examples. Collection requires the admin service but no open browser. In installations without the companion the proxy remains available.
+Open **Runtime → Plugins → Add monitor → System readings**. Check the requested access, choose **Check readings once**, then cancel or enable monitoring. Only the latter schedules recurring collection. The review is one use, expires within two minutes or one sampling interval, and is discarded on restart. Approving installation alone leaves collection disabled. No account, key generation or catalog network call is needed for the bundled examples. Collection requires the admin service but no open browser. In installations without the companion the proxy remains available.
 
     pinghubctl plugins doctor
     pinghubctl plugins browse

@@ -135,7 +135,9 @@ pub(super) async fn collect(s: &Arc<Admin>, r: &mut Revision, enrolling: bool) -
             if now().saturating_sub(modified) > r.interval * 2 + 10 {
                 return Err("Feed is stale. Check the writer.".into());
             }
-            serde_json::from_slice(&bytes).map_err(|_| "Invalid feed JSON")?
+            let feed: Value = serde_json::from_slice(&bytes).map_err(|_| "Invalid feed JSON")?;
+            latest["alert"] = json!(feed["alert"].as_u64() == Some(1));
+            feed
         }
         _ => return Err("Unsupported source".into()),
     };

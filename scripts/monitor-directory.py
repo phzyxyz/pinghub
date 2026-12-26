@@ -18,6 +18,9 @@ SOURCES = {
     'org.pinghub.backup-status': ('backup', 'Check the last backup outcome, duration, bytes and age.', 'External backup writer'),
     'org.pinghub.system': ('system', 'See a first reading without connecting an external account.', 'None')
 }
+for slug, (_, description, _) in json.loads((ROOT/'plugins/operations/catalog.json').read_text()).items():
+    SOURCES['org.pinghub.'+slug] = (slug, description, 'External operations feed')
+
 def require(ok, why):
     if not ok:
         raise ValueError(why)
@@ -103,13 +106,13 @@ def main():
             info=read('compare',ROOT/'plugins'/name,asset)
         require(all(info[k]==v for k,v in item.items()),'Bundle differs from signed metadata')
         i=identity(info,len(raw))
-        if a.initialize:
+        if a.initialize and not (RECORDS/(i['id']+'@'+i['version']+'.json')).exists():
             initial(i,a.initialize)
         record=json.loads((RECORDS/(i['id']+'@'+i['version']+'.json')).read_text())
         validate(record,info,len(raw))
         records.append(record)
         print(i['id'],i['digest'],len(raw),'bytes',record['status'])
-    require({r['id'] for r in records}==set(SOURCES) and len(records)==3,'Missing or duplicate monitor')
+    require({r['id'] for r in records}==set(SOURCES) and len(records)==len(SOURCES),'Missing or duplicate monitor')
     require(len({r['publisher'] for r in records})==1,'Unexpected built-in signer')
     if a.snapshot:
         a.snapshot.write_text(json.dumps(records,indent=2)+'\n')

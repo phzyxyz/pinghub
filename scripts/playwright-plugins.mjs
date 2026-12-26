@@ -20,6 +20,15 @@ try {
     await button("Approve and install").click();
   }
   await button("Add monitor").click();
+  assert.equal(await page.locator(".plug-catalog button").count(), 11);
+  for (const theme of ["aurora","clean"]) {
+    await page.evaluate(t=>document.documentElement.dataset.theme=t,theme);
+    for (const [width,height] of [[1440,900],[1024,600],[850,430],[390,844],[320,640]]) {
+      await page.setViewportSize({width,height});
+      assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth), width);
+      if (shots && [1440,850,390].includes(width)) await page.screenshot({path:join(shots,"catalog-"+theme+"-"+width+".png"),fullPage:true});
+    }
+  }
   await page.getByRole("button",{name:/System readings/}).click();
   await button("Check readings once").click();
   await button("Enable monitoring").waitFor();

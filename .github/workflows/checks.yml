@@ -164,6 +164,7 @@ jobs:
           python scripts/lab-first-use.py
           python scripts/lab-security.py
           python scripts/lab-trust.py
+          python scripts/lab-operations.py
           python scripts/lab-plugins.py
           tool=$(python -c 'import os, pathlib; print(pathlib.Path(os.environ["PINGHUB_BIN"]).with_name("pinghub-plugin" + (".exe" if os.name == "nt" else "")).as_posix())')
           python scripts/monitor-directory.py "$tool"

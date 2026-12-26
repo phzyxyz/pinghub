@@ -1,0 +1,33 @@
+{
+  "id": "org.pinghub.storage",
+  "version": "0.1.0",
+  "name": "Storage health",
+  "source": "feed",
+  "permissions": [
+    "feed.read",
+    "dashboard.panel"
+  ],
+  "apiVersion": 1,
+  "publisher": "qmlyO871UliegobtV/JAkTwiWT+XRXEN90ggU9DDnbs=",
+  "digest": "1a78e8666d2c71e4ff584eace17eeb06230934befaede9af4ab9bc70508baa73",
+  "bytes": 13585,
+  "fingerprint": "6ebb36edad1dcb3f4a20f03d4f2e99c7aa3b3848e36c64b7f83a86ae1f99aecc",
+  "purpose": "Free space, inode pressure and disk growth",
+  "maintainer": "Phzyx",
+  "issues": "https://github.com/phzyxyz/pinghub/issues",
+  "security": "https://github.com/phzyxyz/pinghub/security/policy",
+  "license": "Apache-2.0",
+  "sourceURL": "https://github.com/phzyxyz/pinghub/tree/f76771630cfcb1b48eb3a5ed9dd4bd6e0342eede/plugins/storage",
+  "commit": "f76771630cfcb1b48eb3a5ed9dd4bd6e0342eede",
+  "artifact": "builtin:1a78e8666d2c71e4ff584eace17eeb06230934befaede9af4ab9bc70508baa73",
+  "testedHosts": [],
+  "platforms": [
+    "Linux",
+    "macOS",
+    "Windows"
+  ],
+  "requires": "External operations feed",
+  "reviewDate": "2026-12-27",
+  "changes": "Initial offline pilot",
+  "status": "experimental"
+}

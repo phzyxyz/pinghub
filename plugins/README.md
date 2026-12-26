@@ -2,6 +2,10 @@
 
 The offline system example and backup monitor use the same v1 contract as third-party packages. The Hostinger integration uses the fixed read-only broker. All are opt-in. See [author and operator guide](../docs/plugins.md).
 
+## Operations
+
+[Install and configure the optional operations exporter](../docs/operations-monitors.md). All sources and channels start disabled.
+
 ## Queue
 
 Run either `python3 plugins/queue/write.py` or `node plugins/queue/write.mjs` to emit a demonstration sample. Import write() in your own worker and supply real measurements once a minute. Failed jobs cover the last five minutes.

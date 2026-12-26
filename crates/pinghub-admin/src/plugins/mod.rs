@@ -147,6 +147,8 @@ impl Entry {
             "waiting"
         } else if stale {
             "stale"
+        } else if !provider && l["alert"] == true {
+            "incident"
         } else if !provider {
             if l["values"]
                 .as_array()
@@ -169,7 +171,7 @@ impl Entry {
             "noThrottling"
         };
         json!({"id":a.id(),"name":a.info["manifest"]["name"],"source":a.source(),"state":state,"timestamp":l["timestamp"],
-            "alert":a.alerts&&matches!(state,"throttled"|"limited"|"unavailable"|"stale"|"paused"),
+            "alert":a.alerts&&matches!(state,"incident"|"throttled"|"limited"|"unavailable"|"stale"|"paused"),
             "cpu":l["cpu"],"limit":l["limit"],"throttled":l["throttled"],"first":l["values"][0],"label":a.info["panels"][0]["label"],"unit":a.info["panels"][0]["unit"]})
     }
 }

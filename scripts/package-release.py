@@ -60,8 +60,10 @@ for name in (
     "docs/first-use.md", "docs/docker-release.md", "docs/operations.md", "docs/cicd-switch.md", "docs/docker-discovery.md",
     "docs/deployment-plan.md", "docs/deployment-validation.md", "docs/stabilization.md",
     "docs/stabilization-validation.md", "docs/stabilization-performance.json", "docs/plugins.md",
+    "docs/operations-monitors.md", "docs/production-reliability.md",
+    "plugins/operations/catalog.json", "plugins/operations/example.json", "plugins/operations/ops.py",
     "docs/monitor-author.md", "plugins/README.md", "plugins/backup/restic.py", "plugins/queue/write.py", "plugins/queue/write.mjs",
-    *(f"plugins/{folder}/{file}" for folder in ("queue", "system", "backup") for file in ("LICENSE","manifest.json","config.schema.json","panels.json","fixture.json")),
+    *(f"plugins/{folder}/{file}" for folder in ("queue", "system", "backup", *json.loads((root/"plugins/operations/catalog.json").read_text())) for file in ("LICENSE","manifest.json","config.schema.json","panels.json","fixture.json")),
     "plugins/hostinger/manifest.json", "plugins/hostinger/config.schema.json",
     "plugins/hostinger/fixture.json", "plugins/hostinger/panels.json", "plugins/hostinger/LICENSE",
 ):

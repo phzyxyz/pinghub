@@ -35,6 +35,17 @@ const allowance = (mb?: number) => mb == null ? "—" : f(mb) + " MB";
 const approve = (i: Info) => ({ digest: i.digest, grants: i.manifest.permissions });
 const post = <T,>(body: object, path = "") => send<T>("/api/plugins" + path, { method: "POST", body: JSON.stringify(body) });
 
+const feeds: Record<string, string> = {
+  "org.pinghub.storage": "Free space, inode pressure and disk growth",
+  "org.pinghub.containers": "Docker or Podman health, limits and restarts",
+  "org.pinghub.postgres": "Connections, long queries, transactions and replication",
+  "org.pinghub.mysql": "Connection pressure, slow queries and replica health",
+  "org.pinghub.redis": "Memory, evictions, slow commands and replication",
+  "org.pinghub.cloudflare": "Traffic, cache hits, DNS and origin errors",
+  "org.pinghub.kuma": "External reachability, response time and uptime",
+  "org.pinghub.delivery": "Open incidents, delivery failures and retries"
+};
+
 function Signature({ info }: { info: Info }) {
   return <div className="plug-sign">
     <strong>{info.manifest.name} · {info.manifest.version}</strong>
@@ -277,11 +288,12 @@ export default function PluginsPage() {
     </section>}
     {catalog && !review && <section className="card">
       <h2>Add a monitor</h2>
+      <p className="sub">Local feeds require an exporter on the host. Review a sample before enabling collection.</p>
       <div className="plug-catalog">{catalog.map(({manifest:m})=><button key={m.id} disabled={busy} onClick={()=>operate(async()=>{
         const info=await post<Info>({builtin:m.id},"/inspect");
         setReview({builtin:m.id,info,generation:index?.plugins.find(e=>e.info.manifest.id===m.id)?.generation??0});
       })}><small>{m.source==="hostinger"?"Provider · experimental":m.source==="feed"?"Local feed":"Offline example"}</small><strong>{m.name}</strong>
-        <span>{m.source==="hostinger"?"CPU limits and throttling on a selected VPS":m.source==="feed"?"Last successful backup, size and outcome":"Try a sample with no credentials"}</span>
+        <span>{m.source==="hostinger"?"CPU limits and throttling on a selected VPS":m.source==="feed"?(feeds[m.id] ?? "Last successful backup, size and outcome"):"Try a sample with no credentials"}</span>
         <b>Review →</b></button>)}</div>
       <div className="plug-row"><label className="btn ghost plug-file">Inspect package
         <input type="file" accept=".phplug" disabled={busy} onChange={event => {
@@ -332,6 +344,13 @@ function ReviewPanel({review,old,busy,operate,finish}: {review:Review; old?:Entr
       <pre>{JSON.stringify({before:old.info.panels,after:info.panels},null,2)}</pre>
     </details>}
     <details><summary>Package details</summary><Signature info={info}/></details>
+    {info.review?.bundled && feeds[m.id] && <details className="plug-hint">
+      <summary>Connect this feed</summary>
+      <p>In the Pinghub source, copy <code>plugins/operations/example.json</code> to a private file.
+        Enable <code>{m.id.split(".").at(-1)}</code> there and run the companion from that directory.</p>
+      <code>python3 -I ops.py once /path/to/private.json</code>
+      <p>Schedule it every minute. Pinghub reads only the resulting feed. Disable the schedule separately to stop collection and notifications.</p>
+    </details>}
     {blocked && <p role="alert" className="warn">{blocked}</p>}
     {provider && !blocked && !trial && <div className="plug-enroll">
       <button className="btn ghost" disabled={busy} onClick={()=>operate(async()=>{pick(undefined);setChoices(await post<Machine[]>({...payload,action:"machines"}))})}>List VPS instances</button>

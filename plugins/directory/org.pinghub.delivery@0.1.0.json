@@ -1,0 +1,33 @@
+{
+  "id": "org.pinghub.delivery",
+  "version": "0.1.0",
+  "name": "Notification health",
+  "source": "feed",
+  "permissions": [
+    "feed.read",
+    "dashboard.panel"
+  ],
+  "apiVersion": 1,
+  "publisher": "qmlyO871UliegobtV/JAkTwiWT+XRXEN90ggU9DDnbs=",
+  "digest": "9aa9452162e8bde2171ab0684b9fe50acafeeb077cae45ea85d0647826401bf6",
+  "bytes": 13409,
+  "fingerprint": "6ebb36edad1dcb3f4a20f03d4f2e99c7aa3b3848e36c64b7f83a86ae1f99aecc",
+  "purpose": "Open incidents, delivery failures and retries",
+  "maintainer": "Phzyx",
+  "issues": "https://github.com/phzyxyz/pinghub/issues",
+  "security": "https://github.com/phzyxyz/pinghub/security/policy",
+  "license": "Apache-2.0",
+  "sourceURL": "https://github.com/phzyxyz/pinghub/tree/f76771630cfcb1b48eb3a5ed9dd4bd6e0342eede/plugins/delivery",
+  "commit": "f76771630cfcb1b48eb3a5ed9dd4bd6e0342eede",
+  "artifact": "builtin:9aa9452162e8bde2171ab0684b9fe50acafeeb077cae45ea85d0647826401bf6",
+  "testedHosts": [],
+  "platforms": [
+    "Linux",
+    "macOS",
+    "Windows"
+  ],
+  "requires": "External operations feed",
+  "reviewDate": "2026-12-27",
+  "changes": "Initial offline pilot",
+  "status": "experimental"
+}

@@ -1,0 +1,22 @@
+{
+  "feeds": "/var/lib/pinghub-ops/feeds",
+  "state": "/var/lib/pinghub-ops/state",
+  "sources": {
+    "storage": {"enabled": false, "path": "/"},
+    "containers": {"enabled": false, "engine": "docker", "container": "api"},
+    "postgres": {"enabled": false, "service": "monitor", "serviceFile": "/etc/pinghub-ops/pg_service.conf"},
+    "mysql": {"enabled": false, "defaultsFile": "/etc/pinghub-ops/mysql.cnf", "replication": false},
+    "redis": {"enabled": false, "client": "redis-cli", "tls": true, "host": "cache.internal", "user": "monitor", "passwordFile": "/etc/pinghub-ops/cache", "slowlog": false},
+    "cloudflare": {"enabled": false, "zone": "replace-with-zone-id", "hostname": "app.example.org", "tokenFile": "/etc/pinghub-ops/cloudflare", "dns": false, "firewall": false},
+    "kuma": {"enabled": false, "metricsUrl": "https://uptime.example.org/metrics", "apiKeyFile": "/etc/pinghub-ops/kuma", "monitorIds": [1]}
+  },
+  "channels": {
+    "oncall": {"enabled": false, "type": "webhook", "urlFile": "/etc/pinghub-ops/webhook", "tokenFile": "/etc/pinghub-ops/webhook-token"},
+    "chat": {"enabled": false, "type": "telegram", "tokenFile": "/etc/pinghub-ops/bot", "chatId": "replace"},
+    "team": {"enabled": false, "type": "slack", "urlFile": "/etc/pinghub-ops/slack"},
+    "community": {"enabled": false, "type": "discord", "urlFile": "/etc/pinghub-ops/discord"},
+    "phone": {"enabled": false, "type": "ntfy", "urlFile": "/etc/pinghub-ops/topic", "tokenFile": "/etc/pinghub-ops/ntfy"},
+    "mail": {"enabled": false, "type": "email", "host": "smtp.example.org", "port": 465, "sender": "monitor@example.org", "recipient": "operator@example.org", "user": "monitor", "passwordFile": "/etc/pinghub-ops/smtp"}
+  },
+  "rules": []
+}

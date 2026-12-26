@@ -15,7 +15,7 @@ if target.exists():
     raise SystemExit("Review and move the previous bundle before replacing it")
 items = []
 with tempfile.TemporaryDirectory() as tmp:
-    for name in ['system', 'backup', 'hostinger']:
+    for name in ['system', 'backup', 'hostinger', *json.loads(Path('plugins/operations/catalog.json').read_text())]:
         output = Path(tmp) / (name + '.phplug')
         info = json.loads(subprocess.check_output([args.tool, "pack", "plugins/"+name, args.private_key, output]))
         items.append(dict(manifest=info['manifest'], publisher=info['publisher'], digest=info['digest'],

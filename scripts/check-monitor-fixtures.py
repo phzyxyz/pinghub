@@ -14,7 +14,7 @@ with tempfile.TemporaryDirectory() as tmp:
         if (p.returncode == 0) != ok:
             raise RuntimeError(str(args)+p.stderr)
         return p.stdout
-    for folder in ['hostinger','system','backup','queue']:
+    for folder in ['hostinger','system','backup','queue',*json.loads(Path('plugins/operations/catalog.json').read_text())]:
         path = Path('plugins',folder).resolve()
         v=json.loads(run('test', path, '--json'))
         print(folder,len(v['cases']),'fixtures')

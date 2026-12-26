@@ -84,10 +84,26 @@ class PluginTest(unittest.TestCase):
         self.keys.chmod(0o600)
         self.call(dict(pkg,generation=1,action="enable"))
 
+    def test_operations_packages(self):
+        catalog = self.ctl("browse")
+        for item in catalog[3:]:
+            identity = item["manifest"]["id"]
+            key = identity.split(".")[-1]
+            value = json.loads((root/"plugins"/key/"fixture.json").read_text())
+            feed = self.path / (identity + ".json")
+            feed.write_text(json.dumps({**value["data"],"alert":1}))
+            feed.chmod(0o600)
+            args = dict(id=identity,generation=0,digest=item["digest"],grants=item["manifest"]["permissions"])
+            trial = self.call(dict(args, builtin=identity, action="try"))
+            self.assertEqual(trial["latest"]["values"], value["expected"])
+            self.assertTrue(trial["latest"]["alert"])
+            self.call(dict(args, action="cancel", ticket=trial["ticket"]))
+        self.assertEqual(self.call(None)["plugins"], [])
+
     def test_offline_trial_and_revocation(self):
         self.keys.unlink()
         catalog = self.ctl("browse")
-        self.assertEqual(len(catalog), 3)
+        self.assertEqual(len(catalog), 11)
         self.assertFalse(self.ctl("doctor")["localKeys"])
         item = catalog[0]
         identity = item["manifest"]["id"]
