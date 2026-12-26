@@ -1,5 +1,22 @@
 # Release notes
 
+## 0.2.0 (unreleased)
+
+### Monitoring
+
+- Review a signed monitor, test a reading and approve recurring collection separately. Inspect publisher identity and permissions, restrict trust and roll back a monitor update.
+- Choose from eleven built-in monitors. The [optional companion](docs/operations-monitors.md) collects container, disk, database, Cloudflare and Uptime Kuma metrics. Schedule it separately for alerts and recovery messages. Sources and destinations start off.
+- [Build a feed](docs/monitor-author.md) and verify fixtures offline. The plugin API and eight installed monitor limit are unchanged.
+
+### Reliability
+
+- Separate active checks from transport faults. Report delayed probes, lost telemetry and delivery failures.
+- Keep configuration writes and activation together if an administrator disconnects. Recheck new application revisions before retiring the previous destination.
+
+### Upgrade notes
+
+Back up configuration and private state. Review [monitor policies](docs/plugins.md) and run `pinghubctl plugins doctor` before enabling a package. Pause active monitors for live handoff. Stop the companion schedule separately to suspend notifications. Existing proxy routes need no plugin setup.
+
 ## [0.1.5](https://github.com/phzyxyz/pinghub/releases/tag/v0.1.5)
 
 ### Security fixes

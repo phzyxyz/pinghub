@@ -58,7 +58,7 @@ Start with `pinghubd --config /path/to/config.yaml`. You can serve configured ro
 | Find a slow or unhealthy service | [Inspect workload metrics](docs/operations.md#workload-metrics) and [follow service logs](https://pinghub.phzyx.xyz/tutorials/logs/). |
 | Control who can call an API | Combine [route access policies](docs/operations.md#per-route-access-policies) and [traffic limits](docs/operations.md#traffic-protection). |
 | Release from an existing pipeline | [Publish one site or image](docs/operations.md#publish-through-existing-ci). The [built-in runner](docs/cicd-switch.md) starts off. |
-| Add a provider monitor | [Review a signed monitoring plugin](docs/plugins.md) before enabling collection. |
+| Monitor a service or VPS | [Review a signed monitoring plugin](docs/plugins.md) before enabling collection. [Connect local feeds and alerts](docs/operations-monitors.md) with the optional companion. |
 
 ## Before going live
 
