@@ -62,7 +62,8 @@ struct InsightsQuery {
 async fn insights(State(state): State<Arc<Admin>>, Query(query): Query<InsightsQuery>) -> Response {
     let key = (query.history.unwrap_or(true), query.connections.unwrap_or(true));
     let mut cache = state.insights.lock().await;
-    if let Some((_, body)) = cache.get(&key).filter(|(at, _)| at.elapsed() < std::time::Duration::from_secs(2)) {
+    let revision = state.snapshot.load().version;
+    if let Some((_, _, body)) = cache.get(&key).filter(|(at, version, _)| *version == revision && at.elapsed() < std::time::Duration::from_secs(2)) {
         return Json(body.as_ref()).into_response();
     }
     let source = state.clone();
@@ -77,7 +78,7 @@ async fn insights(State(state): State<Arc<Admin>>, Query(query): Query<InsightsQ
     match result {
         Ok(body) => {
             let body = Arc::new(body);
-            cache.insert(key, (std::time::Instant::now(), body.clone()));
+            cache.insert(key, (std::time::Instant::now(), revision, body.clone()));
             Json(body.as_ref()).into_response()
         }
         Err(_) => fail("Telemetry sampling was interrupted.".into()),
@@ -432,12 +433,14 @@ pub(crate) async fn attach(state: &Arc<Admin>, name: &str, host: &str, upstream:
 }
 
 pub(crate) async fn attach_restoring(state: &Arc<Admin>, name: &str, host: &str, upstream: &str, saved: Option<&RouteSpec>) -> Response {
-    attach_with_certificate(state, name, host, upstream, saved, "", "").await
-}
-
-pub(crate) async fn attach_with_certificate(state: &Arc<Admin>, name: &str, host: &str, upstream: &str, saved: Option<&RouteSpec>, resolver: &str, email: &str) -> Response {
     if host.trim().is_empty() { return detach(state, name).await; }
     let _guard = state.write.lock().await;
+    attach_locked(state, name, host, upstream, saved, "", "").await
+}
+
+// Caller holds the configuration writer through ownership checks and commit.
+pub(super) async fn attach_locked(state: &Arc<Admin>, name: &str, host: &str, upstream: &str,
+    saved: Option<&RouteSpec>, resolver: &str, email: &str) -> Response {
     let mut config = state.snapshot.load().config.clone();
     let host = pinghub_match::normalize_host(host);
     if host.is_empty() || host.len() > 253 || host.split('.').any(|label| {
@@ -506,7 +509,7 @@ pub(crate) fn choose_certificate(state: &Admin, config: &mut pinghub_config::Con
     Ok(())
 }
 
-fn owned(config: &pinghub_config::Config, name: &str) -> Result<bool, String> {
+pub(super) fn owned(config: &pinghub_config::Config, name: &str) -> Result<bool, String> {
     let route = config.http.routers.get(name);
     let service = config.http.services.get(name);
     let Some(owner) = config.managed_routes.get(name) else {
@@ -576,6 +579,10 @@ fn remove_route(config: &mut pinghub_config::Config, name: &str) -> Result<bool,
 
 pub(crate) async fn detach(state: &Arc<Admin>, name: &str) -> Response {
     let _guard = state.write.lock().await;
+    detach_locked(state, name).await
+}
+
+pub(super) async fn detach_locked(state: &Arc<Admin>, name: &str) -> Response {
     let mut config = state.snapshot.load().config.clone();
     match remove_route(&mut config, name) {
         Ok(true) => crate::commit_locked(state, config).await,

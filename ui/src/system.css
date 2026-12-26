@@ -109,6 +109,11 @@ body { background: linear-gradient(151deg, var(--panel-2), var(--bg) 45rem); }
 .system-signal[data-tone="idle"] .signal-light { opacity: .55; }
 .signal-light[data-fault="false"] { color: var(--ok); }
 .signal-light[data-fault="true"] { color: var(--bad); }
+.signal-light[data-muted="true"] { color: var(--muted); box-shadow: none; }
+.probe-result small { display: block; margin-top: 3px; color: var(--muted); font-variant-numeric: tabular-nums; }
+.telemetry-loss { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px 18px; padding: 10px 14px;
+  border-inline-start: 2px solid var(--bad); font-size: .84rem; }
+.telemetry-loss a { margin-inline-start: auto; }
 .system-instruments {
   display: grid; grid-template-columns: minmax(195px, .82fr) minmax(0, 2.23fr) minmax(180px, .74fr);
   gap: 12px; margin-bottom: 14px; align-items: stretch;

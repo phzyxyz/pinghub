@@ -91,8 +91,12 @@ fn boot() -> anyhow::Result<()> {
     let logs = Arc::new(LogHub::open(&root));
     logs.set_enabled(config.observe.access_log);
     let (traces, trace_inbox) = TraceHub::open();
-    traces.set_endpoint(&config.observe.traces);
-    let _ = traces.set_ca_pem(&config.observe.traces_ca_pem);
+    // Older configurations could contain an unusable private collector CA.
+    // Keep serving traffic and never fall back to public trust for that target.
+    match pinghub_observe::TraceTarget::prepare(&config.observe.traces, &config.observe.traces_ca_pem) {
+        Ok(target) => traces.configure(target),
+        Err(reason) => eprintln!("Trace export disabled. {reason}. Review observe.tracesCaPem."),
+    }
     let chain = Arc::new(ChainEnv::new());
 
     let user = env::var("PINGHUB_ADMIN_USER").unwrap_or_else(|_| "admin".into());

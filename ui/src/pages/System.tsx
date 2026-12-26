@@ -24,7 +24,10 @@ export function SystemPage({ viewer }: { viewer: boolean }) {
       setError("");
       if (next.system) setCpuTrail((history) => [...history.slice(-31), next.system!.cpuPercent]);
     } catch (failure) {
-      if (!signal.aborted) setError((failure as Error).message);
+      if (signal.aborted) return;
+      setData(undefined);
+      setCpuTrail([]);
+      setError((failure as Error).message);
     }
   });
 
@@ -46,6 +49,13 @@ export function SystemPage({ viewer }: { viewer: boolean }) {
   const certificateFaults = data?.certificateAlerts ?? certificates.filter((record) => record.attention).length;
   const upstreamFaults = data?.degraded ?? 0;
   const faultCount = upstreamFaults + certificateFaults;
+  const total = data?.upstreamCount ?? data?.upstreams.length ?? 0;
+  const passive = data?.unchecked ?? data?.upstreams.filter((peer) => !peer.activeCheck).length ?? 0;
+  const waiting = data?.checking ?? 0;
+  const summary = !data ? "—" : upstreamFaults ? upstreamFaults + " alerts" : !total ? "None"
+    : waiting ? waiting + " checking" : passive === total ? "Passive only"
+    : passive ? (total - passive) + " checked · " + passive + " passive" : "Healthy";
+  const loss = data?.telemetryLoss;
   const status = error ? "Telemetry unavailable" : !data ? "Connecting" : faultCount ? "Attention needed" : "Telemetry online";
 
   return <div className="system-screen">
@@ -55,7 +65,7 @@ export function SystemPage({ viewer }: { viewer: boolean }) {
       <div className="system-signal" data-tone={error || faultCount ? "fault" : data ? "online" : "idle"}>
         <span className="signal-light" aria-hidden="true" />
         {faultCount && !error && !viewer ? <>
-          {upstreamFaults > 0 && <a href="#/services">{upstreamFaults} degraded</a>}
+          {upstreamFaults > 0 && <a href="#/services">{upstreamFaults} upstream {upstreamFaults === 1 ? "alert" : "alerts"}</a>}
           {certificateFaults > 0 && <a href="#/certificates">{certificateFaults} certificate {certificateFaults === 1 ? "alert" : "alerts"}</a>}
         </> : status}
       </div>
@@ -131,11 +141,14 @@ export function SystemPage({ viewer }: { viewer: boolean }) {
         <header className="instrument-label"><HardwareIcon kind="health" /><h2>Health</h2></header>
         <div className="health-overview" data-fault={faultCount > 0}>
           <div className="meter-number">{data ? faultCount : "—"}</div>
-          <p>{data ? faultCount ? "Issues to review" : "No issues detected" : "Awaiting telemetry"}</p>
+          <p>{data ? faultCount ? "Issues to review" : waiting ? "Checks in progress" : "No alerts" : error ? "Telemetry unavailable" : "Awaiting telemetry"}</p>
         </div>
         <dl className="health-summary">
-          <div><dt>Upstreams</dt><dd><span className="signal-light" data-fault={upstreamFaults > 0} />{data ? upstreamFaults ? upstreamFaults + " degraded" : (data.upstreamCount ?? data.upstreams.length) ? "Healthy" : "None" : "—"}</dd></div>
-          <div><dt>Certificates</dt><dd><span className="signal-light" data-fault={certificateFaults > 0} />{certificateFaults ? certificateFaults + " need review" : data?.certificateCount || certificates.length || "—"}</dd></div>
+          <div><dt>Upstreams</dt><dd><span className="signal-light" data-fault={upstreamFaults > 0}
+            data-muted={!upstreamFaults && (!total || !!waiting || !!passive)} />{summary}</dd></div>
+          <div><dt>Certificates</dt><dd><span className="signal-light" data-fault={certificateFaults > 0}
+            data-muted={!certificateFaults && !(data?.certificateCount || certificates.length)} />
+            {certificateFaults ? certificateFaults + " need review" : data?.certificateCount || certificates.length || "—"}</dd></div>
         </dl>
         {!!certificateFaults && <ul className="certificate-notices">{certificates.filter((record) => record.attention).slice(0, 4).map((record) =>
           <li key={record.name}>{record.name} <strong>{record.daysLeft < 0 ? "Expired" : record.daysLeft + " d"}</strong></li>
@@ -146,20 +159,48 @@ export function SystemPage({ viewer }: { viewer: boolean }) {
       </article>
     </section>
 
+    {!viewer && loss && Object.values(loss).some((value) => value > 0) && <aside className="telemetry-loss">
+      <strong>Since startup</strong>
+      {!!(loss.logDrops || loss.logErrors) && <span>Logs · {loss.logDrops} dropped · {loss.logErrors} write errors</span>}
+      {!!(loss.traceDrops || loss.traceFailures) && <span>Spans · {loss.traceDrops} dropped · {loss.traceFailures} failed to export</span>}
+      <a href="#/diagnostics">Diagnostics →</a>
+    </aside>}
     {!viewer && <section className="instrument upstream-ledger">
       <header className="instrument-heading"><span className="instrument-label"><HardwareIcon kind="network" /><h2>Upstreams</h2></span>
         <a href="#/services" className="instrument-link">Manage services <span aria-hidden="true">→</span></a></header>
       <div className="upstream-scroll" tabIndex={0} aria-label="Upstream table">
-        <table><thead><tr><th>Service</th><th>Endpoint</th><th>Health</th><th>Active</th><th>Failures</th></tr></thead>
+        <table><thead><tr><th>Service</th><th>Endpoint</th><th>Health</th><th>In flight</th><th>Transport failures</th></tr></thead>
           <tbody>{data?.upstreams.map((item) => <tr key={item.service + item.url}>
             <td>{item.service}</td><td className="mono">{item.url}</td>
-            <td><span className="signal-light" data-fault={!item.healthy} /> {item.healthy ? "Ready" : "Degraded"}</td>
+            <td><Readiness peer={item} now={data?.sampledAt} /></td>
             <td>{item.inFlight}</td><td>{item.fails}</td>
           </tr>)}</tbody></table>
       </div>
-      {!data?.upstreams.length && <p className="sub">{data ? "No upstreams configured." : "Waiting for upstream data."}</p>}
+      {data && total > data.upstreams.length && <p className="sub">Showing {data.upstreams.length} of {total} endpoints, alerts first.</p>}
+      {!data?.upstreams.length && <p className="sub">{data ? "No upstream samples." : error ? "Upstream data unavailable." : "Waiting for upstream data."}</p>}
     </section>}
   </div>;
+}
+
+const probeErrors: Record<string, string> = {
+  timeout: "Timed out", connect: "Connection failed", proxy: "PROXY failed", tls: "TLS failed",
+  write: "Write failed", response: "Invalid response",
+};
+
+function Readiness({ peer, now }: { peer: Overview["upstreams"][number]; now?: number }) {
+  const probe = peer.probe;
+  const stale = probe && now != null && (now > probe.staleAfter || now < probe.checkedAt);
+  const reason = probe?.failure;
+  const label = stale ? "Overdue" : reason === "status" ? "HTTP " + probe?.status
+    : reason ? probeErrors[reason] ?? "Check failed" : !peer.healthy ? "Transport fault"
+    : probe ? "Ready" : peer.activeCheck ? "Checking" : "Passive";
+  const fault = !!(stale || reason || !peer.healthy);
+  return <span className="probe-result" title={probe?.lastFailureAt
+    ? "Last failed check " + new Date(probe.lastFailureAt * 1000).toLocaleString() : undefined}>
+    <span className="signal-light" data-fault={fault} data-muted={!fault && !probe} /> {label}{probe?.blocked && " · Out of rotation"}
+    {probe && <small>{probe.elapsedMs} ms{now != null && now >= probe.checkedAt && " · " + (now - probe.checkedAt) + "s ago"}
+      {probe.consecutiveFailures > 0 && " · " + probe.consecutiveFailures + " failed"}</small>}
+  </span>;
 }
 
 function TrafficScope({ mode, points }: { mode: ScopeMode; points: Point[] }) {

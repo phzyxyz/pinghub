@@ -19,6 +19,8 @@ pub struct Slot {
     pub target: UpstreamTarget,
     pub weight: AtomicU32,
     pub healthy: AtomicBool,
+    // A completed request must not clear a failed readiness probe.
+    pub(crate) probe_blocked: AtomicBool,
     pub inflight: AtomicUsize,
     pub fails: AtomicU64,
     pub fail_limit: AtomicU64,
@@ -913,7 +915,7 @@ fn mono_ms() -> u64 {
 
 fn circuit_closed(slot: &Slot) -> bool {
     let until = slot.open_until_ms.load(Ordering::Acquire);
-    until == 0 || mono_ms() >= until
+    !slot.probe_blocked.load(Ordering::Relaxed) && (until == 0 || mono_ms() >= until)
 }
 
 fn pick_one(
@@ -1047,6 +1049,7 @@ impl Slot {
             target,
             weight: AtomicU32::new(weight.max(1)),
             healthy: AtomicBool::new(healthy),
+            probe_blocked: AtomicBool::new(false),
             inflight: AtomicUsize::new(0),
             fails: AtomicU64::new(0),
             fail_limit: AtomicU64::new(fail_limit.max(1)),

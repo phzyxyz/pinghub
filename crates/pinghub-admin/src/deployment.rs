@@ -18,7 +18,7 @@ use tokio::process::Command;
 
 use crate::{
     fresh_token,
-    host::{attach_with_certificate, detach},
+    host::{attach_locked, detach, detach_locked, owned},
     msg, Admin,
 };
 
@@ -212,6 +212,19 @@ struct Revision {
     slot: Option<String>,
 }
 
+// Persist only route ownership, never a copy of credentials or policy.
+#[derive(Deserialize, Serialize)]
+struct RouteChange {
+    before: Option<pinghub_config::ManagedRoute>,
+    after: Option<pinghub_config::ManagedRoute>,
+}
+
+impl RouteChange {
+    fn accepts(&self, live: Option<&pinghub_config::ManagedRoute>) -> bool {
+        live == self.before.as_ref() || live == self.after.as_ref()
+    }
+}
+
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Record {
@@ -220,6 +233,8 @@ struct Record {
     current: Option<Revision>,
     previous: Option<Revision>,
     pending: Option<Revision>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    route_change: Option<RouteChange>,
     events: Vec<Event>,
     #[serde(default)]
     stopped: bool,
@@ -483,6 +498,18 @@ fn record_present(dir: &Path) -> bool {
 
 fn all(root: &Path) -> Vec<Record> {
     inventory(root).0
+}
+
+pub(super) async fn recovery_counts(state: &Admin) -> Option<(usize, usize)> {
+    let root = root(state);
+    tokio::task::spawn_blocking(move || {
+        if let Err(error) = std::fs::read_dir(&root) {
+            if error.kind() != std::io::ErrorKind::NotFound { return (0, 1); }
+        }
+        let (records, unreadable) = inventory(&root);
+        let interrupted = records.iter().filter(|record| record.phase() == "recoveryRequired").count();
+        (interrupted, unreadable)
+    }).await.ok()
 }
 
 fn inventory(root: &Path) -> (Vec<Record>, usize) {
@@ -946,6 +973,7 @@ async fn save(State(state): State<Arc<Admin>>, Json(draft): Json<Draft>) -> Resp
             operation: None,
             retired: false,
             saved_route: None,
+            route_change: None,
         },
     };
     record.last_request = None;
@@ -1111,15 +1139,49 @@ async fn execute(
     if record.current.is_none() && revision.spec.existing.is_empty() {
         check_project_available(&record.name, &revision).await?;
     }
+    let route = format!("deployment-{}", record.name);
+    let before = state.snapshot.load().config.managed_routes.get(&route).cloned();
+    if record.current.is_none() && before.is_some() {
+        return Err("A managed route already occupies this deployment name.".into());
+    }
     record.pending = Some(revision.clone());
-    record.event(
-        root,
-        "starting",
-        "Starting the selected revision and checking readiness",
-    )?;
-    activate(state, root, &record.name, &revision).await?;
+    if let Err(error) = record.event(
+        root, "starting", "Starting the selected revision and checking readiness",
+    ) {
+        record.pending = None;
+        return Err(error);
+    }
+    if let Some(endpoint) = prepare_revision(root, &record.name, &revision).await? {
+        let spec = &revision.spec;
+        let after = destination(spec, &endpoint);
+        {
+            let _write = state.write.lock().await;
+            if state.snapshot.load().config.managed_routes.get(&route) != before.as_ref() {
+                return Err("The route changed during startup. Review its destination.".into());
+            }
+            record.route_change = Some(RouteChange { before, after });
+            record.persist(root)?;
+            switch_locked(state, &route, spec, &endpoint, None).await?;
+        }
+        if record.current.is_some() && !spec.hostname.is_empty() {
+            // Keep the previous project alive until a second, independent connection succeeds.
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            http_ready(&format!("{endpoint}{}", spec.readiness), 2).await
+                .map_err(|reason| format!("Replacement failed after route activation. {reason}"))?;
+        }
+    }
     let _gate = state.deployment.lock().await;
+    let write = state.write.lock().await;
+    if let Some(change) = &record.route_change {
+        let snapshot = state.snapshot.load_full();
+        owned(&snapshot.config, &route)?;
+        if snapshot.config.managed_routes.get(&route) != change.after.as_ref() {
+            return Err("The deployment destination changed during verification.".into());
+        }
+    }
     let prior = record.current.clone();
+    let draft = record.draft.clone();
+    let publisher = record.publisher.clone();
     if rollback {
         record.draft = revision.spec.clone();
     }
@@ -1131,12 +1193,17 @@ async fn execute(
     let older = record.previous.clone();
     record.previous = record.current.replace(revision.clone());
     record.pending = None;
+    let change = record.route_change.take();
     if let Err(error) = record.event(root, "healthy", "Readiness checks passed") {
+        record.route_change = change;
+        record.draft = draft;
+        record.publisher = publisher;
         record.current = prior;
         record.previous = older;
         record.pending = Some(revision);
         return Err(error);
     }
+    drop(write);
     if let Some(prior) = &prior {
         if separate_projects(prior, &revision) {
             if let Err(error) = stop_revision(root, &record.name, prior).await {
@@ -1155,10 +1222,11 @@ async fn execute(
 
 async fn recover(state: &Arc<Admin>, root: &Path, record: &mut Record, message: impl Into<String>) {
     let message = message.into();
-    if record.event(root, "reverting", message.clone()).is_err() {
-        return;
-    }
+    // The pending revision is already durable. A full journal must not
+    // prevent us from restoring traffic to the last working application.
+    let _ = record.event(root, "reverting", message.clone());
     let result = async {
+        let route = format!("deployment-{}", record.name);
         if let Some(previous) = &record.current {
             if previous.spec.existing.is_empty() {
                 ensure_credentials(
@@ -1167,7 +1235,28 @@ async fn recover(state: &Arc<Admin>, root: &Path, record: &mut Record, message: 
                     &previous.spec,
                 )?;
             }
-            activate(state, root, &record.name, previous).await?;
+            if let Some(endpoint) = prepare_revision(root, &record.name, previous).await? {
+                let _write = state.write.lock().await;
+                let snapshot = state.snapshot.load_full();
+                let live = snapshot.config.managed_routes.get(&route);
+                if let Some(change) = &record.route_change {
+                    if !change.accepts(live) || (live.is_none() && change.before.is_some()) {
+                        return Err("Route changed or was removed. Review its destination and access policy before restoring.".into());
+                    }
+                    switch_locked(state, &route, &previous.spec, &endpoint, None).await?;
+                } else if live != destination(&previous.spec, &endpoint).as_ref() {
+                    return Err("Cannot confirm the prior route. Review it before stopping the candidate.".into());
+                }
+            }
+        } else {
+            let _write = state.write.lock().await;
+            let snapshot = state.snapshot.load_full();
+            if let Some(live) = snapshot.config.managed_routes.get(&route) {
+                if !record.route_change.as_ref().is_some_and(|c| c.before.is_none() && c.after.as_ref() == Some(live))
+                    || !detach_locked(state, &route).await.status().is_success() {
+                    return Err("Review the first deployment route before stopping its application.".into());
+                }
+            }
         }
         if let Some(pending) = &record.pending {
             if record
@@ -1184,6 +1273,7 @@ async fn recover(state: &Arc<Admin>, root: &Path, record: &mut Record, message: 
     match result {
         Ok(()) => {
             record.pending = None;
+            record.route_change = None;
             record.reset_publisher_draft();
             let _ = record.event(
                 root,
@@ -1611,13 +1701,25 @@ fn separate_projects(left: &Revision, right: &Revision) -> bool {
     left.spec.existing.is_empty() && right.spec.existing.is_empty() && left.slot != right.slot
 }
 
-async fn activate(
-    state: &Arc<Admin>,
-    root: &Path,
-    name: &str,
-    revision: &Revision,
-) -> Result<(), String> {
-    activate_with_route(state, root, name, revision, None).await
+fn destination(spec: &Spec, endpoint: &str) -> Option<pinghub_config::ManagedRoute> {
+    (!spec.hostname.is_empty()).then(|| pinghub_config::ManagedRoute {
+        host: pinghub_match::normalize_host(&spec.hostname),
+        upstream: endpoint.to_owned(),
+    })
+}
+
+async fn switch_locked(state: &Arc<Admin>, route: &str, spec: &Spec, endpoint: &str,
+    saved: Option<&pinghub_config::Router>) -> Result<(), String> {
+    let response = if spec.hostname.is_empty() {
+        detach_locked(state, route).await
+    } else {
+        attach_locked(state, route, &spec.hostname, endpoint, saved,
+            &spec.certificate_resolver, &spec.acme_email).await
+    };
+    if !response.status().is_success() {
+        return Err("Application reached readiness, but Pinghub could not update its route.".into());
+    }
+    Ok(())
 }
 
 // A missing executable cannot recover by retrying an HTTP check.
@@ -1650,6 +1752,19 @@ async fn activate_with_route(
     revision: &Revision,
     saved: Option<&pinghub_config::Router>,
 ) -> Result<(), String> {
+    let route = format!("deployment-{name}");
+    let before = state.snapshot.load().config.managed_routes.get(&route).cloned();
+    if let Some(endpoint) = prepare_revision(root, name, revision).await? {
+        let _write = state.write.lock().await;
+        if state.snapshot.load().config.managed_routes.get(&route) != before.as_ref() {
+            return Err("Route changed during startup.".into());
+        }
+        switch_locked(state, &route, &revision.spec, &endpoint, saved).await?;
+    }
+    Ok(())
+}
+
+async fn prepare_revision(root: &Path, name: &str, revision: &Revision) -> Result<Option<String>, String> {
     let spec = &revision.spec;
     let recipe = validate(spec)?;
     let endpoint = if !spec.existing.is_empty() {
@@ -1665,22 +1780,20 @@ async fn activate_with_route(
         )
         .map_err(|_| "Could not write the selected Compose revision.")?;
         let mut command = engine_command(spec.engine, root, name, slot);
-        command
-            .args(["up", "-d", "--no-build"])
-            // A detached runtime can keep the Compose provider's output pipes open.
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        run(
+        // A detached runtime can keep the Compose provider's output pipes open.
+        command.args(["up", "-d", "--no-build"]);
+        run_command(
             command,
+            false,
             150,
             "Compose could not activate the selected revision.",
         )
         .await?;
         if recipe.id == "worker" {
-            return lifecycle::wait_worker(spec.engine, name, revision.slot.as_deref()).await;
+            return lifecycle::wait_worker(spec.engine, name, revision.slot.as_deref()).await.map(|_| None);
         }
         if recipe.private {
-            return wait_private_service(spec.engine, name, recipe).await;
+            return wait_private_service(spec.engine, name, recipe).await.map(|_| None);
         }
         let document: Value = serde_yaml::from_str(&revision.compose)
             .map_err(|_| "The stored Compose bundle could not be read.")?;
@@ -1712,30 +1825,7 @@ async fn activate_with_route(
         }
         tokio::time::sleep(Duration::from_millis(650)).await;
     }
-    let route = format!("deployment-{name}");
-    let changed = if !spec.hostname.is_empty() {
-        attach_with_certificate(state, &route, &spec.hostname, &endpoint, saved, &spec.certificate_resolver, &spec.acme_email)
-            .await
-            .status()
-            .is_success()
-    } else if state
-        .snapshot
-        .load()
-        .config
-        .http
-        .routers
-        .contains_key(&route)
-    {
-        detach(state, &route).await.status().is_success()
-    } else {
-        true
-    };
-    if !changed {
-        return Err(
-            "Application reached readiness, but Pinghub could not update its route.".into(),
-        );
-    }
-    Ok(())
+    Ok(Some(endpoint))
 }
 
 async fn deployment_container(
@@ -1849,17 +1939,28 @@ pub async fn reconcile(state: Arc<Admin>) {
     }
 }
 
-async fn run(mut command: Command, seconds: u64, error: &str) -> Result<String, String> {
+async fn run(command: Command, seconds: u64, error: &str) -> Result<String, String> {
+    run_command(command, true, seconds, error).await
+}
+
+async fn run_command(mut command: Command, capture: bool, seconds: u64, error: &str) -> Result<String, String> {
+    use tokio::io::AsyncReadExt;
+    const LIMIT: usize = 256 * 1024;
     pinghub_private::strip_secrets(command.as_std_mut());
-    command.stdin(Stdio::null()).kill_on_drop(true);
-    let output = tokio::time::timeout(Duration::from_secs(seconds), command.output())
-        .await
+    command.stdin(Stdio::null()).stderr(Stdio::null()).kill_on_drop(true)
+        .stdout(if capture { Stdio::piped() } else { Stdio::null() });
+    let mut child = command.spawn().map_err(|_| error.to_owned())?;
+    let task = async {
+        let mut bytes = Vec::new();
+        if let Some(stdout) = child.stdout.take() {
+            stdout.take((LIMIT + 1) as u64).read_to_end(&mut bytes).await.map_err(|_| error.to_owned())?;
+            if bytes.len() > LIMIT { return Err(format!("{error} Output exceeded 256 KiB.")); }
+        }
+        if !child.wait().await.map_err(|_| error.to_owned())?.success() { return Err(error.to_owned()); }
+        String::from_utf8(bytes).map_err(|_| error.to_owned())
+    };
+    tokio::time::timeout(Duration::from_secs(seconds), task).await
         .map_err(|_| format!("{error} The operation timed out."))?
-        .map_err(|_| error.to_owned())?;
-    if !output.status.success() || output.stdout.len() > 256 * 1024 {
-        return Err(error.into());
-    }
-    String::from_utf8(output.stdout).map_err(|_| error.into())
 }
 
 pub(crate) fn workloads(state: &Admin) -> Vec<(String, &'static str, String)> {
@@ -1906,6 +2007,18 @@ pub(crate) async fn database_counters(state: &Admin, name: &str) -> Option<(u64,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recovery_only_accepts_the_recorded_route_owners() {
+        let owner = |port| pinghub_config::ManagedRoute {
+            host: "app.localhost".into(), upstream: format!("http://127.0.0.1:{port}"),
+        };
+        let change = RouteChange { before: Some(owner(80)), after: Some(owner(81)) };
+        let encoded = serde_json::to_vec(&change).unwrap();
+        let change: RouteChange = serde_json::from_slice(&encoded).unwrap();
+        assert!(change.accepts(Some(&owner(80))) && change.accepts(Some(&owner(81))));
+        assert!(!change.accepts(Some(&owner(82))) && !change.accepts(None));
+    }
 
     #[test]
     fn deployment_choices_are_generic_apps_or_private_infrastructure() {

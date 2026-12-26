@@ -96,6 +96,20 @@ pub(crate) async fn run(State(state): State<Arc<Admin>>) -> Response {
         pinghub_config::write_atomic(&probe, b"").is_ok() && std::fs::remove_file(&probe).is_ok()
     });
     let pending = state.host.list_stacks().iter().filter(|record| record.recovery_required).count();
+    let deployments = match crate::deployment::recovery_counts(&state).await {
+        Some((interrupted, unreadable)) => check("Deployment recovery",
+            if interrupted + unreadable == 0 { "pass" } else { "warning" },
+            format!("{interrupted} require recovery · {unreadable} unreadable records")),
+        None => check("Deployment recovery", "warning", "Could not read deployment records"),
+    };
+    let loss = crate::telemetry_loss(&state);
+    let disabled = !snapshot.config.observe.traces.trim().is_empty() && !state.traces.enabled();
+    let tracing = if disabled || loss.trace_drops > 0 || loss.trace_failures > 0 { "warning" }
+        else if state.traces.enabled() { "pass" } else { "skipped" };
+    let peers = state.metrics.upstream_stats();
+    let active = peers.iter().filter(|p| p.active_check).count();
+    let waiting = peers.iter().filter(|p| p.active_check && p.probe.is_none()).count();
+    let warnings = peers.iter().filter(|p| p.active_check && p.needs_attention(now as u64)).count();
     Json(Report {
         build: build(),
         at_unix: now,
@@ -104,6 +118,12 @@ pub(crate) async fn run(State(state): State<Arc<Admin>>) -> Response {
             check("Configuration storage", if writable { "pass" } else { "fail" },
                 format!("{} · live revision {}", config.display(), snapshot.version)),
             check("Stack recovery", if pending == 0 { "pass" } else { "warning" }, format!("{pending} interrupted changes")),
+            deployments,
+            check("Active readiness", if warnings > 0 { "warning" } else if active == 0 || waiting > 0 { "skipped" } else { "pass" },
+                format!("{active} monitored · {waiting} awaiting a result · {warnings} need attention")),
+            check("Trace delivery", tracing,
+                if disabled { "Trace export disabled. Check the collector URL and CA.".to_owned() }
+                else { format!("Since startup · {} spans dropped · {} spans failed to export", loss.trace_drops, loss.trace_failures) }),
             check("Access log", log_status,
                 format!("{dropped} dropped · {errors} write errors · last recorded event (Unix ms) {last}")),
             certificates,
