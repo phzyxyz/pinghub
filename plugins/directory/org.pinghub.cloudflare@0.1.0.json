@@ -27,7 +27,7 @@
     "Windows"
   ],
   "requires": "External operations feed",
-  "reviewDate": "2026-12-27",
+  "reviewDate": "2026-12-26",
   "changes": "Initial offline pilot",
   "status": "experimental"
 }

@@ -3,7 +3,6 @@ import argparse
 import base64
 import concurrent.futures
 import contextlib
-import datetime
 import email.message
 import hashlib
 import http.client as client
@@ -80,7 +79,8 @@ def exclusive(folder):
     path = folder / "run.lock"
     if path.exists() or path.is_symlink():
         private(path)
-    with path.open("a+b") as f:
+    with open(path, "a+b", opener=lambda name, flags: os.open(
+            name, flags | getattr(os, "O_NOFOLLOW", 0), 0o600)) as f:
         if os.name == "nt":
             import msvcrt
             f.seek(0)
@@ -171,6 +171,10 @@ def containers(c):
            "{{.HostConfig.Memory}}|{{if .State.Health}}{{.State.Health.Status}}{{end}}")
     if engine == "podman":
         fmt = fmt.replace(".Id", ".ID")
+    else:
+        # Docker omits Health entirely when the container has no healthcheck.
+        fmt = fmt.replace("{{if .State.Health}}{{.State.Health.Status}}{{end}}",
+                          '{{with index .State "Health"}}{{.Status}}{{end}}')
     ident, running, count, oom, cap, health = command(
         [engine, "container", "inspect", "--format", fmt, name]).split("|")
     require(re.fullmatch("[a-f0-9]{12,64}", ident) and running in ("true", "false"))
@@ -345,9 +349,6 @@ def numeric(x):
 
 def validate(cfg):
     require(isinstance(cfg,dict) and set(cfg) <= {"feeds","state","sources","channels","rules"})
-    for k in ("feeds","state"):
-        require(Path(cfg[k]).is_absolute())
-    require(Path(cfg["feeds"]).resolve() != Path(cfg["state"]).resolve())
     for name in ("sources","channels"):
         require(isinstance(cfg.get(name,{}),dict))
     require(isinstance(cfg.get("rules",[]),list))
@@ -373,6 +374,10 @@ def validate(cfg):
             require(c.get("tls",True) or c["host"] in ("127.0.0.1","::1"))
             require("user" not in c or re.fullmatch("[a-zA-Z0-9_][a-zA-Z0-9_.-]*",c["user"]))
             require(type(c.get("port",6379)) is int and 0<c.get("port",6379)<65536)
+    if active:
+        for k in ("feeds", "state"):
+            require(Path(cfg[k]).is_absolute())
+        require(Path(cfg["feeds"]).resolve() != Path(cfg["state"]).resolve())
     channels = cfg.get("channels",{})
     require(len(channels) <= 8)
     enabled = set()

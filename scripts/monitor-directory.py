@@ -8,7 +8,7 @@ import re
 import subprocess
 import tempfile
 from urllib.parse import urlsplit
-from datetime import date
+from datetime import date, datetime, timezone
 
 ROOT = Path(__file__).resolve().parents[1]
 RECORDS = ROOT/'plugins/directory'
@@ -37,7 +37,7 @@ def initial(record, commit):
     record.update(purpose=purpose,maintainer='Phzyx',issues=repo+'/issues',security=repo+'/security/policy',
                   license='Apache-2.0',sourceURL=repo+'/tree/'+commit+'/plugins/'+name,commit=commit,
                   artifact='builtin:'+record['digest'],testedHosts=[],platforms=['Linux','macOS','Windows'],
-                  requires=requires,reviewDate=date.today().isoformat(),changes='Initial offline pilot',status='experimental')
+                  requires=requires,reviewDate=datetime.now(timezone.utc).date().isoformat(),changes='Initial offline pilot',status='experimental')
     path=RECORDS/(record['id']+'@'+record['version']+'.json')
     with path.open('x') as f:
         json.dump(record,f,indent=2)
@@ -56,7 +56,7 @@ def validate(record, info, size):
             if isinstance(x,str):
                 require(0<len(x)<=512 and x.isprintable() and x.strip()==x,'Invalid text '+k)
     require(record['status'] in schema['properties']['status']['enum'], 'Invalid review state')
-    require(date.fromisoformat(record['reviewDate'])<=date.today(),'Future review date')
+    require(date.fromisoformat(record['reviewDate'])<=datetime.now(timezone.utc).date(),'Future review date')
     require(re.fullmatch('[0-9a-f]{40}',record['commit']), 'Expected a full source commit')
     for k in ('sourceURL','issues','security','artifact'):
         if k=='artifact' and record[k]=='builtin:'+record['digest'] and record['id'] in SOURCES:

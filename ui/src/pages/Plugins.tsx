@@ -346,10 +346,13 @@ function ReviewPanel({review,old,busy,operate,finish}: {review:Review; old?:Entr
     <details><summary>Package details</summary><Signature info={info}/></details>
     {info.review?.bundled && feeds[m.id] && <details className="plug-hint">
       <summary>Connect this feed</summary>
-      <p>In the Pinghub source, copy <code>plugins/operations/example.json</code> to a private file.
-        Enable <code>{m.id.split(".").at(-1)}</code> there and run the companion from that directory.</p>
+      <p>Copy <code>plugins/operations/example.json</code> to a private file. Set the state and feed directories.
+        {m.id === "org.pinghub.delivery"
+          ? " Enable any source. Every collection writes notification health, even with no destinations."
+          : <> Enable <code>{m.id.split(".").at(-1)}</code> under <code>sources</code>.</>}</p>
+      <p>Run from <code>plugins/operations</code> after reviewing enabled channels. A run can send notifications.</p>
       <code>python3 -I ops.py once /path/to/private.json</code>
-      <p>Schedule it every minute. Pinghub reads only the resulting feed. Disable the schedule separately to stop collection and notifications.</p>
+      <p>Point <code>PINGHUB_PLUGIN_FEEDS</code> at the feed directory. Schedule the companion every minute. Stop its schedule separately to stop notifications.</p>
     </details>}
     {blocked && <p role="alert" className="warn">{blocked}</p>}
     {provider && !blocked && !trial && <div className="plug-enroll">

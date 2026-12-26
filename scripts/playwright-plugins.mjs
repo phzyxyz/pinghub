@@ -20,6 +20,7 @@ try {
     await button("Approve and install").click();
   }
   await button("Add monitor").click();
+  await page.locator(".plug-catalog").waitFor();
   assert.equal(await page.locator(".plug-catalog button").count(), 11);
   for (const theme of ["aurora","clean"]) {
     await page.evaluate(t=>document.documentElement.dataset.theme=t,theme);
@@ -28,6 +29,13 @@ try {
       assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth), width);
       if (shots && [1440,850,390].includes(width)) await page.screenshot({path:join(shots,"catalog-"+theme+"-"+width+".png"),fullPage:true});
     }
+  }
+  for (const [label, hint] of [["Notification health","Enable any source"], ["Storage health","Enable storage"]]) {
+    await page.getByRole("button", {name: new RegExp(label)}).click();
+    await page.getByText("Connect this feed", {exact:true}).click();
+    assert.ok((await page.locator(".plug-review .plug-hint").innerText()).includes(hint));
+    assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth), 320);
+    await button("Cancel").click();
   }
   await page.getByRole("button",{name:/System readings/}).click();
   await button("Check readings once").click();

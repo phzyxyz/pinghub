@@ -44,6 +44,13 @@ class Operations(unittest.TestCase):
         self.cycle(560)
         self.assertIsNotNone(json.loads(path.read_text())["growthBytesPerHour"])
 
+    def test_schedule_lock_reopens_privately(self):
+        for _ in range(2):
+            with ops.exclusive(self.state):
+                with self.assertRaises(OSError):
+                    with ops.exclusive(self.state):
+                        self.fail("Overlapping schedules must be refused")
+
     def test_private_inputs_and_redirect_refusal(self):
         path = self.folder/"secret"
         path.write_text("safe-test-value")

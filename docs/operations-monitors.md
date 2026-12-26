@@ -35,7 +35,7 @@ Set `PINGHUB_PLUGIN_FEEDS` on Pinghub to this feeds directory. Arrange read acce
 - Cloudflare needs a token scoped to one zone with analytics read access. Requests and errors cover one hostname and a delayed five-minute window. Adaptive analytics can be sampled. DNS and firewall counters are optional and depend on plan and grants. Firewall counters cover the zone.
 - Uptime Kuma reads an authenticated HTTPS metrics endpoint. Specify monitor IDs for selected checks. Check that the endpoint exports those labels. Absent certificate or uptime metrics remain unknown.
 
-Use `catalog.json` for metric IDs and units. A first reading, counter reset, long gap or container replacement can leave a rate unknown. Failures leave the last good feed timestamp intact. Use a rule on `unavailable` above 0 to detect failed collection. An external watchdog is needed to detect a stopped timer.
+Delivery health is an automatic output whenever a source runs. Do not add a delivery source. Use `catalog.json` for metric IDs and units. A first reading, counter reset, long gap or container replacement can leave a rate unknown. Failures leave the last good feed timestamp intact. Use a rule on `unavailable` above 0 to detect failed collection. An external watchdog is needed to detect a stopped timer.
 
 ## Notifications
 

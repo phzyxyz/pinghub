@@ -103,7 +103,7 @@ await check("access log records the proxied call and Why opens the router", asyn
 
 await check("overview shows the upstream healthy", async () => {
   await page.goto(`${BASE}/#/overview`);
-  await page.locator("tr", { hasText: "whoami" }).getByRole("cell", { name: "Ready", exact: true }).waitFor({ timeout: 12000 });
+  await page.locator("tr", { hasText: "whoami" }).getByRole("cell", { name: /^Ready\s*\d+(?:\.\d+)? ms\s*·\s*\d+s ago$/ }).waitFor({ timeout: 12000 });
 });
 
 const pipeline = `${MARK}pipe`;
