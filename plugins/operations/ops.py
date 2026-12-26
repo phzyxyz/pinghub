@@ -594,4 +594,3 @@ if __name__ == "__main__":
     except Exception as error:
         print("Operations check failed ("+type(error).__name__+"). Check configuration, private paths, schedule and state.",file=sys.stderr)
         sys.exit(2)
-

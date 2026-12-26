@@ -1,6 +1,6 @@
 # Production reliability and observability
 
-This candidate starts from main at `1c153bc`. The plugin candidate remains separate. The findings below come from source review. Native testing is pending.
+The changes originally reviewed against `1c153bc` are integrated with the [operations monitors](operations-monitors.md). The combined checks ran on native macOS, native Windows and an isolated Ubuntu container. The Linux checks did not use a native Ubuntu host.
 
 ## Findings and changes in one batch
 
