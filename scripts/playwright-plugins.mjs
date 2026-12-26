@@ -33,7 +33,7 @@ try {
   for (const [label, hint] of [["Notification health","Enable any source"], ["Storage health","Enable storage"]]) {
     await page.getByRole("button", {name: new RegExp(label)}).click();
     await page.getByText("Connect this feed", {exact:true}).click();
-    assert.ok((await page.locator(".plug-review .plug-hint").innerText()).includes(hint));
+    assert.ok((await page.locator(".plug-review details.plug-hint").innerText()).includes(hint));
     assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth), 320);
     await button("Cancel").click();
   }
