@@ -1,0 +1,18 @@
+{
+  "storage": ["Storage health","Free space, inode pressure and disk growth",[
+    ["usedPercent","Space used","%",73],["availableBytes","Available","bytes",1600000000],["totalBytes","Capacity","bytes",6000000000],["inodePercent","Inodes used","%",33],["growthBytesPerHour","Growth per hour","B/h",1923],["busyPercent","Device busy","%",35],["ioPressure","Host I/O stalls (10s)","%",2.3]]],
+  "containers": ["Container health","Docker or Podman health, limits and restarts",[
+    ["running","Running","0 or 1",1],["unhealthy","Health check failed","0 or 1",0],["restarts","Restarts","count",4],["newRestarts","Restarts since sample","count",0],["oomKilled","Last exit due to OOM","0 or 1",0],["cpuPercent","CPU","%",18],["memoryBytes","Memory used","bytes",22000000],["limitBytes","Configured memory limit","bytes",54000000],["memoryPercent","Memory against limit","%",41]]],
+  "postgres": ["PostgreSQL insights","Connections, long queries, transactions and replication",[
+    ["connections","Database sessions","sessions",23],["longQueries","Running over one second","queries",1],["transactions","Transactions","total",2000],["transactionsPerSecond","Transaction rate","txn/s",51],["deadlocks","Deadlocks","total",2],["replicas","Streaming replicas","count",1],["replayLag","Max reported replay lag","seconds",0.02]]],
+  "mysql": ["MySQL insights","Connection pressure, slow queries and replica health",[
+    ["connections","Connected threads","threads",10],["running","Running threads","threads",3],["questions","Client statements","total",1788],["queriesPerSecond","Client statement rate","req/s",40],["slowQueries","Slow queries","total",83],["newSlowQueries","New slow queries","count",2],["replicas","Replication channels","count",1],["failedChannels","Inactive receiver or applier","count",0]]],
+  "redis": ["Redis and Valkey","Memory, evictions, slow commands and replication",[
+    ["connections","Clients","clients",10],["ops","Command rate","ops/s",223],["memoryBytes","Memory used","bytes",1234500],["limitBytes","Configured max memory","bytes",64000000],["evicted","Evictions","total",5],["newEvictions","New evictions","count",0],["replicas","Connected replicas","count",1],["linkDown","Upstream link down","0 or 1",0],["slowLog","Retained slow log entries","count",5]]],
+  "cloudflare": ["Cloudflare edge","Traffic, cache hits, DNS and origin errors",[
+    ["requests","Edge requests (5 min)","requests",14381],["bytes","Edge transfer","bytes",11922334],["edgeErrors","Edge 5xx","responses",11],["originErrors","Origin 5xx","responses",6],["hitPercent","Cache hit share","%",66.4],["blocks","Firewall blocks (zone)","events",32],["dnsRecords","Host address or alias records","count",1],["proxied","Proxied records","count",1]]],
+  "kuma": ["Uptime Kuma","External reachability, response time and uptime",[
+    ["down","Down","monitors",0],["up","Up","monitors",14],["pending","Pending","monitors",0],["maintenance","Maintenance","monitors",2],["maxResponseMs","Slowest current response","ms",211],["minCertDays","Shortest certificate lifetime","days",24],["minUptime24h","Lowest 24 hour uptime","%",98.3]]],
+  "delivery": ["Notification health","Open incidents, delivery failures and retries",[
+    ["incidents","Open incidents","count",2],["unavailable","Failed collectors","count",1],["pending","Pending deliveries","count",1],["failed","Delivery failures","total",2],["delivered","Successful deliveries","total",11]]]
+}

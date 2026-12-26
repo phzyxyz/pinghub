@@ -1,0 +1,24 @@
+{
+  "data": {
+    "connections": 10,
+    "ops": 223,
+    "memoryBytes": 1234500,
+    "limitBytes": 64000000,
+    "evicted": 5,
+    "newEvictions": 0,
+    "replicas": 1,
+    "linkDown": 0,
+    "slowLog": 5
+  },
+  "expected": [
+    10,
+    223,
+    1234500,
+    64000000,
+    5,
+    0,
+    1,
+    0,
+    5
+  ]
+}

@@ -1,0 +1,20 @@
+{
+  "data": {
+    "usedPercent": 73,
+    "availableBytes": 1600000000,
+    "totalBytes": 6000000000,
+    "inodePercent": 33,
+    "growthBytesPerHour": 1923,
+    "busyPercent": 35,
+    "ioPressure": 2.3
+  },
+  "expected": [
+    73,
+    1600000000,
+    6000000000,
+    33,
+    1923,
+    35,
+    2.3
+  ]
+}

@@ -1,0 +1,20 @@
+{
+  "data": {
+    "connections": 0,
+    "longQueries": 0,
+    "transactions": 0,
+    "transactionsPerSecond": 0,
+    "deadlocks": 0,
+    "replicas": 0,
+    "replayLag": 0
+  },
+  "expected": [
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0
+  ]
+}

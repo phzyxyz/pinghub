@@ -1,0 +1,22 @@
+{
+  "data": {
+    "requests": 14381,
+    "bytes": 11922334,
+    "edgeErrors": 11,
+    "originErrors": 6,
+    "hitPercent": 66.4,
+    "blocks": 32,
+    "dnsRecords": 1,
+    "proxied": 1
+  },
+  "expected": [
+    14381,
+    11922334,
+    11,
+    6,
+    66.4,
+    32,
+    1,
+    1
+  ]
+}

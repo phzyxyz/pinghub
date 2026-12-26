@@ -1,0 +1,65 @@
+[
+  {
+    "label": "Running",
+    "unit": "0 or 1",
+    "inputs": [
+      "/running"
+    ]
+  },
+  {
+    "label": "Health check failed",
+    "unit": "0 or 1",
+    "inputs": [
+      "/unhealthy"
+    ]
+  },
+  {
+    "label": "Restarts",
+    "unit": "count",
+    "inputs": [
+      "/restarts"
+    ]
+  },
+  {
+    "label": "Restarts since sample",
+    "unit": "count",
+    "inputs": [
+      "/newRestarts"
+    ]
+  },
+  {
+    "label": "Last exit due to OOM",
+    "unit": "0 or 1",
+    "inputs": [
+      "/oomKilled"
+    ]
+  },
+  {
+    "label": "CPU",
+    "unit": "%",
+    "inputs": [
+      "/cpuPercent"
+    ]
+  },
+  {
+    "label": "Memory used",
+    "unit": "bytes",
+    "inputs": [
+      "/memoryBytes"
+    ]
+  },
+  {
+    "label": "Configured memory limit",
+    "unit": "bytes",
+    "inputs": [
+      "/limitBytes"
+    ]
+  },
+  {
+    "label": "Memory against limit",
+    "unit": "%",
+    "inputs": [
+      "/memoryPercent"
+    ]
+  }
+]

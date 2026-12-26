@@ -1,0 +1,22 @@
+{
+  "data": {
+    "requests": 0,
+    "bytes": 0,
+    "edgeErrors": 0,
+    "originErrors": 0,
+    "hitPercent": 0,
+    "blocks": 0,
+    "dnsRecords": 0,
+    "proxied": 0
+  },
+  "expected": [
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0
+  ]
+}

@@ -1,0 +1,24 @@
+{
+  "data": {
+    "connections": 0,
+    "ops": 0,
+    "memoryBytes": 0,
+    "limitBytes": 0,
+    "evicted": 0,
+    "newEvictions": 0,
+    "replicas": 0,
+    "linkDown": 0,
+    "slowLog": 0
+  },
+  "expected": [
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0
+  ]
+}

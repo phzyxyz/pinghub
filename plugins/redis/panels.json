@@ -1,0 +1,65 @@
+[
+  {
+    "label": "Clients",
+    "unit": "clients",
+    "inputs": [
+      "/connections"
+    ]
+  },
+  {
+    "label": "Command rate",
+    "unit": "ops/s",
+    "inputs": [
+      "/ops"
+    ]
+  },
+  {
+    "label": "Memory used",
+    "unit": "bytes",
+    "inputs": [
+      "/memoryBytes"
+    ]
+  },
+  {
+    "label": "Configured max memory",
+    "unit": "bytes",
+    "inputs": [
+      "/limitBytes"
+    ]
+  },
+  {
+    "label": "Evictions",
+    "unit": "total",
+    "inputs": [
+      "/evicted"
+    ]
+  },
+  {
+    "label": "New evictions",
+    "unit": "count",
+    "inputs": [
+      "/newEvictions"
+    ]
+  },
+  {
+    "label": "Connected replicas",
+    "unit": "count",
+    "inputs": [
+      "/replicas"
+    ]
+  },
+  {
+    "label": "Upstream link down",
+    "unit": "0 or 1",
+    "inputs": [
+      "/linkDown"
+    ]
+  },
+  {
+    "label": "Retained slow log entries",
+    "unit": "count",
+    "inputs": [
+      "/slowLog"
+    ]
+  }
+]
