@@ -1,0 +1,34 @@
+{
+  "id": "org.pinghub.hostinger-vps",
+  "version": "0.1.0",
+  "name": "Hostinger VPS",
+  "source": "hostinger",
+  "permissions": [
+    "provider.vm.details.read",
+    "provider.vm.metrics.read",
+    "dashboard.panel"
+  ],
+  "apiVersion": 1,
+  "publisher": "qmlyO871UliegobtV/JAkTwiWT+XRXEN90ggU9DDnbs=",
+  "digest": "dd87ef80258419f7eed92cbe4a97fcbc54e017f8ab44875e1075667324e6a3dd",
+  "bytes": 13786,
+  "fingerprint": "6ebb36edad1dcb3f4a20f03d4f2e99c7aa3b3848e36c64b7f83a86ae1f99aecc",
+  "purpose": "Compare VM CPU limits and throttling with local load.",
+  "maintainer": "Phzyx",
+  "issues": "https://github.com/phzyxyz/pinghub/issues",
+  "security": "https://github.com/phzyxyz/pinghub/security/policy",
+  "license": "Apache-2.0",
+  "sourceURL": "https://github.com/phzyxyz/pinghub/tree/00f55d8f1359b238b5f8a4fe272fb621aa697b5f/plugins/hostinger",
+  "commit": "00f55d8f1359b238b5f8a4fe272fb621aa697b5f",
+  "artifact": "builtin:dd87ef80258419f7eed92cbe4a97fcbc54e017f8ab44875e1075667324e6a3dd",
+  "testedHosts": [],
+  "platforms": [
+    "Linux",
+    "macOS",
+    "Windows"
+  ],
+  "requires": "Hostinger token file",
+  "reviewDate": "2026-12-23",
+  "changes": "Initial offline pilot",
+  "status": "experimental"
+}

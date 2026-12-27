@@ -1,0 +1,14 @@
+{
+  "data": {
+    "ageSeconds": 600,
+    "durationSeconds": 81,
+    "sizeBytes": 3401000,
+    "success": 1
+  },
+  "expected": [
+    600.0,
+    81.0,
+    3401000.0,
+    1.0
+  ]
+}

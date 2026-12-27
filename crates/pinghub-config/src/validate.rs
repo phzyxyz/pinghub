@@ -314,16 +314,16 @@ pub fn validate(config: &Config) -> Vec<ValidationError> {
             errors.push(err(&format!("{path}.streamTimeout"), "invalid duration"));
         }
         if let Some(health) = &lb.health_check {
-            if !health.path.starts_with('/') {
+            if !health.path.starts_with('/') || health.path.contains('#') || health.path.chars().any(|c| c.is_control() || c.is_whitespace()) {
                 errors.push(err(
                     &format!("{path}.healthCheck.path"),
-                    "path must start with /",
+                    "use a path starting with / without spaces, control characters or fragments",
                 ));
             }
-            if parse_duration(&health.interval).is_err() {
+            if !parse_duration(&health.interval).is_ok_and(|d| !d.is_zero() && std::time::Instant::now().checked_add(d).is_some()) {
                 errors.push(err(&format!("{path}.healthCheck.interval"), "invalid duration"));
             }
-            if parse_duration(&health.timeout).is_err() {
+            if !parse_duration(&health.timeout).is_ok_and(|d| !d.is_zero() && std::time::Instant::now().checked_add(d).is_some()) {
                 errors.push(err(&format!("{path}.healthCheck.timeout"), "invalid duration"));
             }
             for status in &health.statuses {
@@ -706,7 +706,7 @@ pub fn parse_upstream(raw: &str) -> Option<UpstreamTarget> {
         return None;
     };
     let (authority, _path) = rest.split_once('/').unwrap_or((rest, ""));
-    if authority.is_empty() || authority.contains('@') {
+    if authority.is_empty() || authority.contains('@') || authority.chars().any(|c| c.is_control() || c.is_whitespace()) {
         return None;
     }
     let (host, port) = if let Some(host) = authority.strip_prefix('[') {
@@ -779,31 +779,26 @@ pub fn parse_trace_endpoint(raw: &str) -> Option<(bool, String, u16, String)> {
     } else {
         return None;
     };
-    if rest.is_empty() || rest.contains([' ', '@']) {
+    if rest.is_empty() || rest.contains(['@', '#', '\\']) || rest.chars().any(|c| c.is_control() || c.is_whitespace()) {
         return None;
     }
-    let (authority, path) = match rest.split_once('/') {
-        Some((authority, path)) => (authority, format!("/{path}")),
-        None => (rest, "/v1/traces".into()),
-    };
-    if authority.is_empty() || path.contains(' ') {
-        return None;
-    }
-    let path = if path == "/" { "/v1/traces".into() } else { path };
-    let (host, port) = if let Some(host) = authority.strip_prefix('[') {
-        let (host, port) = host.split_once("]:")?;
-        (host.to_string(), port.parse().ok()?)
-    } else if let Some((host, port)) = authority.rsplit_once(':') {
-        if host.is_empty() {
-            return None;
-        }
-        (host.to_string(), port.parse().ok()?)
+    let (authority, path) = rest.split_once('/').unwrap_or((rest, ""));
+    if authority.contains('?') { return None; }
+    let path = if path.is_empty() { "/v1/traces".into() } else { format!("/{path}") };
+    let default = if tls { 443 } else { 4318 };
+    let (host, port) = if let Some(bracketed) = authority.strip_prefix('[') {
+        let (addr, suffix) = bracketed.split_once(']')?;
+        let ip = addr.parse::<std::net::Ipv6Addr>().ok()?;
+        let port = if suffix.is_empty() { default } else { suffix.strip_prefix(':')?.parse().ok()? };
+        (ip.to_string(), port)
     } else {
-        (authority.to_string(), if tls { 443 } else { 4318 })
+        if authority.contains(['[', ']']) { return None; }
+        match authority.split_once(':') {
+            Some((name, port)) => (name.to_owned(), port.parse().ok()?),
+            None => (authority.to_owned(), default),
+        }
     };
-    if host.is_empty() {
-        return None;
-    }
+    if host.is_empty() || port == 0 { return None; }
     Some((tls, host, port, path))
 }
 
@@ -852,6 +847,20 @@ http:
         servers:
           - url: http://127.0.0.1:3000
 "#;
+
+    #[test]
+    fn probe_inputs_and_collector_authorities_are_bounded() {
+        for field in [r#"path: "/ok\r\nHost: other""#, "path: /bad#fragment",
+            "path: /ok, interval: 0s", "path: /ok, timeout: 0s"] {
+            let yaml = OK.replace("strategy: roundRobin", &format!("healthCheck: {{{field}}}"));
+            assert!(load_yaml(&yaml).unwrap_err().iter().any(|e| e.path.contains("healthCheck")));
+        }
+        assert!(parse_upstream("http://invalid host:80").is_none());
+        assert_eq!(parse_trace_endpoint("https://[::1]/").unwrap().2, 443);
+        for value in ["http://host:0", "https://user@host", "http://host/path\r\nx", "http://[bad]:80"] {
+            assert!(parse_trace_endpoint(value).is_none());
+        }
+    }
 
     #[test]
     fn accepts_the_sample() {

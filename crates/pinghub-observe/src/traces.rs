@@ -9,7 +9,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use arc_swap::ArcSwap;
 use rustls::ClientConfig;
 use rustls::RootCertStore;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
+#[cfg(test)]
+use tokio::io::AsyncReadExt;
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, watch};
 use tokio_rustls::TlsConnector;
@@ -52,18 +54,43 @@ pub struct TraceSpan {
     pub upstream: String,
 }
 
+#[derive(Default)]
+pub struct TraceTarget {
+    endpoint: String,
+    roots: Option<Arc<RootCertStore>>,
+}
+
+impl TraceTarget {
+    pub fn prepare(endpoint: &str, pem: &str) -> Result<Self, &'static str> {
+        let endpoint = endpoint.trim();
+        if !endpoint.is_empty() && (parse_endpoint(endpoint).is_none()
+            || endpoint.chars().any(|c| c.is_control() || c.is_whitespace())) {
+            return Err("Invalid trace collector URL");
+        }
+        let roots = if pem.trim().is_empty() { None } else {
+            Some(Arc::new(roots_from_pem(pem.trim()).ok_or("Invalid trace collector CA")?))
+        };
+        Ok(Self { endpoint: endpoint.to_owned(), roots })
+    }
+}
+
+// A weak reference binds queued spans to a specific exporter revision without
+// retaining retired CA stores during an outage.
+type QueuedSpan = (std::sync::Weak<TraceTarget>, TraceSpan);
+
 pub struct TraceHub {
     enabled: AtomicBool,
-    endpoint: Arc<ArcSwap<String>>,
-    roots: Arc<ArcSwap<Option<Arc<RootCertStore>>>>,
-    tx: mpsc::Sender<TraceSpan>,
-    dropped: AtomicU64,
+    target: Arc<ArcSwap<TraceTarget>>,
+    tx: mpsc::Sender<QueuedSpan>,
+    dropped: Arc<AtomicU64>,
+    failed: Arc<AtomicU64>,
 }
 
 pub struct TraceInbox {
-    pub rx: mpsc::Receiver<TraceSpan>,
-    pub endpoint: Arc<ArcSwap<String>>,
-    pub roots: Arc<ArcSwap<Option<Arc<RootCertStore>>>>,
+    rx: mpsc::Receiver<QueuedSpan>,
+    target: Arc<ArcSwap<TraceTarget>>,
+    dropped: Arc<AtomicU64>,
+    failed: Arc<AtomicU64>,
 }
 
 impl TraceHub {
@@ -73,36 +100,39 @@ impl TraceHub {
 
     fn with_queue(queue: usize) -> (Arc<Self>, TraceInbox) {
         let (tx, rx) = mpsc::channel(queue.max(1));
-        let endpoint = Arc::new(ArcSwap::from_pointee(String::new()));
-        let roots = Arc::new(ArcSwap::from_pointee(None));
+        let target = Arc::new(ArcSwap::from_pointee(TraceTarget::default()));
+        let dropped = Arc::new(AtomicU64::new(0));
+        let failed = Arc::new(AtomicU64::new(0));
         let hub = Arc::new(Self {
             enabled: AtomicBool::new(false),
-            endpoint: endpoint.clone(),
-            roots: roots.clone(),
+            target: target.clone(),
             tx,
-            dropped: AtomicU64::new(0),
+            dropped: dropped.clone(),
+            failed: failed.clone(),
         });
-        (hub, TraceInbox { rx, endpoint, roots })
+        (hub, TraceInbox { rx, target, dropped, failed })
     }
 
+    pub fn configure(&self, target: TraceTarget) {
+        let enabled = !target.endpoint.is_empty();
+        self.target.store(Arc::new(target));
+        self.enabled.store(enabled, Ordering::Release);
+    }
+
+    pub fn failed_exports(&self) -> u64 {
+        self.failed.load(Ordering::Relaxed)
+    }
+
+    /// For callers changing only the endpoint. Use configure for combined updates.
     pub fn set_endpoint(&self, endpoint: &str) {
-        let endpoint = endpoint.trim().to_string();
-        let on = !endpoint.is_empty();
-        self.endpoint.store(Arc::new(endpoint));
-        self.enabled.store(on, Ordering::Release);
+        let Ok(mut target) = TraceTarget::prepare(endpoint, "") else { return };
+        target.roots = self.target.load().roots.clone();
+        self.configure(target);
     }
 
-    /// Empty PEM uses the public certificate authorities. A certificate replaces them.
     pub fn set_ca_pem(&self, pem: &str) -> bool {
-        let pem = pem.trim();
-        if pem.is_empty() {
-            self.roots.store(Arc::new(None));
-            return true;
-        }
-        let Some(roots) = roots_from_pem(pem) else {
-            return false;
-        };
-        self.roots.store(Arc::new(Some(Arc::new(roots))));
+        let Ok(next) = TraceTarget::prepare(&self.target.load().endpoint, pem) else { return false };
+        self.configure(next);
         true
     }
 
@@ -138,7 +168,7 @@ impl TraceHub {
         if !self.enabled() {
             return false;
         }
-        match self.tx.try_send(span) {
+        match self.tx.try_send((Arc::downgrade(&self.target.load()), span)) {
             Ok(()) => true,
             Err(_) => {
                 self.dropped.fetch_add(1, Ordering::Relaxed);
@@ -161,19 +191,24 @@ pub async fn serve_traces(mut inbox: TraceInbox, mut shutdown: watch::Receiver<b
                 }
             }
             item = inbox.rx.recv() => {
-                let Some(span) = item else { break };
-                batch.push(span);
-                while batch.len() < BATCH {
-                    match inbox.rx.try_recv() {
-                        Ok(span) => batch.push(span),
-                        Err(_) => break,
+                let Some(first) = item else { break };
+                let target = inbox.target.load_full();
+                let key = Arc::downgrade(&target);
+                for (owner, span) in std::iter::once(first)
+                    .chain(std::iter::from_fn(|| inbox.rx.try_recv().ok())).take(BATCH) {
+                    if !target.endpoint.is_empty() && owner.ptr_eq(&key) {
+                        batch.push(span);
+                    } else {
+                        inbox.dropped.fetch_add(1, Ordering::Relaxed);
                     }
                 }
-                let endpoint = inbox.endpoint.load().trim().to_string();
-                if !endpoint.is_empty() {
+                if !batch.is_empty() {
                     let body = envelope(&batch);
-                    let roots = inbox.roots.load().as_ref().clone();
-                    let _ = tokio::time::timeout(std::time::Duration::from_secs(2), deliver(&endpoint, &body, roots)).await;
+                    let result = tokio::time::timeout(std::time::Duration::from_secs(2),
+                        deliver(&target.endpoint, &body, target.roots.clone())).await;
+                    if !matches!(result, Ok(true)) {
+                        inbox.failed.fetch_add(batch.len() as u64, Ordering::Relaxed);
+                    }
                 }
                 batch.clear();
             }
@@ -330,10 +365,7 @@ async fn write_http(mut stream: impl AsyncRead + AsyncWrite + Unpin, host: &str,
     if stream.write_all(request.as_bytes()).await.is_err() {
         return false;
     }
-    let mut buf = [0u8; 24];
-    let n = stream.read(&mut buf).await.unwrap_or(0);
-    let head = String::from_utf8_lossy(&buf[..n]);
-    head.contains("200") || head.contains("202")
+    matches!(crate::response_status(&mut stream).await, Some(200..=299))
 }
 
 fn parse_endpoint(raw: &str) -> Option<(bool, String, u16, String)> {
@@ -345,26 +377,26 @@ fn parse_endpoint(raw: &str) -> Option<(bool, String, u16, String)> {
     } else {
         return None;
     };
-    let (authority, path) = match rest.split_once('/') {
-        Some((authority, path)) => (authority, format!("/{path}")),
-        None => (rest, "/v1/traces".into()),
-    };
-    let path = if path == "/" { "/v1/traces".into() } else { path };
-    let (host, port) = if let Some((host, port)) = authority.rsplit_once(':') {
-        if host.starts_with('[') {
-            let host = host.trim_matches(['[', ']']).to_string();
-            (host, port.parse().ok()?)
-        } else if host.is_empty() {
-            return None;
-        } else {
-            (host.to_string(), port.parse().ok()?)
-        }
-    } else {
-        (authority.to_string(), if tls { 443 } else { 4318 })
-    };
-    if host.is_empty() {
+    if rest.is_empty() || rest.contains(['@', '#', '\\']) || rest.chars().any(|c| c.is_control() || c.is_whitespace()) {
         return None;
     }
+    let (authority, path) = rest.split_once('/').unwrap_or((rest, ""));
+    if authority.contains('?') { return None; }
+    let path = if path.is_empty() { "/v1/traces".into() } else { format!("/{path}") };
+    let default = if tls { 443 } else { 4318 };
+    let (host, port) = if let Some(bracketed) = authority.strip_prefix('[') {
+        let (addr, suffix) = bracketed.split_once(']')?;
+        let ip = addr.parse::<std::net::Ipv6Addr>().ok()?;
+        let port = if suffix.is_empty() { default } else { suffix.strip_prefix(':')?.parse().ok()? };
+        (ip.to_string(), port)
+    } else {
+        if authority.contains(['[', ']']) { return None; }
+        match authority.split_once(':') {
+            Some((name, port)) => (name.to_owned(), port.parse().ok()?),
+            None => (authority.to_owned(), default),
+        }
+    };
+    if host.is_empty() || port == 0 { return None; }
     Some((tls, host, port, path))
 }
 
@@ -413,6 +445,32 @@ mod tests {
         assert!(!hub.record(span("two")));
         assert_eq!(hub.dropped(), 1);
         drop(inbox);
+    }
+
+    #[tokio::test]
+    async fn rotation_drops_old_data_and_counts_rejected_spans_separately() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (hub, inbox) = TraceHub::open();
+        hub.configure(TraceTarget::prepare("http://127.0.0.1:1", "").unwrap());
+        assert!(hub.record(span("old-tenant")));
+        hub.configure(TraceTarget::prepare(&format!("http://{addr}"), "").unwrap());
+        assert!(hub.record(span("new-tenant")));
+        let (stop, shutdown) = watch::channel(false);
+        let task = tokio::spawn(serve_traces(inbox, shutdown));
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut wire = Vec::new();
+            while !wire.windows(10).any(|w| w == b"new-tenant") {
+                assert!(socket.read_buf(&mut wire).await.unwrap() > 0 && wire.len() < 8192);
+            }
+            assert!(!wire.windows(10).any(|w| w == b"old-tenant"));
+            socket.write_all(b"HTTP/1.1 503 Not 200 OK\r\n\r\n").await.unwrap();
+            while hub.failed_exports() == 0 { tokio::task::yield_now().await; }
+        }).await.unwrap();
+        assert_eq!((hub.dropped(), hub.failed_exports()), (1, 1));
+        stop.send(true).unwrap();
+        task.await.unwrap();
     }
 
     #[tokio::test]
@@ -522,7 +580,7 @@ mod tests {
         let endpoint = format!("https://localhost:{}/v1/traces", addr.port());
         let body = envelope(&[span("GET /pay")]);
         let rejected = deliver(&endpoint, &body, None).await;
-        let roots = hub.roots.load().as_ref().clone();
+        let roots = hub.target.load().roots.clone();
         let posted = deliver(&endpoint, &body, roots).await;
         let text = tokio::time::timeout(std::time::Duration::from_secs(3), accepted).await.unwrap().unwrap();
         assert!(!rejected, "a public CA accepted a private collector");

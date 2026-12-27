@@ -6,16 +6,22 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      containers_only:
+        description: Rehearse unsigned containers on native Linux runners instead of native packages
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ inputs.containers_only && format('images-{0}', github.ref) || github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 jobs:
   native:
+    if: ${{ !inputs.containers_only }}
     name: ${{ matrix.os }} / ${{ github.event_name == 'workflow_dispatch' && 'release rehearsal' || 'checks' }}
     # Routine runs use Linux. A manual run tests unsigned packages on Linux, macOS and both Windows Server versions.
     strategy:
@@ -164,8 +170,87 @@ jobs:
           python scripts/lab-first-use.py
           python scripts/lab-security.py
           python scripts/lab-trust.py
+          python scripts/lab-operations.py
           python scripts/lab-plugins.py
+          tool=$(python -c 'import os, pathlib; print(pathlib.Path(os.environ["PINGHUB_BIN"]).with_name("pinghub-plugin" + (".exe" if os.name == "nt" else "")).as_posix())')
+          python scripts/monitor-directory.py "$tool"
+          python scripts/check-monitor-fixtures.py "$tool"
 
       - name: Check the live dashboard and proxy in Chromium
         if: runner.os == 'Linux'
         run: python scripts/lab-browser.py chromium e2e
+
+  containers:
+    if: github.event_name == 'workflow_dispatch' && inputs.containers_only
+    name: ${{ matrix.arch }} / unsigned image
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            arch: amd64
+            scanner: eac3d7bfde660dcf286c32da3e470e1dd957fe5fe31bf4b32967587b35fb28fe
+          - os: ubuntu-24.04-arm
+            arch: arm64
+            scanner: aa47fcf12b17facbb55c7d620ce2eb819e2bc4a2fd3f1b5a67c416532cb5f145
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    env:
+      IMAGE: localhost/pinghub-lab:${{ github.sha }}
+      ARCH: ${{ matrix.arch }}
+      BACKEND: node:22-bookworm@sha256:a9d1a8d55c021ed343f07bf360b214da01a663c00e1ea1ab925e64b296611a31
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build from the committed tree without signing or pushing
+        run: |
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml","rb"))["workspace"]["package"]["version"])')
+          git archive HEAD | docker build --platform "linux/$ARCH" --build-arg CARGO_BUILD_JOBS=3 \
+            --build-arg PINGHUB_BUILD_ID="$GITHUB_SHA" --build-arg PINGHUB_VERSION="$version" \
+            -f deploy/Dockerfile -t "$IMAGE" -
+          test "$(docker image inspect -f '{{.Architecture}} {{.Config.User}}' "$IMAGE")" = "$ARCH 10001:10001"
+          docker run --rm --network none --read-only --cap-drop ALL --entrypoint /usr/local/bin/pinghubd "$IMAGE" --version | grep -F "$GITHUB_SHA"
+      - name: Verify Docker readiness, HTTPS, restarts and restore
+        run: |
+          docker pull "$BACKEND"
+          python3 scripts/lab-container-release.py docker "$IMAGE" "$BACKEND"
+      - name: Check rootless Podman and read container metrics
+        if: ${{ !cancelled() && matrix.arch == 'amd64' }}
+        run: |
+          test "$(podman info --format '{{.Host.Security.Rootless}}')" = true
+          docker save "$IMAGE" | podman load
+          # OCI imports may omit Docker health metadata. Supply the same
+          # exec-style probe explicitly, as the release Compose file does.
+          probe=$(docker image inspect "$IMAGE" | python3 -c '
+          import json, sys
+          cmd = json.load(sys.stdin)[0]["Config"]["Healthcheck"]["Test"]
+          assert cmd[:2] == ["CMD", "curl"] and cmd[-1] == "http://127.0.0.1:9080/api/session?ready=1"
+          print(json.dumps(cmd[1:]))')
+          podman run --health-cmd "$probe" --name ph-lab --pull=never --read-only --cap-drop ALL --cap-add NET_BIND_SERVICE \
+            --security-opt=no-new-privileges -v ph-lab-data:/app/data -d "$IMAGE"
+          trap 'podman rm -f ph-lab; podman volume rm ph-lab-data' EXIT
+          for i in {1..30}; do
+            if podman exec ph-lab curl -fsS --max-time 2 'http://127.0.0.1:9080/api/session?ready=1'; then break; fi
+            sleep 1
+          done
+          podman healthcheck run ph-lab
+          PYTHONPATH=plugins/operations python3 - <<'PY'
+          import ops
+          sample = ops.containers(dict(engine="podman", container="ph-lab"))
+          assert sample["running"] and sample["restarts"] == 0 and sample.get("memoryBytes", 0) > 0, sample
+          print("Rootless Podman metrics", sorted(sample))
+          PY
+      - name: Scan the local image with a verified Grype binary
+        if: ${{ !cancelled() }}
+        env:
+          SCANNER_SHA: ${{ matrix.scanner }}
+          GRYPE_CHECK_FOR_APP_UPDATE: 'false'
+        run: |
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 "https://github.com/anchore/grype/releases/download/v0.124.0/grype_0.124.0_linux_${ARCH}.tar.gz" -o scanner.tar.gz
+          echo "$SCANNER_SHA  scanner.tar.gz" | sha256sum -c -
+          tar xzf scanner.tar.gz grype
+          docker save "$IMAGE" -o image.tar
+          ./grype docker-archive:image.tar -o json --file scan.json
+          python3 "$GITHUB_WORKSPACE/scripts/review-image-scan.py" scan.json "$IMAGE" image.tar

@@ -1,0 +1,175 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "properties": {
+    "id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64,
+      "pattern": "^[a-z][a-z0-9-]*(\\.[a-z][a-z0-9-]*)*$"
+    },
+    "name": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 48
+    },
+    "version": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 40
+    },
+    "apiVersion": {
+      "type": "integer",
+      "const": 1
+    },
+    "source": {
+      "type": "string",
+      "enum": [
+        "system",
+        "feed",
+        "hostinger"
+      ]
+    },
+    "permissions": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 48
+      },
+      "maxItems": 4,
+      "uniqueItems": true,
+      "minItems": 2
+    },
+    "publisher": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 512
+    },
+    "digest": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 512
+    },
+    "fingerprint": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 512
+    },
+    "purpose": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 512
+    },
+    "maintainer": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 512
+    },
+    "issues": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 512
+    },
+    "security": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 512
+    },
+    "license": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 512
+    },
+    "sourceURL": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 512
+    },
+    "commit": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 512
+    },
+    "artifact": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 512
+    },
+    "requires": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 512
+    },
+    "reviewDate": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 512
+    },
+    "changes": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 512
+    },
+    "status": {
+      "type": "string",
+      "enum": [
+        "experimental",
+        "reviewed",
+        "maintenance needed",
+        "archived",
+        "revoked"
+      ]
+    },
+    "bytes": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 524288
+    },
+    "platforms": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 512
+      },
+      "maxItems": 32
+    },
+    "testedHosts": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 512
+      },
+      "maxItems": 32
+    }
+  },
+  "required": [
+    "id",
+    "name",
+    "version",
+    "apiVersion",
+    "source",
+    "permissions",
+    "publisher",
+    "digest",
+    "fingerprint",
+    "purpose",
+    "maintainer",
+    "issues",
+    "security",
+    "license",
+    "sourceURL",
+    "commit",
+    "artifact",
+    "requires",
+    "reviewDate",
+    "changes",
+    "status",
+    "bytes",
+    "platforms",
+    "testedHosts"
+  ],
+  "additionalProperties": false
+}

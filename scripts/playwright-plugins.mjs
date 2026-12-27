@@ -15,12 +15,46 @@ try {
   await page.goto(base + "/#/plugins");
   const button = name => page.getByRole("button", { name, exact: true });
   async function install(path) {
+    await button("Add monitor").click();
     await page.locator(".plug-file input:enabled").setInputFiles(path);
     await button("Approve and install").click();
   }
+  await button("Add monitor").click();
+  await page.locator(".plug-catalog").waitFor();
+  assert.equal(await page.locator(".plug-catalog button").count(), 11);
+  for (const theme of ["aurora","clean"]) {
+    await page.evaluate(t=>document.documentElement.dataset.theme=t,theme);
+    for (const [width,height] of [[1440,900],[1024,600],[850,430],[390,844],[320,640]]) {
+      await page.setViewportSize({width,height});
+      assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth), width);
+      if (shots && [1440,850,390].includes(width)) await page.screenshot({path:join(shots,"catalog-"+theme+"-"+width+".png"),fullPage:true});
+    }
+  }
+  for (const [label, hint] of [["Notification health","Enable any source"], ["Storage health","Enable storage"]]) {
+    await page.getByRole("button", {name: new RegExp(label)}).click();
+    await page.getByText("Connect this feed", {exact:true}).click();
+    assert.ok((await page.locator(".plug-review details.plug-hint").innerText()).includes(hint));
+    assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth), 320);
+    await button("Cancel").click();
+  }
+  await page.getByRole("button",{name:/System readings/}).click();
+  await button("Check readings once").click();
+  await button("Enable monitoring").waitFor();
+  for(const theme of ["aurora","clean"]){
+    await page.evaluate(t=>document.documentElement.dataset.theme=t,theme);
+    for(const [width,height] of [[1440,900],[1280,720],[1024,600],[900,900],[850,430],[390,844],[320,640]]){
+      await page.setViewportSize({width,height});
+      assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth),width);
+      if(shots && [1440,850,390].includes(width))await page.screenshot({path:join(shots,"review-"+theme+"-"+width+".png"),fullPage:true});
+    }
+  }
+  await button("Cancel").click();
+  await button("Close").click();
+  await page.setViewportSize({width:1280,height:720});
   await install(system);
   await button("Approve and enable").click();
   await button("Disable").waitFor();
+  await page.getByText("Advanced settings",{exact:true}).click();
   await page.getByLabel("Poll interval (seconds)").fill("120");
   await button("Save settings").click();
   await page.waitForFunction(() => document.querySelector("input[name=interval]")?.defaultValue === "120");
@@ -38,7 +72,7 @@ try {
   const installed = (await (await page.request.get(url)).json()).plugins[0];
   assert.equal(installed.info.manifest.source, "hostinger");
   // Simulate only provider-backed actions. No API token or public network is used.
-  const vm = { id: 24, hostname: "demo.example.test", plan: "KVM 4", ips: ["192.0.2.42"], cpus: 4, memoryMB: 16384, diskMB: 200000, bandwidthMB: 8000000, state: "running" };
+  const vm = { id: 24, created: "2026-01-01T00:00:00Z", hostname: "demo.example.test", plan: "KVM 4", ips: ["192.0.2.42"], cpus: 4, memoryMB: 16384, diskMB: 200000, bandwidthMB: 8000000, state: "running" };
   let bound;
   let polls = 0;
   await page.route("**/api/plugins**", async route => {
@@ -74,14 +108,14 @@ try {
   });
   assert.ok(await button("Confirm VPS and enable").isDisabled());
   await button("List my VPS instances").click();
-  await page.getByRole("radio").check();
+  await page.getByRole("radio", { name: /Created 2026-01-01T00:00:00Z/ }).check();
   await button("Confirm VPS and enable").click();
   await page.getByText("Throttling observed").waitFor();
   await button("Read backups, snapshot and actions").click();
   await page.getByText(/Recent backups/).waitFor();
   for (const theme of ["aurora", "clean"]) {
     await page.evaluate(t => document.documentElement.dataset.theme = t, theme);
-    for (const [width, height] of [[1440,900],[1024,600],[900,900],[850,430],[390,844]]) {
+    for (const [width, height] of [[1440,900],[1280,720],[1024,600],[900,900],[850,430],[390,844]]) {
       await page.setViewportSize({width,height});
       assert.equal(await page.evaluate(() => document.documentElement.scrollWidth),width,theme + " " + width);
       // Eight readings should always fill their last row at resize breakpoints.

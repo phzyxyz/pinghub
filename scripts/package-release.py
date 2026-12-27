@@ -52,6 +52,9 @@ for name in binaries:
     if info.strip() != f"{exe.stem} {version} ({revision})":
         raise SystemExit("Build identifier mismatch in " + name)
     files[name] = exe.read_bytes()
+operations = tuple(json.loads((root / "plugins/operations/catalog.json").read_text()))
+if set(operations) != {"storage", "containers", "postgres", "mysql", "redis", "cloudflare", "kuma", "delivery"}:
+    raise SystemExit("Review the operations catalog before packaging")
 # Only ship reviewed files. A publisher's working directory may also contain keys.
 for name in (
     "README.md", "CHANGELOG.md", "CONTRIBUTING.md", "SECURITY.md", "docs/runtime.md",
@@ -60,6 +63,14 @@ for name in (
     "docs/first-use.md", "docs/docker-release.md", "docs/operations.md", "docs/cicd-switch.md", "docs/docker-discovery.md",
     "docs/deployment-plan.md", "docs/deployment-validation.md", "docs/stabilization.md",
     "docs/stabilization-validation.md", "docs/stabilization-performance.json", "docs/plugins.md",
+    "docs/operations-monitors.md", "docs/production-reliability.md",
+    "plugins/operations/catalog.json", "plugins/operations/example.json", "plugins/operations/ops.py",
+    "docs/monitor-author.md", "plugins/README.md", "plugins/backup/restic.py", "plugins/queue/write.py", "plugins/queue/write.mjs",
+    *(f"plugins/{folder}/{file}" for folder in ("queue", "system", "backup", *operations) for file in ("LICENSE","manifest.json","config.schema.json","panels.json","fixture.json")),
+    *(f"plugins/{folder}/fixtures/{case}.json" for folder in ("queue", "backup", *operations)
+      for case in ("zero", "missing")),
+    "plugins/backup/fixtures/failed.json", "plugins/backup/fixtures/wrong-type.json",
+    "plugins/queue/fixtures/wrong-type.json",
     "plugins/hostinger/manifest.json", "plugins/hostinger/config.schema.json",
     "plugins/hostinger/fixture.json", "plugins/hostinger/panels.json", "plugins/hostinger/LICENSE",
 ):
@@ -87,7 +98,8 @@ with tempfile.TemporaryDirectory() as tmp, tarfile.open(out) as archive:
             raise SystemExit("Archive verification failed for " + name)
     for name in binaries:
         subprocess.run([str(Path(tmp) / stem / name), "--version"], check=True)
-    # Exercise the documented offline example using only the extracted files.
-    subprocess.run([str(Path(tmp) / stem / ("pinghub-plugin" + suffix)), "test", "plugins/hostinger"],
-                   cwd=Path(tmp) / stem, check=True)
+    # Exercise the exact offline examples from the extracted release.
+    tool = Path(tmp) / stem / ("pinghub-plugin" + suffix)
+    for folder in ("hostinger", "system", "queue", "backup", *operations):
+        subprocess.run([str(tool), "test", "plugins/" + folder], cwd=tool.parent, check=True)
 print(write_receipt(out))

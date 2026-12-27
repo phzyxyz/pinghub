@@ -24,13 +24,18 @@ def port():
         return listener.getsockname()[1]
 
 
-def until(action, seconds):
+def until(action, seconds, *, retry_timeout=False):
     deadline = time.monotonic() + seconds
     while time.monotonic() < deadline:
         try:
             result = action()
             if result:
                 return result
+        except TimeoutError:
+            # A newly bound admin listener can be waiting for initialization.
+            # Only retry explicitly selected read-only readiness requests.
+            if not retry_timeout:
+                raise
         except (ConnectionError, urllib.error.URLError):
             pass
         time.sleep(0.4)
@@ -91,7 +96,7 @@ class DeploymentTest(unittest.TestCase):
                 ], timeout=12, text=True).strip()
 
             try:
-                until(lambda: api("session"), 20)
+                until(lambda: api("session"), 20, retry_timeout=True)
                 api("login", {"user": "admin", "password": "pinghub-deployment-fixture"})
                 spec = {"recipe": recipe, "version": version, "engine": ENGINE}
                 if app_image:
@@ -260,7 +265,7 @@ class DeploymentTest(unittest.TestCase):
                     conn.close()
 
             try:
-                until(lambda: api("session"), 20)
+                until(lambda: api("session"), 20, retry_timeout=True)
                 api("login", {"user":"admin", "password":"pinghub-deployment-fixture"})
                 for image, expected in zip(images, ("revision-one", "revision-two")):
                     api("deployments", {"name": app, "spec": {

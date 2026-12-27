@@ -1,0 +1,16 @@
+{
+  "data": {
+    "incidents": 0,
+    "unavailable": 0,
+    "pending": 0,
+    "failed": 0,
+    "delivered": 0
+  },
+  "expected": [
+    0,
+    0,
+    0,
+    0,
+    0
+  ]
+}

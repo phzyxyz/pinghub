@@ -1,0 +1,58 @@
+[
+  {
+    "label": "Edge requests (5 min)",
+    "unit": "requests",
+    "inputs": [
+      "/requests"
+    ]
+  },
+  {
+    "label": "Edge transfer",
+    "unit": "bytes",
+    "inputs": [
+      "/bytes"
+    ]
+  },
+  {
+    "label": "Edge 5xx",
+    "unit": "responses",
+    "inputs": [
+      "/edgeErrors"
+    ]
+  },
+  {
+    "label": "Origin 5xx",
+    "unit": "responses",
+    "inputs": [
+      "/originErrors"
+    ]
+  },
+  {
+    "label": "Cache hit share",
+    "unit": "%",
+    "inputs": [
+      "/hitPercent"
+    ]
+  },
+  {
+    "label": "Firewall blocks (zone)",
+    "unit": "events",
+    "inputs": [
+      "/blocks"
+    ]
+  },
+  {
+    "label": "Host address or alias records",
+    "unit": "count",
+    "inputs": [
+      "/dnsRecords"
+    ]
+  },
+  {
+    "label": "Proxied records",
+    "unit": "count",
+    "inputs": [
+      "/proxied"
+    ]
+  }
+]

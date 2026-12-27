@@ -1,0 +1,24 @@
+{
+  "data": {
+    "running": 1,
+    "unhealthy": 0,
+    "restarts": 4,
+    "newRestarts": 0,
+    "oomKilled": 0,
+    "cpuPercent": 18,
+    "memoryBytes": 22000000,
+    "limitBytes": 54000000,
+    "memoryPercent": 41
+  },
+  "expected": [
+    1,
+    0,
+    4,
+    0,
+    0,
+    18,
+    22000000,
+    54000000,
+    41
+  ]
+}

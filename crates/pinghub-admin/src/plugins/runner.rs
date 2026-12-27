@@ -16,6 +16,13 @@ pub(super) async fn trust() -> Result<Vec<String>> {
         .filter(|line| !line.is_empty() && !line.starts_with('#'))
         .map(str::to_string)
         .collect::<Vec<_>>();
+    if keys.iter().any(|k| {
+        !data_encoding::BASE64
+            .decode(k.as_bytes())
+            .is_ok_and(|b| b.len() == 32)
+    }) {
+        return Err("Invalid plugin trust file".into());
+    }
     if keys.is_empty() {
         return Err("No trusted publisher keys".into());
     }
@@ -24,11 +31,23 @@ pub(super) async fn trust() -> Result<Vec<String>> {
 
 // Parse the entire untrusted envelope outside the daemon. Recheck the trust file
 // and signature on every invocation. The worker only sees explicitly selected data.
-pub(super) async fn invoke(package: &str, data: Value) -> Result<Value> {
+pub(super) async fn inspect(package: &str) -> Result<Value> {
+    run(package, Value::Null, None).await
+}
+pub(super) async fn evaluate(r: &super::Revision, data: Value) -> Result<Value> {
+    super::policy::check(r).await?;
+    run(
+        &r.package,
+        data,
+        Some([r.info["publisher"].as_str().ok_or("Missing signer")?]),
+    )
+    .await
+}
+async fn run(package: &str, data: Value, keys: Option<[&str; 1]>) -> Result<Value> {
     if package.len() > 699_052 {
         return Err("Package exceeds 512 KiB".into());
     }
-    let keys = trust().await?;
+
     let path = std::env::current_exe()
         .map_err(|_| "Runner path unavailable")?
         .with_file_name(format!("pinghub-plugin{}", std::env::consts::EXE_SUFFIX));

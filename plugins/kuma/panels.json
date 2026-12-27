@@ -1,0 +1,51 @@
+[
+  {
+    "label": "Down",
+    "unit": "monitors",
+    "inputs": [
+      "/down"
+    ]
+  },
+  {
+    "label": "Up",
+    "unit": "monitors",
+    "inputs": [
+      "/up"
+    ]
+  },
+  {
+    "label": "Pending",
+    "unit": "monitors",
+    "inputs": [
+      "/pending"
+    ]
+  },
+  {
+    "label": "Maintenance",
+    "unit": "monitors",
+    "inputs": [
+      "/maintenance"
+    ]
+  },
+  {
+    "label": "Slowest current response",
+    "unit": "ms",
+    "inputs": [
+      "/maxResponseMs"
+    ]
+  },
+  {
+    "label": "Shortest certificate lifetime",
+    "unit": "days",
+    "inputs": [
+      "/minCertDays"
+    ]
+  },
+  {
+    "label": "Lowest 24 hour uptime",
+    "unit": "%",
+    "inputs": [
+      "/minUptime24h"
+    ]
+  }
+]

@@ -1,0 +1,30 @@
+[
+  {
+    "label": "Waiting",
+    "unit": "jobs",
+    "inputs": [
+      "/queued"
+    ]
+  },
+  {
+    "label": "Oldest wait",
+    "unit": "seconds",
+    "inputs": [
+      "/oldestWaitSeconds"
+    ]
+  },
+  {
+    "label": "Failed in 5 min",
+    "unit": "jobs",
+    "inputs": [
+      "/failedLastFiveMinutes"
+    ]
+  },
+  {
+    "label": "Ready workers",
+    "unit": "workers",
+    "inputs": [
+      "/workersReady"
+    ]
+  }
+]

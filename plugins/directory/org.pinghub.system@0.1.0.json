@@ -1,0 +1,33 @@
+{
+  "id": "org.pinghub.system",
+  "version": "0.1.0",
+  "name": "System readings",
+  "source": "system",
+  "permissions": [
+    "host.summary.read",
+    "dashboard.panel"
+  ],
+  "apiVersion": 1,
+  "publisher": "qmlyO871UliegobtV/JAkTwiWT+XRXEN90ggU9DDnbs=",
+  "digest": "52a9a18dbc287dc4a9153eaae429fd6f679e182adc17594cc2671171514b2931",
+  "bytes": 13171,
+  "fingerprint": "6ebb36edad1dcb3f4a20f03d4f2e99c7aa3b3848e36c64b7f83a86ae1f99aecc",
+  "purpose": "See a first reading without connecting an external account.",
+  "maintainer": "Phzyx",
+  "issues": "https://github.com/phzyxyz/pinghub/issues",
+  "security": "https://github.com/phzyxyz/pinghub/security/policy",
+  "license": "Apache-2.0",
+  "sourceURL": "https://github.com/phzyxyz/pinghub/tree/00f55d8f1359b238b5f8a4fe272fb621aa697b5f/plugins/system",
+  "commit": "00f55d8f1359b238b5f8a4fe272fb621aa697b5f",
+  "artifact": "builtin:52a9a18dbc287dc4a9153eaae429fd6f679e182adc17594cc2671171514b2931",
+  "testedHosts": [],
+  "platforms": [
+    "Linux",
+    "macOS",
+    "Windows"
+  ],
+  "requires": "None",
+  "reviewDate": "2026-12-23",
+  "changes": "Initial offline pilot",
+  "status": "experimental"
+}

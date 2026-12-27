@@ -10,6 +10,7 @@ WORKDIR /src
 RUN apt-get update && apt-get install -y --no-install-recommends cmake pkg-config python3 && rm -rf /var/lib/apt/lists/*
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
+COPY plugins/schemas ./plugins/schemas
 COPY config.example.yaml config.server.yaml ./
 COPY --from=ui /ui/dist ./ui/dist
 # Small machines pass --build-arg CARGO_BUILD_JOBS=1. Unset keeps one job per CPU.

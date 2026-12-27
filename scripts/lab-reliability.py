@@ -55,7 +55,11 @@ class Origin(http.server.BaseHTTPRequestHandler):
         data = b"ok"
         if self.path == "/variant" and "gzip" in self.headers.get("Accept-Encoding", ""):
             data = gzip.compress(data)
-        self.send_response(503 if self.path == "/down" else 200)
+        failed = self.path == "/down"
+        if self.path == "/unstable":
+            self.server.readiness_calls += 1
+            failed = self.server.readiness_calls > 1
+        self.send_response(503 if failed else 200)
         if self.path == "/variant":
             self.send_header("Vary", "Accept-Encoding")
             if data != b"ok":
@@ -352,6 +356,31 @@ class ReliabilityTest(unittest.TestCase):
                         self.assertEqual(response.headers.get_content_type(), mime)
                         self.assertEqual(response.read(), (dist / name).read_bytes())
 
+    def test_post_switch_failure_restores_the_previous_destination(self):
+        f = self.fixture
+        candidate = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Origin)
+        candidate.readiness_calls = 0
+        self.stack.callback(candidate.server_close)
+        threading.Thread(target=candidate.serve_forever, daemon=True).start()
+        self.stack.callback(candidate.shutdown)
+        path = "deployments/cutover"
+        old = f"http://127.0.0.1:{f.origin}"
+        spec = {"recipe":"image", "version":"image", "engine":"docker",
+                "hostname":"cutover.localhost", "existing":old, "readiness":"/ready"}
+        self.assertEqual(f.request("deployments", {"name":"cutover", "spec":spec, "start":True})[0], 202)
+        wait_until(lambda: f.request(path)[1]["phase"] == "healthy")
+        new = {**spec, "existing":f"http://127.0.0.1:{candidate.server_port}", "readiness":"/unstable"}
+        code, draft, _ = f.request("deployments", {"name":"cutover", "spec":new,
+                                                 "generation":f.request(path)[1]["generation"]})
+        self.assertEqual(code, 200, draft)
+        self.assertEqual(f.request(path + "/apply", {}, revision=str(draft["generation"]))[0], 202)
+        wait_until(lambda: f.request(path)[1]["phase"] in ("healthy", "failed", "recoveryRequired"), 15)
+        self.assertEqual(f.request(path)[1]["phase"], "failed")
+        self.assertEqual(candidate.readiness_calls, 2)
+        live = f.request("config")[1]["config"]["http"]["services"]["deployment-cutover"]
+        self.assertEqual(live["loadBalancer"]["servers"][0]["url"], old)
+        self.assertEqual(f.proxied(host="cutover.localhost"), (200, b"ok"))
+
     def test_external_route_ownership(self):
         f = self.fixture
         service = {"name":"outside","spec":{"recipe":"image","version":"image","engine":"docker",
@@ -521,6 +550,11 @@ class ReliabilityTest(unittest.TestCase):
         def status():
             return {row["service"]: row["healthy"] for row in f.request("overview")[1]["upstreams"]}
         wait_until(lambda: status() == {"fixture": True, "second": False}, 10)
+        rows = f.request("overview")[1]["upstreams"]
+        self.assertEqual(rows[0]["service"], "second")
+        self.assertEqual(rows[0]["probe"]["status"], 503)
+        self.assertGreaterEqual(rows[0]["probe"]["consecutiveFailures"], 1)
+        self.assertTrue(rows[0]["activeCheck"])
         self.assertEqual(f.request("config/apply", {"yaml": original})[0], 200)
         wait_until(lambda: status() == {"fixture": True}, 10)
 

@@ -1,0 +1,51 @@
+[
+  {
+    "label": "Space used",
+    "unit": "%",
+    "inputs": [
+      "/usedPercent"
+    ]
+  },
+  {
+    "label": "Available",
+    "unit": "bytes",
+    "inputs": [
+      "/availableBytes"
+    ]
+  },
+  {
+    "label": "Capacity",
+    "unit": "bytes",
+    "inputs": [
+      "/totalBytes"
+    ]
+  },
+  {
+    "label": "Inodes used",
+    "unit": "%",
+    "inputs": [
+      "/inodePercent"
+    ]
+  },
+  {
+    "label": "Growth per hour",
+    "unit": "B/h",
+    "inputs": [
+      "/growthBytesPerHour"
+    ]
+  },
+  {
+    "label": "Device busy",
+    "unit": "%",
+    "inputs": [
+      "/busyPercent"
+    ]
+  },
+  {
+    "label": "Host I/O stalls (10s)",
+    "unit": "%",
+    "inputs": [
+      "/ioPressure"
+    ]
+  }
+]

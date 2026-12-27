@@ -1,0 +1,14 @@
+{
+  "data": {
+    "ageSeconds": "unknown",
+    "durationSeconds": "unknown",
+    "sizeBytes": "unknown",
+    "success": "unknown"
+  },
+  "expected": [
+    null,
+    null,
+    null,
+    null
+  ]
+}

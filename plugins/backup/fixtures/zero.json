@@ -1,0 +1,14 @@
+{
+  "data": {
+    "ageSeconds": 0,
+    "durationSeconds": 0,
+    "sizeBytes": 0,
+    "success": 0
+  },
+  "expected": [
+    0.0,
+    0.0,
+    0.0,
+    0.0
+  ]
+}

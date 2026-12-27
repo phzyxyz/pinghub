@@ -1,0 +1,13 @@
+{
+  "data": {
+    "ageSeconds": 12432,
+    "durationSeconds": 5,
+    "success": 0
+  },
+  "expected": [
+    12432.0,
+    5.0,
+    null,
+    0.0
+  ]
+}

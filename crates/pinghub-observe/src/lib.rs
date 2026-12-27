@@ -15,7 +15,7 @@ use tokio::sync::broadcast;
 
 mod traces;
 
-pub use traces::{serve_traces, TraceHub, TraceIds, TraceInbox, TraceSpan};
+pub use traces::{serve_traces, TraceHub, TraceIds, TraceInbox, TraceSpan, TraceTarget};
 
 const WINDOW: usize = 15 * 60;
 const SPARK: usize = 60;
@@ -488,12 +488,62 @@ pub struct RouteMetrics {
 
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct ProbeStat {
+    pub checked_at: u64,
+    pub elapsed_ms: u64,
+    pub status: Option<u16>,
+    pub failure: Option<&'static str>,
+    pub consecutive_failures: u32,
+    pub blocked: bool,
+    pub last_failure_at: Option<u64>,
+    pub stale_after: u64,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct UpstreamStat {
     pub service: String,
     pub url: String,
     pub healthy: bool,
     pub in_flight: u64,
     pub fails: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub probe: Option<ProbeStat>,
+    pub active_check: bool,
+}
+
+impl UpstreamStat {
+    pub fn stale(&self, now: u64) -> bool {
+        self.probe.as_ref().is_some_and(|p| now < p.checked_at || now > p.stale_after)
+    }
+
+    pub fn needs_attention(&self, now: u64) -> bool {
+        !self.healthy || self.stale(now) || self.probe.as_ref().is_some_and(|p| p.failure.is_some())
+    }
+}
+
+/// Read a bounded HTTP/1 status line across arbitrary TCP and TLS fragments.
+/// Ignore the reason phrase, which may contain non-UTF8 octets.
+pub async fn response_status(stream: &mut (impl tokio::io::AsyncRead + Unpin)) -> Option<u16> {
+    use tokio::io::AsyncReadExt;
+    let mut bytes = [0u8; 1024];
+    let mut used = 0;
+    while used < bytes.len() {
+        let n = stream.read(&mut bytes[used..]).await.ok()?;
+        if n == 0 { return None; }
+        if let Some(end) = bytes[used..used + n].iter().position(|b| *b == b'\n') {
+            let line = bytes[..used + end].strip_suffix(b"\r")?;
+            if line.len() < 12 || !(line.starts_with(b"HTTP/1.1 ") || line.starts_with(b"HTTP/1.0 "))
+                || (line.len() > 12 && line[12] != b' ')
+                || !line[9..12].iter().all(u8::is_ascii_digit)
+                || line[12..].iter().any(|b| *b < 32 && *b != b'\t')
+            { return None; }
+            return std::str::from_utf8(&line[9..12]).ok()?.parse::<u16>().ok()
+                .filter(|code| (100..=599).contains(code));
+        }
+        used += n;
+    }
+    None
 }
 
 #[derive(Clone, Serialize)]
@@ -846,6 +896,10 @@ impl Metrics {
         shard.bump_router(router, now, status, duration_ms, bytes_out, protocol);
     }
 
+    pub fn upstream_stats(&self) -> Vec<UpstreamStat> {
+        lock(&self.upstreams).values().cloned().collect()
+    }
+
     pub fn set_upstream(&self, stat: UpstreamStat) {
         let mut upstreams = lock(&self.upstreams);
         let key = format!("{}|{}", stat.service, stat.url);
@@ -1042,7 +1096,7 @@ impl Metrics {
             .map(|(name, spark)| RouterStat { name, spark })
             .collect();
         routers.sort_by(|left, right| left.name.cmp(&right.name));
-        let mut upstreams: Vec<_> = lock(&self.upstreams).values().cloned().collect();
+        let mut upstreams = self.upstream_stats();
         upstreams.sort_by(|left, right| left.service.cmp(&right.service).then(left.url.cmp(&right.url)));
         failures.sort_by_key(|failure| failure.t);
         if failures.len() > 40 {
@@ -1108,13 +1162,30 @@ impl Metrics {
             out.push_str(&format!("pinghub_protection_events_total{{reason=\"{}\"}} {}\n", item.reason, item.count));
         }
         out.push_str("# TYPE pinghub_upstream_healthy gauge\n");
+        for metric in ["in_flight", "failures", "probe_enabled", "probe_pending", "probe_success", "probe_duration_seconds",
+            "probe_timestamp_seconds", "probe_consecutive_failures", "probe_blocked", "probe_stale"] {
+            out.push_str(&format!("# TYPE pinghub_upstream_{metric} gauge\n"));
+        }
+        let now = now_secs();
         for upstream in &overview.upstreams {
-            out.push_str(&format!(
-                "pinghub_upstream_healthy{{service=\"{}\",url=\"{}\"}} {}\n",
-                escape(&upstream.service),
-                escape(&upstream.url),
-                if upstream.healthy { 1 } else { 0 }
-            ));
+            let labels = format!("service=\"{}\",url=\"{}\"", escape(&upstream.service), escape(&upstream.url));
+            let mut gauge = |key: &str, value: f64| {
+                use std::fmt::Write;
+                let _ = writeln!(out, "pinghub_upstream_{key}{{{labels}}} {value}");
+            };
+            gauge("healthy", u8::from(upstream.healthy) as f64);
+            gauge("in_flight", upstream.in_flight as f64);
+            gauge("failures", upstream.fails as f64);
+            gauge("probe_enabled", u8::from(upstream.active_check) as f64);
+            gauge("probe_pending", u8::from(upstream.active_check && upstream.probe.is_none()) as f64);
+            if let Some(p) = &upstream.probe {
+                gauge("probe_success", u8::from(p.failure.is_none()) as f64);
+                gauge("probe_duration_seconds", p.elapsed_ms as f64 / 1000.);
+                gauge("probe_timestamp_seconds", p.checked_at as f64);
+                gauge("probe_consecutive_failures", p.consecutive_failures as f64);
+                gauge("probe_blocked", u8::from(p.blocked) as f64);
+                gauge("probe_stale", u8::from(upstream.stale(now)) as f64);
+            }
         }
         out
     }
@@ -1345,6 +1416,43 @@ fn escape(value: &str) -> String {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn response_status_is_fragment_safe_and_bounded() {
+        use tokio::io::AsyncWriteExt;
+        let (mut tx, mut rx) = tokio::io::duplex(1);
+        let writer = tokio::spawn(async move {
+            tx.write_all(b"HTTP/1.1 204 \xff\r\n").await.unwrap();
+        });
+        assert_eq!(response_status(&mut rx).await, Some(204));
+        writer.await.unwrap();
+        for line in ["HTTP/1.1 2000 OK\r\n", "bad 200 OK\r\n", "HTTP/1.1 200", "HTTP/1.1 200 OK\n",
+            "HTTP/1.1 600 Bad\r\n", "HTTP/1.1 200 A\rB\r\n"] {
+            assert_eq!(response_status(&mut line.as_bytes()).await, None);
+        }
+        let huge = format!("HTTP/1.1 200 {}\r\n", "x".repeat(1024));
+        assert_eq!(response_status(&mut huge.as_bytes()).await, None);
+    }
+
+    #[test]
+    fn stale_readiness_is_visible_without_changing_eligibility() {
+        let metrics = Metrics::new();
+        let mut peer = UpstreamStat {
+            service: "api".into(), url: "http://app".into(), active_check: true,
+            healthy: true, in_flight: 1, fails: 0, probe: None,
+        };
+        metrics.set_upstream(peer.clone());
+        assert!(!metrics.prometheus().contains("pinghub_upstream_probe_success{"));
+        peer.probe = Some(ProbeStat {
+            checked_at: 10, elapsed_ms: 8, status: Some(204), failure: None,
+            consecutive_failures: 0, blocked: false, last_failure_at: None, stale_after: 20,
+        });
+        assert!(!peer.needs_attention(15));
+        assert!(peer.needs_attention(21) && peer.healthy);
+        metrics.set_upstream(peer);
+        let text = metrics.prometheus();
+        assert!(text.lines().any(|l| l.starts_with("pinghub_upstream_probe_stale{") && l.ends_with(" 1")));
+    }
+
     #[test]
     fn protection_events_keep_process_totals_and_scope_breakdowns() {
         let metrics = Metrics::new();
@@ -1479,8 +1587,8 @@ mod tests {
     #[test]
     fn a_removed_upstream_leaves_the_overview() {
         let metrics = Metrics::new();
-        metrics.set_upstream(UpstreamStat { service: "app".into(), url: "http://old".into(), healthy: true, in_flight: 0, fails: 0 });
-        metrics.set_upstream(UpstreamStat { service: "app".into(), url: "http://new".into(), healthy: true, in_flight: 1, fails: 0 });
+        metrics.set_upstream(UpstreamStat { service: "app".into(), url: "http://old".into(), healthy: true, in_flight: 0, fails: 0, probe: None, active_check: false });
+        metrics.set_upstream(UpstreamStat { service: "app".into(), url: "http://new".into(), healthy: true, in_flight: 1, fails: 0, probe: None, active_check: false });
         let mut live = std::collections::HashSet::new();
         live.insert("app|http://new".into());
         metrics.retain_upstreams(&live);

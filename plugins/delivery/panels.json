@@ -1,0 +1,37 @@
+[
+  {
+    "label": "Open incidents",
+    "unit": "count",
+    "inputs": [
+      "/incidents"
+    ]
+  },
+  {
+    "label": "Failed collectors",
+    "unit": "count",
+    "inputs": [
+      "/unavailable"
+    ]
+  },
+  {
+    "label": "Pending deliveries",
+    "unit": "count",
+    "inputs": [
+      "/pending"
+    ]
+  },
+  {
+    "label": "Delivery failures",
+    "unit": "total",
+    "inputs": [
+      "/failed"
+    ]
+  },
+  {
+    "label": "Successful deliveries",
+    "unit": "total",
+    "inputs": [
+      "/delivered"
+    ]
+  }
+]

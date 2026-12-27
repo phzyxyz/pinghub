@@ -2,7 +2,7 @@ import type { MonitorSummary } from "../api";
 import { formatBytes } from "../charts";
 
 export const stateLabel = (s: string) => ({
-  throttled: "Throttling observed", limited: "CPU limit below 100%", incomplete: "Partial sample",
+  incident: "Threshold reached", throttled: "Throttling observed", limited: "CPU limit below 100%", incomplete: "Partial sample",
   noThrottling: "No throttling observed", current: "Collecting", stale: "Stale sample",
   paused: "Monitoring paused", unavailable: "Collection failed", disabled: "Off", waiting: "Awaiting data"
 } as Record<string, string>)[s] ?? s;

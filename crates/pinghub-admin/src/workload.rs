@@ -29,7 +29,7 @@ struct Workload {
 
 #[derive(Default)]
 pub(crate) struct Sampling {
-    index: Option<(Instant, Vec<Workload>)>,
+    index: Option<(Instant, u64, Vec<Workload>)>,
     details: HashMap<String, (Instant, Arc<Value>)>,
     process: HashMap<u32, ProcessSample>,
     database: HashMap<String, (Instant, u64)>,
@@ -84,11 +84,23 @@ async fn requests(State(state): State<Arc<Admin>>, Path(id): Path<String>) -> Re
 fn inventory(state: &Admin) -> Vec<Workload> {
     let snapshot = state.snapshot.load_full();
     let mut rows = Vec::new();
+    let now = pinghub_observe::now_millis() / 1000;
     let mut health = HashMap::new();
-    for peer in state.metrics.overview().upstreams {
-        let ready = health.entry(peer.service).or_insert(true);
-        *ready &= peer.healthy;
+    for peer in state.metrics.upstream_stats() {
+        let warning = peer.needs_attention(now);
+        let (any_warning, complete) = health.entry(peer.service).or_insert((false, true));
+        *any_warning |= warning;
+        *complete &= peer.probe.is_some();
     }
+    let readiness = |service: &str| {
+        let active = snapshot.services.get(service).is_some_and(|s| s.health_check.is_some());
+        match health.get(service) {
+            Some((true, _)) => "degraded",
+            _ if !active => "configured",
+            Some((_, true)) => "healthy",
+            _ => "checking",
+        }
+    };
     for (name, routes) in snapshot.config.http.routers.iter() {
         let protocol = snapshot
             .config
@@ -130,11 +142,7 @@ fn inventory(state: &Admin) -> Vec<Workload> {
                 name: name.clone(),
                 group: "Proxy route".into(),
                 profile,
-                state: if snapshot.services.get(&routes.service).is_some_and(|s| s.health_check.is_some()) {
-                    match health.get(&routes.service) {
-                        Some(true) => "healthy", Some(false) => "degraded", None => "checking",
-                    }
-                } else { "configured" }.into(),
+                state: readiness(&routes.service).into(),
                 routes: vec![name.clone()],
             });
         }
@@ -179,6 +187,10 @@ fn inventory(state: &Admin) -> Vec<Workload> {
     }
     for (name, profile, status) in deployment::workloads(state) {
         let route_name = format!("deployment-{name}");
+        let status = if matches!(status.as_str(), "deployed" | "external")
+            && snapshot.config.http.routers.get(&route_name).is_some_and(|r| readiness(&r.service) == "degraded") {
+            "degraded".to_owned()
+        } else { status };
         let routes = if snapshot.config.http.routers.contains_key(&route_name) {
             vec![route_name]
         } else {
@@ -197,10 +209,11 @@ fn inventory(state: &Admin) -> Vec<Workload> {
 }
 
 async fn sample_index(state: &Arc<Admin>, sampling: &mut Sampling) -> Vec<Workload> {
-    if let Some((_, rows)) = sampling
+    let revision = state.snapshot.load().version;
+    if let Some((_, _, rows)) = sampling
         .index
         .as_ref()
-        .filter(|(at, _)| at.elapsed() < CACHE_TTL)
+        .filter(|(at, version, _)| *version == revision && at.elapsed() < CACHE_TTL)
     {
         return rows.clone();
     }
@@ -208,7 +221,7 @@ async fn sample_index(state: &Arc<Admin>, sampling: &mut Sampling) -> Vec<Worklo
     let rows = tokio::task::spawn_blocking(move || inventory(&state))
         .await
         .unwrap_or_default();
-    sampling.index = Some((Instant::now(), rows.clone()));
+    sampling.index = Some((Instant::now(), revision, rows.clone()));
     rows
 }
 

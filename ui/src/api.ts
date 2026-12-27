@@ -200,6 +200,10 @@ export interface MonitorSummary {
 export interface Overview {
   routeCount?: number;
   upstreamCount?: number;
+  sampledAt?: number;
+  checking?: number;
+  unchecked?: number;
+  telemetryLoss?: { logDrops: number; logErrors: number; traceDrops: number; traceFailures: number };
   certificateCount?: number;
   plugins?: MonitorSummary[];
   system?: { cpuPercent: number; memoryUsed: number; memoryTotal: number };
@@ -212,7 +216,14 @@ export interface Overview {
   bytesOut: number;
   series: { t: number; s2xx: number; s3xx: number; s4xx: number; s5xx: number; bytesIn: number; bytesOut: number }[];
   routers: { name: string; spark: number[] }[];
-  upstreams: { service: string; url: string; healthy: boolean; inFlight: number; fails: number }[];
+  upstreams: {
+    service: string; url: string; healthy: boolean; inFlight: number; fails: number;
+    activeCheck?: boolean;
+    probe?: {
+      checkedAt: number; elapsedMs: number; status: number | null; failure: string | null;
+      consecutiveFailures: number; blocked: boolean; lastFailureAt: number | null; staleAfter: number;
+    };
+  }[];
   certificates?: { name: string; daysLeft: number; status: string; error?: string | null; attention: boolean }[];
 }
 

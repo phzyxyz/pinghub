@@ -63,6 +63,23 @@ type ListenersReady = Arc<dyn Fn(&pinghub_config::CompiledSnapshot) -> bool + Se
 
 pub const BUILD_ID: &str = env!("PINGHUB_BUILD_ID");
 
+// Writers keep their read-modify-write lock while preparing a candidate.
+// Once persistence starts, the task owns the publication gate even if the
+// client disconnects. The next writer must wait before reading the snapshot.
+#[derive(Default)]
+struct ConfigWrites {
+    serial: tokio::sync::Mutex<()>,
+    publication: Arc<tokio::sync::Mutex<()>>,
+}
+
+impl ConfigWrites {
+    async fn lock(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        let guard = self.serial.lock().await;
+        drop(self.publication.lock().await);
+        guard
+    }
+}
+
 pub struct Admin {
     pub snapshot: Arc<ArcSwap<pinghub_config::CompiledSnapshot>>,
     pub history: Arc<HistoryStore>,
@@ -86,7 +103,7 @@ pub struct Admin {
     pub prepare_tls: Option<Arc<dyn Fn(&pinghub_config::CompiledSnapshot) + Send + Sync>>,
     pub stage_listeners: Option<StageListeners>,
     pub listeners_ready: Option<ListenersReady>,
-    write: tokio::sync::Mutex<()>,
+    write: ConfigWrites,
     migration: tokio::sync::Mutex<()>,
     deployment: tokio::sync::Mutex<()>,
     dashboard: tokio::sync::Mutex<Option<(Instant, Arc<Dash>)>>,
@@ -97,7 +114,7 @@ pub struct Admin {
     diagnostic_run: tokio::sync::Mutex<()>,
     access_preview: tokio::sync::Mutex<()>,
     log_readers: Arc<tokio::sync::Semaphore>,
-    insights: tokio::sync::Mutex<HashMap<(bool, bool), (Instant, Arc<serde_json::Value>)>>,
+    insights: tokio::sync::Mutex<HashMap<(bool, bool), (Instant, u64, Arc<serde_json::Value>)>>,
     security: security::Settings,
     access_slots: Arc<tokio::sync::Semaphore>,
     sessions: Mutex<HashMap<String, security::Session>>,
@@ -144,7 +161,7 @@ impl Admin {
             prepare_tls: None,
             stage_listeners: None,
             listeners_ready: None,
-            write: tokio::sync::Mutex::new(()),
+            write: ConfigWrites::default(),
             migration: tokio::sync::Mutex::new(()),
             deployment: tokio::sync::Mutex::new(()),
             dashboard: tokio::sync::Mutex::new(None),
@@ -310,11 +327,13 @@ async fn overview(State(state): State<Arc<Admin>>, axum::Extension(observer): ax
             "rps": m.rps, "p95Ms": m.p95_ms, "errorRatio": m.error_ratio, "series": m.series,
             "bytesIn": m.bytes_in, "bytesOut": m.bytes_out, "routers": [], "upstreams": [],
             "system": view.system, "degraded": view.degraded, "certificateAlerts": view.certificate_alerts,
-            "upstreamCount": m.upstreams.len(), "certificateCount": view.certificates.len()
+            "upstreamCount": view.upstream_count, "certificateCount": view.certificate_count,
+            "unchecked": view.unchecked, "checking": view.checking, "sampledAt": view.sampled_at,
+            "telemetryLoss": view.telemetry_loss
         })).into_response()
     };
     let mut cached = state.dashboard.lock().await;
-    if let Some((_, view)) = cached.as_ref().filter(|(time, _)| time.elapsed() < Duration::from_secs(2)) {
+    if let Some((_, view)) = cached.as_ref().filter(|(time, view)| view.revision == state.snapshot.load().version && time.elapsed() < Duration::from_secs(2)) {
         return render(view.as_ref());
     }
     let source = state.clone();
@@ -329,6 +348,7 @@ async fn overview(State(state): State<Arc<Admin>>, axum::Extension(observer): ax
 }
 
 fn dashboard(state: &Admin) -> Dash {
+    let snapshot = state.snapshot.load_full();
     let now = pinghub_acme::now_unix_public();
     let mut certificates: Vec<CertHealth> = state.certs.list().into_iter().map(|record| {
         let days_left = (record.not_after_unix - now) / 86_400;
@@ -343,13 +363,22 @@ fn dashboard(state: &Admin) -> Dash {
     }).collect();
     let certificate_alerts = certificates.iter().filter(|row| row.attention).count();
     certificates.sort_by_key(|row| (!row.attention, row.days_left));
+    let certificate_count = certificates.len();
     certificates.truncate(100);
     let mut metrics = state.metrics.overview();
-    let degraded = metrics.upstreams.iter().filter(|upstream| !upstream.healthy).count();
+    let sampled_at = pinghub_observe::now_millis() / 1000;
+    let upstream_count = metrics.upstreams.len();
+    let unchecked = metrics.upstreams.iter().filter(|p| !p.active_check).count();
+    let checking = metrics.upstreams.iter().filter(|p| p.active_check && p.probe.is_none()).count();
+    metrics.upstreams.sort_by_key(|p| !p.needs_attention(sampled_at));
+    let degraded = metrics.upstreams.iter().take_while(|p| p.needs_attention(sampled_at)).count();
     metrics.upstreams.truncate(100);
     metrics.routers.truncate(32);
     Dash {
-        route_count: state.snapshot.load().config.http.routers.len(),
+        revision: snapshot.version,
+        route_count: snapshot.config.http.routers.len(),
+        upstream_count, certificate_count, checking, unchecked, sampled_at,
+        telemetry_loss: telemetry_loss(state),
         plugins: state.plugins.summaries(),
         metrics,
         system: pinghub_host::system(),
@@ -362,6 +391,14 @@ fn dashboard(state: &Admin) -> Dash {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Dash {
+    #[serde(skip)]
+    revision: u64,
+    sampled_at: u64,
+    upstream_count: usize,
+    certificate_count: usize,
+    checking: usize,
+    unchecked: usize,
+    telemetry_loss: TelemetryLoss,
     route_count: usize,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     plugins: Vec<serde_json::Value>,
@@ -459,10 +496,19 @@ async fn config_view(State(state): State<Arc<Admin>>) -> Json<ConfigView> {
     Json(view(&state))
 }
 
+fn check_trace_settings(config: &Config) -> Result<pinghub_observe::TraceTarget, Vec<ValidationError>> {
+    let observe = &config.observe;
+    pinghub_observe::TraceTarget::prepare(&observe.traces, &observe.traces_ca_pem)
+        .map_err(|message| vec![ValidationError {
+            path: "observe.tracesCaPem".into(), message: message.into(),
+        }])
+}
+
 async fn validate_only(State(state): State<Arc<Admin>>, Json(body): Json<YamlBody>) -> Response {
     match load_yaml(&body.yaml).and_then(|mut draft| {
         restore_secrets(&mut draft, &state.snapshot.load().config);
-        pinghub_config::require_resolved_credentials(&draft)
+        pinghub_config::require_resolved_credentials(&draft)?;
+        check_trace_settings(&draft)
     }) {
         Ok(_) => Json(ValidateView { ok: true, errors: Vec::new() }).into_response(),
         Err(errors) => (
@@ -482,7 +528,7 @@ async fn diff_yaml(State(state): State<Arc<Admin>>, headers: HeaderMap, Json(bod
     };
     let current = state.snapshot.load().config.clone();
     restore_secrets(&mut next, &current);
-    if let Err(errors) = pinghub_config::require_resolved_credentials(&next) {
+    if let Err(errors) = pinghub_config::require_resolved_credentials(&next).and_then(|_| check_trace_settings(&next)) {
         return errors_response(errors);
     }
     Json(pinghub_config::diff_configs(&current, &next)).into_response()
@@ -847,8 +893,37 @@ async fn log_stream(State(state): State<Arc<Admin>>) -> Sse<impl tokio_stream::S
     Sse::new(stream).keep_alive(KeepAlive::default())
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct TelemetryLoss {
+    log_drops: u64,
+    log_errors: u64,
+    trace_drops: u64,
+    trace_failures: u64,
+}
+
+fn telemetry_loss(state: &Admin) -> TelemetryLoss {
+    let (log_drops, log_errors, _) = state.logs.write_health();
+    TelemetryLoss {
+        log_drops, log_errors,
+        trace_drops: state.traces.dropped(),
+        trace_failures: state.traces.failed_exports(),
+    }
+}
+
 async fn metrics(State(state): State<Arc<Admin>>) -> impl IntoResponse {
-    ([(header::CONTENT_TYPE, "text/plain; version=0.0.4")], state.metrics.prometheus())
+    use std::fmt::Write;
+    let mut output = state.metrics.prometheus();
+    let loss = telemetry_loss(&state);
+    for (name, count) in [
+        ("pinghub_access_log_dropped_total", loss.log_drops),
+        ("pinghub_access_log_write_errors_total", loss.log_errors),
+        ("pinghub_trace_dropped_total", loss.trace_drops),
+        ("pinghub_trace_export_failed_spans_total", loss.trace_failures),
+    ] {
+        let _ = writeln!(output, "# TYPE {name} counter\n{name} {count}");
+    }
+    ([(header::CONTENT_TYPE, "text/plain; version=0.0.4")], output)
 }
 
 async fn assets(uri: axum::http::Uri) -> Response {
@@ -941,6 +1016,14 @@ async fn commit_locked(state: &Arc<Admin>, config: Config) -> Response {
     if let Err(error) = access::warm_new(&previous, &compiled).await {
         return (StatusCode::UNPROCESSABLE_ENTITY, Json(msg(error))).into_response();
     }
+    let old = &previous.config.observe;
+    let new = &config.observe;
+    let next_traces = if old.traces != new.traces || old.traces_ca_pem != new.traces_ca_pem {
+        match check_trace_settings(&config) {
+            Ok(target) => Some(target),
+            Err(errors) => return errors_response(errors),
+        }
+    } else { None };
     let install = match &state.stage_listeners {
         Some(stage) => match stage(&compiled) {
             Ok(install) => Some(install),
@@ -948,38 +1031,40 @@ async fn commit_locked(state: &Arc<Admin>, config: Config) -> Response {
         },
         None => None,
     };
-    let history = state.history.clone();
-    let saved = match tokio::task::spawn_blocking(move || history.record_with_audit(&yaml, audit)).await {
-        Ok(saved) => saved,
-        Err(_) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(msg("config compile was interrupted"))).into_response(),
-    };
-    if let Err(error) = saved {
-        return (StatusCode::INTERNAL_SERVER_ERROR, Json(msg(error.to_string()))).into_response();
-    }
-    if let Some(install) = install {
-        install();
-    }
-    let observe = &compiled.config.observe;
-    retain_applied(&state.metrics, &compiled);
-    if let Some(prepare) = &state.prepare_tls {
-        prepare(&compiled);
-    }
-    state.logs.set_enabled(observe.access_log);
-    state.metrics.set_inspector(observe.request_inspector);
-    state.traces.set_endpoint(&observe.traces);
-    let _ = state.traces.set_ca_pem(&observe.traces_ca_pem);
-    state.snapshot.store(Arc::new(compiled));
-    let generation = state.applied.borrow().wrapping_add(1);
-    let _ = state.applied.send(generation);
-    let snapshot = state.snapshot.load_full();
-    let certs = state.certs.clone();
-    let challenges = state.challenges.clone();
-    let publish = state.publish.clone();
-    tokio::spawn(async move {
-        reconcile(&snapshot, &certs, &challenges, false).await;
-        publish();
-    });
-    Json(view(state)).into_response()
+    let publication = state.write.publication.clone().lock_owned().await;
+    let state = state.clone();
+    tokio::task::spawn_blocking(move || {
+        let _publication = publication;
+        let saved = state.history.record_with_audit(&yaml, audit);
+        if let Err(error) = saved {
+            return (StatusCode::INTERNAL_SERVER_ERROR, Json(msg(error.to_string()))).into_response();
+        }
+        if let Some(install) = install {
+            install();
+        }
+        let observe = &compiled.config.observe;
+        retain_applied(&state.metrics, &compiled);
+        if let Some(prepare) = &state.prepare_tls {
+            prepare(&compiled);
+        }
+        state.logs.set_enabled(observe.access_log);
+        state.metrics.set_inspector(observe.request_inspector);
+        if let Some(target) = next_traces { state.traces.configure(target); }
+        state.snapshot.store(Arc::new(compiled));
+        let generation = state.applied.borrow().wrapping_add(1);
+        state.applied.send_replace(generation);
+        let snapshot = state.snapshot.load_full();
+        let certs = state.certs.clone();
+        let challenges = state.challenges.clone();
+        let publish = state.publish.clone();
+        tokio::spawn(async move {
+            reconcile(&snapshot, &certs, &challenges, false).await;
+            publish();
+        });
+        Json(view(&state)).into_response()
+    }).await.unwrap_or_else(|_| {
+        (StatusCode::INTERNAL_SERVER_ERROR, Json(msg("Configuration publication interrupted. Check the active revision."))).into_response()
+    })
 }
 
 enum CheckError {
@@ -1320,13 +1405,12 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn two_config_edits_both_stick() {
+    fn admin_fixture() -> (std::path::PathBuf, Admin) {
         let root = std::env::temp_dir().join(format!("pinghub-admin-{}", pinghub_private::random_hex::<16>().unwrap()));
         std::fs::create_dir(&root).unwrap();
         let snapshot = Arc::new(arc_swap::ArcSwap::from_pointee(pinghub_config::compile(&Config::default(), 1)));
         let (traces, _) = TraceHub::open();
-        let admin = Arc::new(Admin::new(
+        let admin = Admin::new(
             snapshot,
             Arc::new(HistoryStore::new(root.join("history"))),
             Arc::new(CertStore::open(root.join("certs")).unwrap()),
@@ -1341,7 +1425,77 @@ mod tests {
             Arc::new(|| {}),
             pinghub_supervisor::Supervisor::open(root.join("run")).unwrap(),
             Host::open(root.join("host"), "127.0.0.1:9").unwrap(),
-        ).unwrap());
+        ).unwrap();
+        (root, admin)
+    }
+
+    #[tokio::test]
+    async fn disconnected_writer_finishes_publication_before_the_next_edit() {
+        let (root, mut admin) = admin_fixture();
+        let (entered, started) = tokio::sync::oneshot::channel();
+        let (resume, proceed) = std::sync::mpsc::channel();
+        let gate = Mutex::new(Some((entered, proceed)));
+        admin.stage_listeners = Some(Arc::new(move |_| {
+            let gate = gate.lock().unwrap().take();
+            Ok(Box::new(move || {
+                if let Some((entered, proceed)) = gate {
+                    let _ = entered.send(());
+                    proceed.recv_timeout(Duration::from_secs(5)).unwrap();
+                }
+            }))
+        }));
+        let admin = Arc::new(admin);
+        let first = admin.clone();
+        let client = tokio::spawn(async move {
+            mutate(&first, |config| config.observe.access_log = true).await
+        });
+        tokio::time::timeout(Duration::from_secs(5), started).await.unwrap().unwrap();
+        client.abort();
+        let _ = client.await;
+        assert!(admin.write.publication.try_lock().is_err());
+        resume.send(()).unwrap();
+        let result = mutate(&admin, |config| config.observe.request_inspector = true).await;
+        assert_eq!(result.status(), StatusCode::OK);
+        let saved = admin.snapshot.load();
+        assert!(saved.config.observe.access_log && saved.config.observe.request_inspector);
+        assert_eq!(saved.version, 3);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn overview_prioritizes_problems_and_observers_only_get_counts() {
+        let (root, admin) = admin_fixture();
+        let admin = Arc::new(admin);
+        for i in 0..105 {
+            admin.metrics.set_upstream(pinghub_observe::UpstreamStat {
+                service: format!("secret-{i:03}"), url: "http://private.internal".into(),
+                healthy: i != 104, in_flight: 0, fails: 0, probe: None, active_check: i == 2,
+            });
+        }
+        let dash = dashboard(&admin);
+        assert_eq!(dash.metrics.upstreams.len(), 100);
+        assert_eq!(dash.metrics.upstreams[0].service, "secret-104");
+        assert_eq!((dash.degraded, dash.checking, dash.unchecked), (1, 1, 104));
+        let response = overview(State(admin), axum::Extension(security::Observer(true))).await;
+        let bytes = axum::body::to_bytes(response.into_body(), 256 * 1024).await.unwrap();
+        let data: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(data["upstreamCount"], 105);
+        assert_eq!(data["upstreams"], serde_json::json!([]));
+        assert!(!data.to_string().contains("private.internal"));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn two_config_edits_both_stick() {
+        let (root, admin) = admin_fixture();
+        let admin = Arc::new(admin);
+        let invalid = mutate(&admin, |config| {
+            config.observe.traces = "https://example.test".into();
+            config.observe.traces_ca_pem = "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----".into();
+        }).await;
+        assert_eq!(invalid.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(admin.snapshot.load().version, 1);
+        assert!(!admin.traces.enabled());
         let left = admin.clone();
         let right = admin.clone();
         let (first, second) = tokio::join!(
@@ -1371,6 +1525,7 @@ mod tests {
             healthy: true,
             in_flight: 1,
             fails: 0,
+            probe: None, active_check: false,
         });
         metrics.set_upstream(pinghub_observe::UpstreamStat {
             service: "old".into(),
@@ -1378,6 +1533,7 @@ mod tests {
             healthy: true,
             in_flight: 0,
             fails: 0,
+            probe: None, active_check: false,
         });
         let admin = Arc::new(Admin::new(
             snapshot,

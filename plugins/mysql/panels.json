@@ -1,0 +1,58 @@
+[
+  {
+    "label": "Connected threads",
+    "unit": "threads",
+    "inputs": [
+      "/connections"
+    ]
+  },
+  {
+    "label": "Running threads",
+    "unit": "threads",
+    "inputs": [
+      "/running"
+    ]
+  },
+  {
+    "label": "Client statements",
+    "unit": "total",
+    "inputs": [
+      "/questions"
+    ]
+  },
+  {
+    "label": "Client statement rate",
+    "unit": "req/s",
+    "inputs": [
+      "/queriesPerSecond"
+    ]
+  },
+  {
+    "label": "Slow queries",
+    "unit": "total",
+    "inputs": [
+      "/slowQueries"
+    ]
+  },
+  {
+    "label": "New slow queries",
+    "unit": "count",
+    "inputs": [
+      "/newSlowQueries"
+    ]
+  },
+  {
+    "label": "Replication channels",
+    "unit": "count",
+    "inputs": [
+      "/replicas"
+    ]
+  },
+  {
+    "label": "Inactive receiver or applier",
+    "unit": "count",
+    "inputs": [
+      "/failedChannels"
+    ]
+  }
+]

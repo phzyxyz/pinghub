@@ -1,0 +1,33 @@
+{
+  "id": "org.pinghub.containers",
+  "version": "0.1.0",
+  "name": "Container health",
+  "source": "feed",
+  "permissions": [
+    "feed.read",
+    "dashboard.panel"
+  ],
+  "apiVersion": 1,
+  "publisher": "qmlyO871UliegobtV/JAkTwiWT+XRXEN90ggU9DDnbs=",
+  "digest": "bb9efc9f03b60b3563684e7d816d261f5b51a18d70f8339573c7c3b24e6ea915",
+  "bytes": 13810,
+  "fingerprint": "6ebb36edad1dcb3f4a20f03d4f2e99c7aa3b3848e36c64b7f83a86ae1f99aecc",
+  "purpose": "Docker or Podman health, limits and restarts",
+  "maintainer": "Phzyx",
+  "issues": "https://github.com/phzyxyz/pinghub/issues",
+  "security": "https://github.com/phzyxyz/pinghub/security/policy",
+  "license": "Apache-2.0",
+  "sourceURL": "https://github.com/phzyxyz/pinghub/tree/f76771630cfcb1b48eb3a5ed9dd4bd6e0342eede/plugins/containers",
+  "commit": "f76771630cfcb1b48eb3a5ed9dd4bd6e0342eede",
+  "artifact": "builtin:bb9efc9f03b60b3563684e7d816d261f5b51a18d70f8339573c7c3b24e6ea915",
+  "testedHosts": [],
+  "platforms": [
+    "Linux",
+    "macOS",
+    "Windows"
+  ],
+  "requires": "External operations feed",
+  "reviewDate": "2026-12-26",
+  "changes": "Initial offline pilot",
+  "status": "experimental"
+}

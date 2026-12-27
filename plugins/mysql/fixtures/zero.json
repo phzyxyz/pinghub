@@ -1,0 +1,22 @@
+{
+  "data": {
+    "connections": 0,
+    "running": 0,
+    "questions": 0,
+    "queriesPerSecond": 0,
+    "slowQueries": 0,
+    "newSlowQueries": 0,
+    "replicas": 0,
+    "failedChannels": 0
+  },
+  "expected": [
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0
+  ]
+}

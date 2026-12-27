@@ -1,0 +1,20 @@
+{
+  "data": {
+    "down": 0,
+    "up": 0,
+    "pending": 0,
+    "maintenance": 0,
+    "maxResponseMs": 0,
+    "minCertDays": 0,
+    "minUptime24h": 0
+  },
+  "expected": [
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0
+  ]
+}

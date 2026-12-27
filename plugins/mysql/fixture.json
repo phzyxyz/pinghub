@@ -1,0 +1,22 @@
+{
+  "data": {
+    "connections": 10,
+    "running": 3,
+    "questions": 1788,
+    "queriesPerSecond": 40,
+    "slowQueries": 83,
+    "newSlowQueries": 2,
+    "replicas": 1,
+    "failedChannels": 0
+  },
+  "expected": [
+    10,
+    3,
+    1788,
+    40,
+    83,
+    2,
+    1,
+    0
+  ]
+}

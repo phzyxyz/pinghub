@@ -1,0 +1,51 @@
+[
+  {
+    "label": "Database sessions",
+    "unit": "sessions",
+    "inputs": [
+      "/connections"
+    ]
+  },
+  {
+    "label": "Running over one second",
+    "unit": "queries",
+    "inputs": [
+      "/longQueries"
+    ]
+  },
+  {
+    "label": "Transactions",
+    "unit": "total",
+    "inputs": [
+      "/transactions"
+    ]
+  },
+  {
+    "label": "Transaction rate",
+    "unit": "txn/s",
+    "inputs": [
+      "/transactionsPerSecond"
+    ]
+  },
+  {
+    "label": "Deadlocks",
+    "unit": "total",
+    "inputs": [
+      "/deadlocks"
+    ]
+  },
+  {
+    "label": "Streaming replicas",
+    "unit": "count",
+    "inputs": [
+      "/replicas"
+    ]
+  },
+  {
+    "label": "Max reported replay lag",
+    "unit": "seconds",
+    "inputs": [
+      "/replayLag"
+    ]
+  }
+]

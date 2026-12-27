@@ -1,0 +1,7 @@
+# Signed monitor inputs and templates must retain the same bytes on Windows.
+plugins/**/*.json text eol=lf
+plugins/**/LICENSE text eol=lf
+plugins/**/*.wasm binary
+crates/pinghub-plugin/feed/*.json text eol=lf
+crates/pinghub-plugin/starter/* text eol=lf
+crates/pinghub-plugin/starter/*.wasm binary
