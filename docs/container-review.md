@@ -1,4 +1,4 @@
-# Container review for the 0.2.0 candidate
+# Container review for Pinghub 0.2.0
 
 Use the **Pinghub checks** manual workflow and select the unsigned container
 option. It runs on native AMD64 and ARM64, without signing keys or registry
@@ -6,6 +6,12 @@ write access. The Podman test on AMD64 sets the image probe explicitly.
 Importing a Docker image into Podman can lose its health check. For a direct
 Podman run supply the same command as the Compose health check and verify it
 with `podman healthcheck run CONTAINER`.
+
+The [final packaging run](https://github.com/phzyxyz/pinghub/actions/runs/52163537492)
+found the same 34 matches on each architecture across 27 advisories.
+Seven High matches cover five advisories. Neither scan reported a Critical match.
+See the [signed downloads](https://github.com/phzyxyz/pinghub/releases/tag/v0.2.0)
+for the image digests and verification instructions.
 
 ## How to read the scan
 
@@ -16,7 +22,7 @@ A green run still requires human review before release. Repeat the review
 when the distribution offers a fix, the runtime changes, or a new advisory
 changes these exposure conditions. Check the final signed archive separately.
 
-The following findings have no vendor fix in the candidate scan. The
+The following findings have no vendor fix in the release scan. The
 assessment applies to the stock runtime and entrypoint only.
 
 - Debian [95619](https://security-tracker.debian.org/tracker/CVE-2026-95619)

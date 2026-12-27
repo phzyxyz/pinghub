@@ -1,6 +1,6 @@
 # Release notes
 
-## 0.2.0 (unreleased)
+## [0.2.0](https://github.com/phzyxyz/pinghub/releases/tag/v0.2.0)
 
 ### Monitoring
 
