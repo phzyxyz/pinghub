@@ -17,10 +17,10 @@ working rootless networking. Use the same shell for the commands below.
 
 ```sh
 engine=docker
-export PINGHUB_IMAGE=ghcr.io/phzyxyz/pinghub@sha256:c962178885026441970d3f6a5303d58d1a85b4656fcaf62bb0b88d6f6e074915
+export PINGHUB_IMAGE=ghcr.io/phzyxyz/pinghub@sha256:3eef54b32dfa9c935b28a274826342712602f28f4721c268adc597ada660da4e
 ```
 
-The digest pins the 0.1.5 index. With [Cosign](https://docs.sigstore.dev/cosign/system_config/installation/),
+The digest pins the 0.2.0 index. With [Cosign](https://docs.sigstore.dev/cosign/system_config/installation/),
 verify its publisher before pulling. Stop on any error. The certificate
 identifies the publishing workflow on main. For 0.1.2 use the
 [original signing identity and digests](https://github.com/phzyxyz/pinghub/blob/da539fbb7e6402f8726ed7c5ea9e091e8982a0bf/docs/container-install.md).
@@ -41,13 +41,13 @@ these signed manifests. To verify either child directly, substitute
 
 | Linux CPU | Manifest digest | Matching image and sources |
 |---|---|---|
-| AMD64 | `sha256:62089f33880babeb3aa98496d38a727b1f2c48b873328797747fbc069103157a` | [AMD64 bundle](https://github.com/phzyxyz/pinghub/releases/download/v0.1.5/pinghub-0.1.5-2d47dfda87c0-linux-amd64-docker.tar) |
-| ARM64 | `sha256:36304fb957ea1cddfd459632216a19091cee9502afedb1030eb8128474f69a4e` | [ARM64 bundle](https://github.com/phzyxyz/pinghub/releases/download/v0.1.5/pinghub-0.1.5-2d47dfda87c0-linux-arm64-docker.tar) |
+| AMD64 | `sha256:150c6ecc584e9ea96a70d91a4716d01f1e0feef6189f04bcef73b9271b531abf` | [AMD64 bundle](https://github.com/phzyxyz/pinghub/releases/download/v0.2.0/pinghub-0.2.0-e6cfd43d5c8b-linux-amd64-docker.tar) |
+| ARM64 | `sha256:1c726f965abeefc02d2b0072316e73c77d466f5ea148f38d99600f9a988d49a9` | [ARM64 bundle](https://github.com/phzyxyz/pinghub/releases/download/v0.2.0/pinghub-0.2.0-e6cfd43d5c8b-linux-arm64-docker.tar) |
 
 ## Alternative for offline systems
 
 Get the platform bundle and both companion files from the
-[0.1.5 release](https://github.com/phzyxyz/pinghub/releases/tag/v0.1.5).
+[0.2.0 release](https://github.com/phzyxyz/pinghub/releases/tag/v0.2.0).
 Download the outer tar, .sha256 and .sha256.sig together. Follow the
 [signature verification steps](releases.md) with the trusted verifier,
 release public key and full commit. Only after verification, extract the tar
@@ -60,7 +60,7 @@ docker image load -i image.tar
 
 Stop on any failed check. For Podman substitute `podman load -i image.tar`.
 Compare the loaded platform, config digest and revision with inventory.json.
-Tag the loaded ID locally with `docker tag ID localhost/pinghub:0.1.5`.
+Tag the loaded ID locally with `docker tag ID localhost/pinghub:0.2.0`.
 For a previously verified registry pull, use its full digest reference.
 Never substitute a floating tag. Keep the matching source bundle.
 
@@ -69,7 +69,7 @@ Never substitute a floating tag. Keep the matching source bundle.
 In the extracted folder with deploy/compose.release.yaml, run:
 
 ```sh
-export PINGHUB_IMAGE=localhost/pinghub:0.1.5
+export PINGHUB_IMAGE=localhost/pinghub:0.2.0
 docker compose -p pinghub -f deploy/compose.release.yaml up -d
 docker compose -p pinghub -f deploy/compose.release.yaml logs --tail 30
 ```
@@ -110,16 +110,16 @@ build runner, install packages or grant host access.
 
 ## Build from source instead
 
-Use a clean checkout of the [v0.1.5 source](https://github.com/phzyxyz/pinghub/tree/v0.1.5).
+Use a clean checkout of the [v0.2.0 source](https://github.com/phzyxyz/pinghub/tree/v0.2.0).
 Run these commands at the repository root.
 
 ```sh
 (
   set -eu
   revision=$(git rev-parse HEAD)
-  test "$revision" = 2d47dfda87c0b3cfcb077ba649451c7425b5bcc3
-  docker build --build-arg PINGHUB_BUILD_ID="$revision" --build-arg PINGHUB_VERSION=0.1.5 \
-    -f deploy/Dockerfile -t localhost/pinghub:0.1.5 .
+  test "$revision" = e6cfd43d5c8bb98d4caedda61cbe723dc444c804
+  docker build --build-arg PINGHUB_BUILD_ID="$revision" --build-arg PINGHUB_VERSION=0.2.0 \
+    -f deploy/Dockerfile -t localhost/pinghub:0.2.0 .
 )
 ```
 
