@@ -1,5 +1,17 @@
 # Release notes
 
+## 0.2.1 candidate
+
+### Reliability
+
+- Exit as soon as services finish draining during a graceful restart. Long connections can still use the full grace period. The first upgrade from 0.2.0 still uses the old shutdown behavior.
+- Let in-flight administrative changes finish if the browser disconnects. Prevent competing monitor writers during HTTP listener handoff. Use a [supervised restart](docs/phase-1-maintenance.md) to keep active monitors and their history.
+
+### Private state and webhooks
+
+- Reject linked deployment and history directories, noncanonical snapshot names and multiply linked private files. Keep the state directory under the operator's exclusive control.
+- Omit certificate file paths from demo guidance and TLS startup errors. Limit CI webhooks to 2 MiB and accept only empty or JSON object payloads after signature verification.
+
 ## [0.2.0](https://github.com/phzyxyz/pinghub/releases/tag/v0.2.0)
 
 ### Monitoring

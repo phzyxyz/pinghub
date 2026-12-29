@@ -1,4 +1,4 @@
-"""Review an unfiltered Grype report against the stock 0.2.0 image only.
+"""Review an unfiltered Grype report against the stock 0.2.1 image only.
 
 This does not authorize publication. Recheck the five Debian advisories and
 their evidence whenever the package versions, scanner or image recipe change.
@@ -41,7 +41,7 @@ def verify_image(image):
         if hashlib.sha256((ROOT / name).read_bytes()).hexdigest() != expected:
             raise ValueError("Review the changed image recipe before accepting findings")
     config = json.loads(subprocess.check_output(["docker", "image", "inspect", image]))[0]["Config"]
-    if (config["Labels"]["org.opencontainers.image.version"] != "0.2.0"
+    if (config["Labels"]["org.opencontainers.image.version"] != "0.2.1"
             or config["Entrypoint"] != ["/usr/local/bin/pinghub-entrypoint"]
             or "LC_ALL=C" not in config["Env"]):
         raise ValueError("Unexpected image configuration")

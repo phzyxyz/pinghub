@@ -4,7 +4,7 @@ Download the three files for your platform from [GitHub Releases](https://github
 
 ## Linux compatibility
 
-Native archives built for 0.2.0 target glibc 2.34 or newer. Check the
+Native archives built for 0.2.1 target glibc 2.34 or newer. Check the
 host with `getconf GNU_LIBC_VERSION` and match `uname -m` to the archive.
 This requirement applies to the native binaries. The Docker image includes
 its own userspace. A musl-only host needs a different build or a compatible
@@ -38,7 +38,7 @@ Use Python 3.12 or newer and OpenSSL 3 on PATH. Run from the root of the trusted
 ```sh
 archive=/path/to/downloaded-archive
 revision=FULL_COMMIT_FROM_RELEASE
-python3 scripts/release_signature.py verify "$archive" --release 0.2.0 --revision "$revision"
+python3 scripts/release_signature.py verify "$archive" --release 0.2.1 --revision "$revision"
 ```
 
 In Windows PowerShell, use the following commands.
@@ -46,7 +46,7 @@ In Windows PowerShell, use the following commands.
 ```powershell
 $archive = 'C:\Downloads\downloaded-archive'
 $revision = 'FULL_COMMIT_FROM_RELEASE'
-py -3 scripts/release_signature.py verify $archive --release 0.2.0 --revision $revision
+py -3 scripts/release_signature.py verify $archive --release 0.2.1 --revision $revision
 if ($LASTEXITCODE -ne 0) { throw 'Release verification failed' }
 ```
 
@@ -76,9 +76,9 @@ swiftc scripts/release-key.swift -o "$private_dir/release-key"
 Confirm the fingerprint before proceeding. Set `archive`, `revision` and `reviewed_sha256` to the approved values. A digest copied solely from the downloaded receipt does not give independent assurance.
 
 ```sh
-python3 scripts/release_signature.py sign "$archive" --release 0.2.0 --revision "$revision" \
+python3 scripts/release_signature.py sign "$archive" --release 0.2.1 --revision "$revision" \
   --signer "$private_dir/release-key" --handle "$handle" --sha256 "$reviewed_sha256"
-python3 scripts/release_signature.py verify "$archive" --release 0.2.0 --revision "$revision"
+python3 scripts/release_signature.py verify "$archive" --release 0.2.1 --revision "$revision"
 ```
 
 The CLI checks the receipt and archive before asking the hardware to sign. It verifies the detached signature before writing it and refuses to replace one. Recheck the final download on a second machine before announcing a release. These commands never upload artifacts.
@@ -88,3 +88,19 @@ The CLI checks the receipt and archive before asking the hardware to sign. It ve
 Keep the handle private and retain its backup for the same Mac. A copy cannot restore the key on replacement hardware. If the device or handle is lost or access is suspect, stop signing with that identity. Record the affected releases, notify users through independent channels and identify the last trusted revision. Rebuild and verify affected downloads before reissuing them.
 
 For a new identity only, run `release-key create` with a new path in a private directory (0700) and capture its public PEM in a new file. Check the fingerprint independently. Update the verifier pin, public key, release notes and verification instructions together. Retain prior public keys and their applicable version ranges. Never switch an existing release silently to another key.
+
+## Private candidate review
+
+The manual Pinghub checks workflow can return encrypted unsigned packages.
+Generate a temporary hybrid key with age-keygen and supply only the public
+recipient in review_recipient. Never enter a private identity in Actions.
+Dispatch the native and container runs at the same commit. The native run
+tests both Windows Server editions and retains the Windows 2025 archive,
+along with macOS and Linux. The container run bundles sources and scans
+the saved image inside each archive. The tag used by the packager exists
+only in the disposable runner checkout.
+
+Download the encrypted artifacts within one day, verify their SHA-256
+against the job logs, decrypt locally and check each receipt and embedded
+revision. Keep unsigned results private. A changed final commit requires
+a fresh build. Leave the recipient blank to run checks without exporting.
