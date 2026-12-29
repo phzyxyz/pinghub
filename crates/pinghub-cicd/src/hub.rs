@@ -530,6 +530,9 @@ impl Hub {
     }
 
     pub fn webhook(&self, name: &str, body: &[u8], signature: &str) -> Result<String, String> {
+        if body.len() > crate::MAX_WEBHOOK_BYTES {
+            return Err("webhook body too large".into());
+        }
         let mut state = self.lock()?;
         let pipeline = state.catalog.pipelines.get(name).cloned().ok_or("pipeline not found")?;
         let secret = pipeline
@@ -1289,24 +1292,59 @@ fn now_unix() -> u64 {
 }
 
 fn hook_branch(body: &[u8]) -> Result<Option<String>, String> {
-    match body.iter().find(|byte| !byte.is_ascii_whitespace()) {
-        None => return Ok(None),
-        Some(b'{') => {}
-        _ => return Err("webhook body must be a json object".into()),
+    use serde::de::{self, IgnoredAny, MapAccess, Visitor};
+    use serde::Deserializer;
+
+    if body.iter().all(u8::is_ascii_whitespace) {
+        return Ok(None);
     }
+    // Read only the two scalar routing fields. Skip provider metadata without
+    // materializing a JSON tree. A positional array must never stand in for a map.
     #[derive(Deserialize)]
-    struct HookBody {
-        #[serde(default)]
-        branch: String,
-        #[serde(default, rename = "ref")]
-        git_ref: String,
+    #[serde(field_identifier, rename_all = "lowercase")]
+    enum Field {
+        Branch,
+        Ref,
+        #[serde(other)]
+        Other,
     }
-    let parsed: HookBody = serde_json::from_slice(body).map_err(|_| "webhook body must be a json object".to_string())?;
-    let branch = if !parsed.branch.is_empty() {
-        parsed.branch
-    } else if let Some(rest) = parsed.git_ref.strip_prefix("refs/heads/") {
+    struct Fields;
+    impl<'de> Visitor<'de> for Fields {
+        type Value = (String, String);
+
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("a webhook object")
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            let (mut branch, mut git_ref) = (None, None);
+            while let Some(field) = map.next_key::<Field>()? {
+                let (slot, key) = match field {
+                    Field::Branch => (&mut branch, "branch"),
+                    Field::Ref => (&mut git_ref, "ref"),
+                    Field::Other => {
+                        map.next_value::<IgnoredAny>()?;
+                        continue;
+                    }
+                };
+                if slot.is_some() {
+                    return Err(de::Error::duplicate_field(key));
+                }
+                *slot = Some(map.next_value::<String>()?);
+            }
+            Ok((branch.unwrap_or_default(), git_ref.unwrap_or_default()))
+        }
+    }
+
+    let mut json = serde_json::Deserializer::from_slice(body);
+    let (branch, git_ref) = json.deserialize_map(Fields)
+        .and_then(|fields| json.end().map(|()| fields))
+        .map_err(|_| "webhook body must be a json object")?;
+    let branch = if !branch.is_empty() {
+        branch
+    } else if let Some(rest) = git_ref.strip_prefix("refs/heads/") {
         rest.to_string()
-    } else if parsed.git_ref.is_empty() {
+    } else if git_ref.is_empty() {
         return Ok(None);
     } else {
         return Err("branch is not allowed".into());
@@ -1323,6 +1361,20 @@ fn signed_webhook_input_is_an_object_or_empty() {
     assert_eq!(hook_branch(br#" {"ref":"refs/heads/main","other":1}"#).unwrap().as_deref(), Some("main"));
     assert!(hook_branch(br#"["main",""]"#).is_err());
     assert!(hook_branch(br#"{"branch":"main","branch":"other"}"#).is_err());
+}
+
+#[test]
+fn webhook_accepts_only_one_map_and_skips_nested_metadata() {
+    let payload = br#"{"metadata":{"branch":"ignored","a":[1,null]},"branch":"fix/a","ref":"refs/heads/b"}"#;
+    assert_eq!(hook_branch(payload).unwrap().as_deref(), Some("fix/a"));
+    assert_eq!(hook_branch(br#"{"ref":"refs/heads/fix\u002fa"} "#).unwrap().as_deref(), Some("fix/a"));
+    for bad in [
+        r#"{} {}"#, r#"{"ref":null}"#, r#"{"branch":1}"#, r#"{"branch":{}}"#,
+        r#"{"ref":"","r\u0065f":""}"#, r#"{"ref":"refs/tags/v1"}"#,
+        r#"{"branch":"../main"}"#, r#"{"extra":[1,]}"#, r#"{"branch":"-x"}"#,
+    ] {
+        assert!(hook_branch(bad.as_bytes()).is_err(), "{bad}");
+    }
 }
 
 fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; 32] {

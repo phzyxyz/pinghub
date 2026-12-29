@@ -24,7 +24,7 @@ pub fn routes(router: Router<Arc<Admin>>) -> Router<Arc<Admin>> {
         .route("/api/pipelines/{name}/run", post(run_pipeline))
         // Unauthenticated bodies must not inherit the dashboard upload limit.
         .route("/api/pipelines/{name}/webhook", post(webhook)
-            .layer(axum::extract::DefaultBodyLimit::max(2 * 1024 * 1024)))
+            .layer(axum::extract::DefaultBodyLimit::max(pinghub_cicd::MAX_WEBHOOK_BYTES)))
         .route("/api/pipelines/{name}/badge.svg", get(badge))
         .route("/api/runs", get(runs))
         .route("/api/runs/{id}", get(run))

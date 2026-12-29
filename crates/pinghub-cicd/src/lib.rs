@@ -10,6 +10,9 @@ mod model;
 pub use hub::{ContextView, ExecutionStatus, Hub, PipelineSummary, RunSummary, Status, StoredJob, StoredRun, RUNS_DISABLED};
 pub use model::{Pipeline, Source};
 
+/// Cap signed deliveries before buffering over HTTP or doing any work in the hub.
+pub const MAX_WEBHOOK_BYTES: usize = 2 * 1024 * 1024;
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
@@ -153,6 +156,10 @@ mod tests {
         let body = br#"{"ref":"refs/heads/release"}"#;
         let mac = sign(b"hook-secret", body);
         assert!(hub.webhook("web", body, "sha256=00").is_err());
+        assert_eq!(hub.webhook("web", b"[", "sha256=00").unwrap_err(), "bad signature");
+        let large = vec![b' '; MAX_WEBHOOK_BYTES + 1];
+        assert_eq!(hub.webhook("web", &large, "").unwrap_err(), "webhook body too large");
+        assert!(hub.list_runs("web").unwrap().is_empty());
         let id = hub.webhook("web", body, &format!("sha256={mac}")).unwrap();
         assert_eq!(hub.get_run(&id).unwrap().branch, "release");
         let badge = hub.badge_svg("web").unwrap();

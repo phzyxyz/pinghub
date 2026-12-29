@@ -335,47 +335,84 @@ impl Serialize for Instances {
     }
 }
 
-impl<'de> Deserialize<'de> for Instances {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Instances, D::Error> {
-    struct V;
-    impl Visitor<'_> for V {
-        type Value = Instances;
-        fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
-            formatter.write_str("an instance count, \"max\", or \"-1\"")
-        }
-        fn visit_u64<E: de::Error>(self, value: u64) -> Result<Instances, E> {
-            if value == 0 || value > 32 {
-                return Err(E::custom("instances must be 1..=32"));
-            }
-            Ok(Instances::Fixed(value as u32))
-        }
-        fn visit_i64<E: de::Error>(self, value: i64) -> Result<Instances, E> {
-            if value == -1 {
-                Ok(Instances::MaxMinusOne)
-            } else if (1..=32).contains(&value) {
-                Ok(Instances::Fixed(value as u32))
-            } else {
-                Err(E::custom("instances must be 1..=32, max, or -1"))
-            }
-        }
-        fn visit_str<E: de::Error>(self, value: &str) -> Result<Instances, E> {
-            match value {
-                "max" => Ok(Instances::Max),
-                "-1" => Ok(Instances::MaxMinusOne),
-                other => {
-                    let parsed: u32 = other.parse().map_err(|_| E::custom("bad instance count"))?;
-                    self.visit_u64(u64::from(parsed))
-                }
-            }
+impl Instances {
+    fn from_number(value: i64) -> Result<Self, &'static str> {
+        match value {
+            -1 => Ok(Self::MaxMinusOne),
+            1..=32 => Ok(Self::Fixed(value as u32)),
+            _ => Err("instances must be 1..=32, max, or -1"),
         }
     }
-    deserializer.deserialize_any(V)
+
+    fn from_text(value: &str) -> Result<Self, &'static str> {
+        match value {
+            "max" => Ok(Self::Max),
+            "-1" => Ok(Self::MaxMinusOne),
+            other => Self::from_number(other.parse::<u32>().map_err(|_| "bad instance count")?.into()),
+        }
+    }
+
+    // The action body was decoded by the HTTP layer. Only inspect a scalar here.
+    pub(crate) fn from_action(value: &serde_json::Value) -> Result<Self, &'static str> {
+        if let Some(text) = value.as_str() {
+            return Self::from_text(text);
+        }
+        Self::from_number(value.as_i64().ok_or("expected an instance count, max, or -1")?)
+    }
+}
+
+impl<'de> Deserialize<'de> for Instances {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Instances, D::Error> {
+        struct V;
+        impl Visitor<'_> for V {
+            type Value = Instances;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+                formatter.write_str(r#"an instance count, "max", or "-1""#)
+            }
+
+            fn visit_u64<E: de::Error>(self, value: u64) -> Result<Instances, E> {
+                let count = i64::try_from(value).map_err(|_| E::custom("instances must be 1..=32"))?;
+                Instances::from_number(count).map_err(E::custom)
+            }
+
+            fn visit_i64<E: de::Error>(self, value: i64) -> Result<Instances, E> {
+                Instances::from_number(value).map_err(E::custom)
+            }
+
+            fn visit_str<E: de::Error>(self, value: &str) -> Result<Instances, E> {
+                Instances::from_text(value).map_err(E::custom)
+            }
+        }
+        deserializer.deserialize_any(V)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scale_actions_and_saved_specs_accept_the_same_counts() {
+        use serde_json::json;
+        for (value, expected) in [
+            (json!(1), Instances::Fixed(1)),
+            (json!("32"), Instances::Fixed(32)),
+            (json!(-1), Instances::MaxMinusOne),
+            (json!("-1"), Instances::MaxMinusOne),
+            (json!("max"), Instances::Max),
+        ] {
+            assert_eq!(Instances::from_action(&value).unwrap(), expected);
+            assert_eq!(serde_json::from_value::<Instances>(value).unwrap(), expected);
+        }
+        for value in [
+            json!(0), json!(33), json!(-2), json!(u64::MAX), json!(1.0), json!("1.0"),
+            json!("33"), json!("MAX"), json!(true), json!([1]), json!({"n": 1}), json!(null),
+        ] {
+            assert!(Instances::from_action(&value).is_err(), "{value}");
+            assert!(serde_json::from_value::<Instances>(value).is_err());
+        }
+    }
 
     #[test]
     fn memory_units() {
