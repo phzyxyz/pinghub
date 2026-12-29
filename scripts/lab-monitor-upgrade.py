@@ -22,10 +22,14 @@ def stop_gracefully(process):
         # The child owns a private console. Never send a console event to
         # the runner's console or to any process outside the fixture.
         subprocess.run([sys.executable, "-c", """
-import ctypes, sys, time
+import ctypes, os, sys, time
 k = ctypes.WinDLL("kernel32", use_last_error=True)
 k.FreeConsole()
 if not k.AttachConsole(int(sys.argv[1])): raise ctypes.WinError(ctypes.get_last_error())
+members = (ctypes.c_uint32 * 3)()
+count = k.GetConsoleProcessList(members, len(members))
+if count != 2 or set(members[:count]) != {os.getpid(), int(sys.argv[1])}:
+    raise RuntimeError("Refusing to signal a shared or missing test console")
 if not k.SetConsoleCtrlHandler(None, True): raise ctypes.WinError(ctypes.get_last_error())
 if not k.GenerateConsoleCtrlEvent(0, 0): raise ctypes.WinError(ctypes.get_last_error())
 time.sleep(0.1)
@@ -48,6 +52,13 @@ def main():
     candidate = str(Path(os.environ["PINGHUB_BIN"]).resolve(strict=True))
     previous = str(Path(os.environ["PINGHUB_PREVIOUS_BIN"]).resolve(strict=True))
     test = PluginTest("test_operations_packages")
+    if os.name == "nt":
+        # OpenSSH can pass down the inheritable ignore-Ctrl+C flag even
+        # with CREATE_NEW_CONSOLE. Reset it in this fixture before launch.
+        import ctypes
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        if not kernel.SetConsoleCtrlHandler(None, False):
+            raise ctypes.WinError(ctypes.get_last_error())
     initial = subprocess.Popen
 
     def launch(args, **kwargs):
