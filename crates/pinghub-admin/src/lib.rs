@@ -1484,6 +1484,14 @@ mod tests {
     #[tokio::test]
     async fn only_successful_handoff_retires_the_monitor_writer() {
         let (root, mut admin) = admin_fixture();
+        // The default fixture includes HTTPS, which must refuse handoff
+        // before the fake child can exercise failure and success.
+        let mut plain = Config::default();
+        plain.entry_points.retain(|_, entry| entry.http.tls.is_none());
+        for entry in plain.entry_points.values_mut() {
+            entry.http.redirections = None;
+        }
+        admin.snapshot.store(Arc::new(pinghub_config::compile(&plain, 1)));
         admin.handoff = Some(Arc::new(|| Err("cannot bind".into())));
         let mut state = Arc::new(admin);
         assert_eq!(handoff_process(state.clone()).await.status(), StatusCode::INTERNAL_SERVER_ERROR);
