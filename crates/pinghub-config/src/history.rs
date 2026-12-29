@@ -75,6 +75,7 @@ impl HistoryStore {
         let item = HistoryItem { id, saved_at_unix, audit };
         let history_file = self.history_dir().join(format!("{id:06}.json"));
         ensure_parent(&history_file)?;
+        pinghub_private::state_directory(&self.history_dir())?;
         ensure_parent(&self.config_path())?;
         #[derive(Serialize)]
         struct Saved<'a> {
@@ -94,8 +95,10 @@ impl HistoryStore {
 
     pub fn list(&self) -> std::io::Result<Vec<HistoryItem>> {
         let dir = self.history_dir();
-        if !dir.exists() {
-            return Ok(Vec::new());
+        match pinghub_private::state_directory(&dir) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(e),
         }
         let mut items = Vec::new();
         for entry in fs::read_dir(dir)? {
@@ -106,7 +109,9 @@ impl HistoryStore {
                 continue;
             };
             let Ok(id) = stem.parse::<u64>() else { continue };
-            let Some(text) = pinghub_private::read_private(&entry.path())? else { continue };
+            let file = format!("{id:06}.json");
+            if name != file { continue; }
+            let Some(text) = pinghub_private::read_private(&self.history_dir().join(file))? else { continue };
             let mut item = serde_json::from_str::<HistoryItem>(&text)
                 .unwrap_or(HistoryItem { id, saved_at_unix: 0, audit: None });
             item.id = id;
@@ -117,7 +122,13 @@ impl HistoryStore {
     }
 
     pub fn load_yaml(&self, id: u64) -> std::io::Result<Option<String>> {
-        let path = self.history_dir().join(format!("{id:06}.json"));
+        let dir = self.history_dir();
+        match pinghub_private::state_directory(&dir) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        }
+        let path = dir.join(format!("{id:06}.json"));
         let Some(text) = pinghub_private::read_private(&path)? else {
             return Ok(None);
         };
@@ -141,7 +152,8 @@ impl HistoryStore {
 
     fn next_id(&self) -> std::io::Result<u64> {
         let items = self.list()?;
-        Ok(items.last().map(|item| item.id + 1).unwrap_or(1))
+        items.last().map_or(Ok(1), |item| item.id.checked_add(1)
+            .ok_or_else(|| std::io::Error::other("History ID space exhausted.")))
     }
 
     fn prune(&self) -> std::io::Result<()> {
@@ -210,6 +222,18 @@ mod tests {
             assert_eq!(fs::metadata(&other).unwrap().permissions().mode() & 0o777, 0o644);
             fs::remove_file(&snapshot).unwrap();
         }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn history_ignores_aliases_and_rejects_id_overflow() {
+        let dir = test_dir();
+        let store = HistoryStore::new(&dir);
+        fs::create_dir(store.history_dir()).unwrap();
+        fs::write(store.history_dir().join("+1.json"), "{}").unwrap();
+        assert!(store.list().unwrap().is_empty());
+        fs::write(store.history_dir().join(format!("{}.json", u64::MAX)), "{}").unwrap();
+        assert!(store.next_id().is_err());
         fs::remove_dir_all(dir).unwrap();
     }
 

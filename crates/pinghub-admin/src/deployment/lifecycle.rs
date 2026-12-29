@@ -63,7 +63,7 @@ pub(super) async fn action(
     }
     let response = (StatusCode::ACCEPTED, Json(record.view(false))).into_response();
     let admin = state.clone();
-    tokio::spawn(async move {
+    state.spawn_transaction(async move {
         let result = perform(&admin, &root, &name, &mut record, &current, &action).await;
         let _gate = admin.deployment.lock().await;
         match result {

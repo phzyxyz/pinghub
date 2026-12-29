@@ -52,6 +52,7 @@ pub fn sync(
     shutdown: &watch::Receiver<bool>,
     connections: &Connections,
     share: Arc<crate::ListenerShare>,
+    lifetime: &watch::Sender<()>,
 ) {
     let wanted: Vec<(String, SocketAddr)> = snapshot
         .load()
@@ -80,7 +81,9 @@ pub fn sync(
         let resolver = resolver.clone();
         let shutdown = shutdown.clone();
         let admission = connections.listener(listen);
+        let live = lifetime.subscribe();
         let task = tokio::spawn(async move {
+            let _live = live;
             let Ok(endpoint) =
                 share.activate_udp(listen, |socket| bind_quic(listen, resolver, QUIC_STREAMS, socket))
             else { return };
@@ -164,7 +167,8 @@ async fn serve_endpoint(
         }
     }
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
-    while open.load(Ordering::Acquire) > 0 && tokio::time::Instant::now() < deadline {
+    // Pending admissions also own a reference and may still claim a slot.
+    while Arc::strong_count(&open) > 1 && tokio::time::Instant::now() < deadline {
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
     endpoint.close(0u32.into(), b"closing");

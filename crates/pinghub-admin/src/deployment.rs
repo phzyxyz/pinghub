@@ -293,7 +293,8 @@ impl Record {
     fn persist(&self, root: &Path) -> Result<(), String> {
         let text =
             serde_json::to_vec(self).map_err(|_| "Could not encode the deployment record.")?;
-        write_atomic(&root.join(&self.name).join("deployment.json"), &text)
+        let directory = plan_directory(root, &self.name, false)?;
+        write_atomic(&directory.join("deployment.json"), &text)
             .map_err(|_| "Could not save the deployment record.".into())
     }
 
@@ -456,14 +457,39 @@ fn slug(name: &str) -> bool {
             .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
 }
 
-fn read_record(root: &Path, name: &str) -> Result<Record, String> {
+// Only accept an existing real child of the daemon's deployment directory.
+// On create, validate the parent before creating anything beneath it.
+fn child_directory(root: &Path, child: &str, create: bool) -> Result<PathBuf, String> {
+    let dir = root.join(child);
+    for path in [root, dir.as_path()] {
+        if create {
+            let mut builder = std::fs::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o700);
+            }
+            builder.recursive(true).create(path).map_err(|_| "Cannot create deployment directory.")?;
+        }
+        pinghub_private::state_directory(path).map_err(|_| "Invalid deployment directory.")?;
+    }
+    Ok(dir)
+}
+
+fn plan_directory(root: &Path, name: &str, create: bool) -> Result<PathBuf, String> {
     if !slug(name) {
         return Err("Unknown deployment.".into());
     }
-    let data = std::fs::read(root.join(name).join("deployment.json"))
-        .map_err(|_| "Unknown deployment.")?;
+    child_directory(root, name, create)
+}
+
+fn read_record(root: &Path, name: &str) -> Result<Record, String> {
+    let dir = plan_directory(root, name, false)?;
+    let data = pinghub_private::read_private(&dir.join("deployment.json"))
+        .map_err(|_| "Cannot read the deployment record.")?
+        .ok_or("Unknown deployment.")?;
     let record: Record =
-        serde_json::from_slice(&data).map_err(|_| "Could not read the deployment record.")?;
+        serde_json::from_str(&data).map_err(|_| "Could not read the deployment record.")?;
     if record.name != name {
         return Err("The deployment name does not match its directory.".into());
     }
@@ -515,6 +541,9 @@ pub(super) async fn recovery_counts(state: &Admin) -> Option<(usize, usize)> {
 fn inventory(root: &Path) -> (Vec<Record>, usize) {
     let mut records = Vec::new();
     let mut unreadable = 0;
+    if let Err(e) = pinghub_private::state_directory(root) {
+        return (records, usize::from(e.kind() != std::io::ErrorKind::NotFound));
+    }
     for entry in std::fs::read_dir(root).into_iter().flatten().flatten() {
         let name = entry.file_name();
         let Some(name) = name.to_str().filter(|name| slug(name)) else {
@@ -624,16 +653,14 @@ async fn archive(
             "Only inactive plans without a deployment can be archived.",
         );
     }
-    let archive = base.join(".archive");
-    if std::fs::create_dir_all(&archive)
-        .and_then(|_| {
-            std::fs::rename(
-                base.join(&name),
-                archive.join(format!("{name}-{}", fresh_token()?)),
-            )
-        })
-        .is_err()
-    {
+    let move_plan = || -> Result<(), String> {
+        let source = plan_directory(&base, &record.name, false)?;
+        let archive = child_directory(&base, ".archive", true)?;
+        let suffix = fresh_token().map_err(|_| "Cannot create archive identifier.")?;
+        let target = archive.join(format!("{}-{suffix}", record.name));
+        std::fs::rename(source, target).map_err(|_| "Cannot archive deployment.".into())
+    };
+    if move_plan().is_err() {
         return problem(
             StatusCode::INTERNAL_SERVER_ERROR,
             "Could not archive the plan.",
@@ -992,7 +1019,7 @@ async fn save(State(state): State<Arc<Admin>>, Json(draft): Json<Draft>) -> Resp
             );
         }
     }
-    if std::fs::create_dir_all(root.join(&record.name)).is_err() {
+    if plan_directory(&root, &record.name, true).is_err() {
         return problem(
             StatusCode::INTERNAL_SERVER_ERROR,
             "Could not open deployment history.",
@@ -1094,7 +1121,7 @@ fn enqueue(
     }
     let response = (StatusCode::ACCEPTED, Json(record.view(false))).into_response();
     let state = state.clone();
-    tokio::spawn(async move {
+    state.clone().spawn_transaction(async move {
         if recovering {
             recover(&state, &root, &mut record, "Recovery requested").await;
         } else if let Err(error) = execute(&state, &root, &mut record, rollback).await {
@@ -1575,6 +1602,7 @@ async fn make_revision(
 }
 
 fn ensure_credentials(path: &Path, recipe: Recipe, spec: &Spec) -> Result<(), String> {
+    pinghub_private::state_directory(path).map_err(|_| "Invalid credentials directory.")?;
     let file = path.join("credentials.env");
     let mut text = pinghub_private::read_private(&file)
         .map_err(|_| "Cannot read existing deployment credentials. Check the file and its permissions.")?
@@ -1896,7 +1924,7 @@ async fn stop_revision(root: &Path, name: &str, revision: &Revision) -> Result<(
         return Err("The host engine changed before recovery.".into());
     }
     let slot = revision.slot.as_deref();
-    let work = root.join(name);
+    let work = plan_directory(root, name, false)?;
     let compose = work.join(compose_file(slot));
     if !compose.exists() {
         return Ok(());
@@ -2063,6 +2091,31 @@ mod tests {
             assert_eq!(app["image"], image);
             assert!(app.get("ports").is_none());
         }
+    }
+
+    #[test]
+    fn deployment_directories_stay_under_the_controlled_root() {
+        let dir = std::env::temp_dir().join(fresh_token().unwrap());
+        let root = dir.join("deployments");
+        for name in ["", "../other", "a/b", "a\\b", ".archive", "x:stream"] {
+            assert!(plan_directory(&root, name, true).is_err());
+        }
+        let direct = plan_directory(&root, "web-1", true).unwrap();
+        assert_eq!(direct, root.join("web-1"));
+        #[cfg(unix)]
+        {
+            let outside = dir.join("outside");
+            std::fs::create_dir(&outside).unwrap();
+            for name in [".archive", "linked"] {
+                std::os::unix::fs::symlink(&outside, root.join(name)).unwrap();
+                assert!(child_directory(&root, name, true).is_err());
+            }
+            let link = dir.join("redirect");
+            std::os::unix::fs::symlink(&outside, &link).unwrap();
+            assert!(plan_directory(&link, "web", true).is_err());
+            assert!(!outside.join("web").exists());
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

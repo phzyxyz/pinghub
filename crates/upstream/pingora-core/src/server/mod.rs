@@ -398,6 +398,7 @@ impl Server {
         dependency_watches: Vec<ServiceReadyWatch>,
         blocking_opts: BlockingPoolOpts,
         runtime_opts: RuntimeOpts,
+        completed: std::sync::mpsc::Sender<()>,
     ) -> Runtime
 // NOTE: we need to keep the runtime outside async since
         // otherwise the runtime will be dropped.
@@ -441,6 +442,7 @@ impl Server {
                 )
                 .await;
             info!("service '{}' exited.", service_name);
+            let _ = completed.send(());
         });
         service_runtime
     }
@@ -639,7 +641,19 @@ impl Server {
     /// never return.
     /// Instead it will either start the daemon process and exit, or panic
     /// if daemonization fails.
-    pub fn run(mut self, run_args: RunArgs) {
+    pub fn run(self, run_args: RunArgs) {
+        self.run_inner(run_args, false);
+    }
+
+    /// Like run_forever, but treat the grace period as a maximum. Only opt in
+    /// if *every* service waits for its own connections and background work.
+    /// Returning from a listener loop alone is not sufficient.
+    pub fn run_forever_with_service_drain(self) -> ! {
+        self.run_inner(RunArgs::default(), true);
+        std::process::exit(0)
+    }
+
+    fn run_inner(mut self, run_args: RunArgs, drain_services: bool) {
         info!("Server starting");
 
         let conf = self.configuration.as_ref();
@@ -686,6 +700,9 @@ impl Server {
         #[cfg(feature = "sentry")]
         self.bootstrap.lock().start_sentry();
 
+        // One completion per service, never per connection. Keep the sender
+        // until shutdown so a panicked service cannot signal early success.
+        let (completed, completions) = std::sync::mpsc::channel();
         // Holds tuples of runtimes and their service name.
         let mut runtimes: Vec<(Runtime, String)> = Vec::new();
 
@@ -771,6 +788,7 @@ impl Server {
                 dependency_watches,
                 blocking_opts.clone(),
                 service_runtime_opts,
+                completed.clone(),
             );
             runtimes.push((runtime, name));
         }
@@ -808,7 +826,19 @@ impl Server {
                 .grace_period_seconds
                 .unwrap_or(EXIT_TIMEOUT);
             info!("Graceful shutdown: grace period {}s starts", exit_timeout);
-            thread::sleep(Duration::from_secs(exit_timeout));
+            let grace = Duration::from_secs(exit_timeout);
+            if drain_services {
+                let start = Instant::now();
+                for _ in 0..runtimes.len() {
+                    let left = grace.saturating_sub(start.elapsed());
+                    if completions.recv_timeout(left).is_err() {
+                        warn!("Service drain deadline reached");
+                        break;
+                    }
+                }
+            } else {
+                thread::sleep(grace);
+            }
             info!("Graceful shutdown: grace period ends");
         }
 

@@ -42,29 +42,47 @@ pub fn write_atomic(path: &Path, data: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
+/// Check each daemon-managed directory below the trusted operator root.
+/// Reject redirects including Windows junctions before accessing children.
+pub fn state_directory(path: &Path) -> io::Result<()> {
+    let meta = path.symlink_metadata()?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if meta.file_attributes() & 0x400 != 0 {
+            return Err(io::Error::other("State directory cannot be a reparse point."));
+        }
+    }
+    if !meta.is_dir() {
+        return Err(io::Error::other("Expected a regular state directory."));
+    }
+    Ok(())
+}
+
 /// Read a daemon-owned catalog. Only a genuinely absent file is new.
 /// Tighten old Unix permissions through the open descriptor before use.
 pub fn read_private(path: &Path) -> io::Result<Option<String>> {
-    let mut options = OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        options.custom_flags(0x0020_0000); // FILE_FLAG_OPEN_REPARSE_POINT
-    }
-    let mut file = match options.open(path) {
-        Ok(file) => file,
+    let (mut file, meta) = match open_regular(path, usize::MAX) {
+        Ok(pair) => pair,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e),
     };
-    let meta = file.metadata()?;
-    if !meta.is_file() {
-        return Err(io::Error::other("Expected a regular private file."));
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{
+            GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+        };
+        // SAFETY: the file stays open and the output struct contains only
+        // integer fields. Inspect this handle, never reopen by pathname.
+        let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+        if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if info.nNumberOfLinks != 1 {
+            return Err(io::Error::other("Private files must not have hard links."));
+        }
+        let _ = meta;
     }
     #[cfg(unix)]
     {
@@ -146,6 +164,21 @@ mod tests {
         fs::remove_file(dir.join("other")).unwrap();
         assert_eq!(read_private(&path).unwrap().as_deref(), Some("original"));
         assert_eq!(mode(), 0o600);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn refuse_even_regular_files_with_a_second_name() {
+        let dir = std::env::temp_dir().join(random_hex::<16>().unwrap());
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("catalog");
+        write_atomic(&path, b"saved").unwrap();
+        let alias = dir.join("alias");
+        fs::hard_link(&path, &alias).unwrap();
+        assert!(read_private(&alias).is_err());
+        assert!(state_directory(&alias).is_err());
+        fs::remove_file(alias).unwrap();
+        assert_eq!(read_private(&path).unwrap().as_deref(), Some("saved"));
         fs::remove_dir_all(dir).unwrap();
     }
 

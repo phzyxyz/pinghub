@@ -1289,8 +1289,10 @@ fn now_unix() -> u64 {
 }
 
 fn hook_branch(body: &[u8]) -> Result<Option<String>, String> {
-    if body.iter().all(|byte| byte.is_ascii_whitespace()) {
-        return Ok(None);
+    match body.iter().find(|byte| !byte.is_ascii_whitespace()) {
+        None => return Ok(None),
+        Some(b'{') => {}
+        _ => return Err("webhook body must be a json object".into()),
     }
     #[derive(Deserialize)]
     struct HookBody {
@@ -1313,6 +1315,14 @@ fn hook_branch(body: &[u8]) -> Result<Option<String>, String> {
         return Err("branch is not allowed".into());
     }
     Ok(Some(branch))
+}
+
+#[test]
+fn signed_webhook_input_is_an_object_or_empty() {
+    assert_eq!(hook_branch(b" ").unwrap(), None);
+    assert_eq!(hook_branch(br#" {"ref":"refs/heads/main","other":1}"#).unwrap().as_deref(), Some("main"));
+    assert!(hook_branch(br#"["main",""]"#).is_err());
+    assert!(hook_branch(br#"{"branch":"main","branch":"other"}"#).is_err());
 }
 
 fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; 32] {

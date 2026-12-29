@@ -908,7 +908,7 @@ async fn start(State(state): State<Arc<Admin>>, IdPath(id): IdPath<String>) -> R
     }
     let response = (StatusCode::ACCEPTED, Json(job.view(true))).into_response();
     let state = state.clone();
-    tokio::spawn(async move {
+    state.clone().spawn_transaction(async move {
         if let Err(error) = perform(&state, &mut job).await {
             tracing::warn!(job = %job.id, %error, "migration stopped");
             let _gate = state.migration.lock().await;
@@ -971,7 +971,7 @@ async fn rollback(State(state): State<Arc<Admin>>, IdPath(id): IdPath<String>) -
     }
     let response = (StatusCode::ACCEPTED, Json(job.view(true))).into_response();
     let state = state.clone();
-    tokio::spawn(async move { finish_recovery(&state, &mut job).await });
+    state.clone().spawn_transaction(async move { finish_recovery(&state, &mut job).await });
     response
 }
 

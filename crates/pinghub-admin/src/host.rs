@@ -313,7 +313,7 @@ fn require_runtime(runtime: pinghub_host::StackRuntime) -> Result<(),String> {
 
 async fn change_stack(state: Arc<Admin>, name: String, rollback: bool) -> Response {
     // Finish the transaction even when the browser disconnects.
-    let task = tokio::spawn(async move {
+    let task = state.clone().spawn_transaction(async move {
         let _gate = state.deployment.lock().await;
         if let Some(saved) = state.host.list_stacks().into_iter().find(|s| s.name == name) {
             if let Err(e) = require_runtime(saved.stack.runtime) { return fail(e); }

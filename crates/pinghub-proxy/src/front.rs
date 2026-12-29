@@ -148,6 +148,7 @@ async fn serve_http_capped(
         publish,
     });
     let mut running: HashMap<String, Running> = HashMap::new();
+    let quic_lifetime = watch::Sender::new(());
     let mut quic: HashMap<String, crate::http3::QuicListener> = HashMap::new();
     loop {
         if *shutdown.borrow() {
@@ -159,7 +160,7 @@ async fn serve_http_capped(
             &mut running, &snapshot, &proxy, &acceptor, &resolver, &shutdown,
             &book, &share, &open, limit, &connections,
         );
-        crate::http3::sync(&mut quic, &snapshot, &proxy, &resolver, &shutdown, &connections, share.clone());
+        crate::http3::sync(&mut quic, &snapshot, &proxy, &resolver, &shutdown, &connections, share.clone(), &quic_lifetime);
         tokio::select! {
             changed = shutdown.changed() => {
                 if changed.is_err() || *shutdown.borrow() {
@@ -177,15 +178,16 @@ async fn serve_http_capped(
     for (_, listener) in running {
         let _ = listener.stop.send(true);
     }
-    let mut quic_tasks = Vec::new();
     for (_, listener) in quic {
         let _ = listener.stop.send(true);
-        quic_tasks.push(listener.task);
     }
     let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
     while tokio::time::Instant::now() < deadline {
-        let tcp_idle = open.load(Ordering::Acquire) == 0;
-        let quic_idle = quic_tasks.iter().all(|task| task.is_finished());
+        // Listeners hold an Arc across accept and admission, even after
+        // removal by Apply. No new connection can appear after the last
+        // listener and its CountHolds have dropped their references.
+        let tcp_idle = Arc::strong_count(&open) == 1;
+        let quic_idle = quic_lifetime.receiver_count() == 0;
         if tcp_idle && quic_idle {
             break;
         }

@@ -77,10 +77,7 @@ impl TlsSettings {
 
             let Ok(Some((certs, key))) = load_certs_and_key_files(&self.cert_path, &self.key_path)
             else {
-                panic!(
-                    "Failed to load provided certificates \"{}\" or key \"{}\".",
-                    self.cert_path, self.key_path
-                )
+                panic!("Failed to load the configured certificate chain or private key.")
             };
 
             builder

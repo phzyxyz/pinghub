@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::AtomicU32;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -104,7 +104,8 @@ pub async fn serve_tunnels_shared(
         let _ = tunnel.stop.send(true);
     }
     let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-    while open.load(Ordering::Acquire) > 0 && tokio::time::Instant::now() < deadline {
+    // Include acceptors still between accept() and claiming their slot.
+    while Arc::strong_count(&open) > 1 && tokio::time::Instant::now() < deadline {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }

@@ -445,3 +445,5 @@ The Docker build uses the same collector. For prebuilt images, follow the
 [Docker release guide](docker-release.md). The image packager pairs the saved
 image with the exact Debian sources in one archive. Use
 `python3 scripts/lab-image-licenses.py` to exercise source matching offline.
+
+See the [restart and security review](phase-1-maintenance.md) for supervised upgrades with active monitors and the webhook payload limit.

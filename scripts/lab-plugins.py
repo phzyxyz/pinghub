@@ -114,12 +114,16 @@ class PluginTest(unittest.TestCase):
         trial = self.call(dict(approve, builtin=identity,action="try"))
         self.assertEqual(self.call(None)["plugins"],[])
         self.assertTrue(trial["latest"]["collectedAt"])
+        self.call({}, 409, "upgrade")
         activate = dict(approve, action="activate",ticket=trial["ticket"])
         self.call(dict(activate,ticket="bad"),400)
         self.call(dict(activate,grants=[]),400)
         self.assertTrue(self.call(activate)["enabled"])
         self.call(activate,400)
         self.assertTrue(self.call(None,path="plugins/tools/doctor")["handoffBlocked"])
+        refusal = self.call({}, 409, "upgrade")
+        self.assertIn("supervised restart", str(refusal))
+        self.assertEqual(self.f.proxied(), (200,b"ok"))
         self.call(dict(approve,generation=1,action="disable"))
         for rule in ({"disableBuiltins":True},{"revokedDigests":[item["digest"]]},
                      {"revokedPublishers":[item["publisher"]]}):

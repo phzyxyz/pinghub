@@ -8,11 +8,11 @@
     "a554e713d03b7fc909fc6ca7a67a8c2b637028c7": "Trace arbitrary response bytes safely"
   },
   "base": "f86ffda5d3ae5c3baf5125682138b33b26c01b08",
-  "commit": "cb5217b2dc1bb11a7c0462f4c756f5108c6d933f",
+  "commit": "2040efb77d7153e345c53f37aa8bb22cccf3e0f3",
   "reference": "ebf4bd67ca1a0c70caed46c83cfccef9a13ec046",
   "reviewed": "34bda86c92b486ed09f8fc8b37719b7fdbcaff7d",
   "sha256": {
-    "pingora-core": "10612dc400e6d0f08d446315643cd6ca3ba5353e06728e78cf2a2ef1fceb9b72",
+    "pingora-core": "794f936a018a37a11668ce5828e9c8582471060db942c383d60d221511d43d5c",
     "pingora-http": "b50ea93b47b525183c6dc923a2a699fd1277ef2b634c13dfd8360f3b06b6cc51",
     "pingora-pool": "5de0cf01b47b59eab16cb9c51bdf235c1bef92efafc131329b4ceb9f74b80408",
     "pingora-proxy": "74494f69f89371c4737447b8f7e804125793196ce86613350c2bc00d12848227",

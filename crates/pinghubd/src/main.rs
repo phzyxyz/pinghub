@@ -276,13 +276,13 @@ fn boot() -> anyhow::Result<()> {
     println!("  hosting   http://{host_address}");
     if args.demo {
         println!("  demo      https://localhost:8443  ->  http://127.0.0.1:3000");
-        println!("  trust     pinghubctl trust --status --ca {:?}  (run on the client)", cert_dir.join("ca.pem"));
+        println!("  trust     pinghubctl trust --status --ca <path-to-public-ca.pem>  (run on the client)");
         println!("  For Docker or another device, open Certificates → Local HTTPS in the console.");
     }
     for line in &tunnel_lines {
         println!("{line}");
     }
-    server.run_forever();
+    server.run_forever_with_service_drain();
 }
 
 fn create_demo_directory(root: &std::path::Path) -> std::io::Result<bool> {
@@ -807,6 +807,7 @@ impl BackgroundService for Whoami {
             }
         };
         tracing::info!("demo whoami on 127.0.0.1:3000");
+        let clients = tokio::sync::watch::Sender::new(());
         loop {
             tokio::select! {
                 changed = shutdown.changed() => {
@@ -816,7 +817,9 @@ impl BackgroundService for Whoami {
                 }
                 accepted = listener.accept() => {
                     let Ok((mut socket, peer)) = accepted else { continue; };
+                    let client = clients.subscribe();
                     tokio::spawn(async move {
+                        let _client = client;
                         let mut buf = vec![0u8; 8192];
                         let n = socket.read(&mut buf).await.unwrap_or(0);
                         let request = String::from_utf8_lossy(&buf[..n]);
@@ -830,5 +833,6 @@ impl BackgroundService for Whoami {
                 }
             }
         }
+        clients.closed().await;
     }
 }

@@ -103,6 +103,8 @@ pub struct Admin {
     pub prepare_tls: Option<Arc<dyn Fn(&pinghub_config::CompiledSnapshot) + Send + Sync>>,
     pub stage_listeners: Option<StageListeners>,
     pub listeners_ready: Option<ListenersReady>,
+    // A receiver keeps shutdown open for a transaction whose caller left.
+    transactions: tokio::sync::watch::Sender<()>,
     write: ConfigWrites,
     migration: tokio::sync::Mutex<()>,
     deployment: tokio::sync::Mutex<()>,
@@ -122,6 +124,18 @@ pub struct Admin {
 }
 
 impl Admin {
+    fn spawn_transaction<F>(&self, work: F) -> tokio::task::JoinHandle<F::Output>
+    where
+        F: std::future::Future + Send + 'static,
+        F::Output: Send + 'static,
+    {
+        let ticket = self.transactions.subscribe();
+        tokio::spawn(async move {
+            let _ticket = ticket;
+            work.await
+        })
+    }
+
     pub fn new(
         snapshot: Arc<ArcSwap<pinghub_config::CompiledSnapshot>>,
         history: Arc<HistoryStore>,
@@ -161,6 +175,7 @@ impl Admin {
             prepare_tls: None,
             stage_listeners: None,
             listeners_ready: None,
+            transactions: tokio::sync::watch::Sender::new(()),
             write: ConfigWrites::default(),
             migration: tokio::sync::Mutex::new(()),
             deployment: tokio::sync::Mutex::new(()),
@@ -262,6 +277,7 @@ pub async fn serve(state: Arc<Admin>, socket: std::net::TcpListener, shutdown: i
         .with_graceful_shutdown(async move {
             shutdown.await;
             monitor.abort();
+            let _ = monitor.await;
             if let Some((stop, worker)) = docker_worker {
                 let _ = stop.send(true);
                 let _ = worker.await;
@@ -271,6 +287,9 @@ pub async fn serve(state: Arc<Admin>, socket: std::net::TcpListener, shutdown: i
     {
         tracing::error!(%error, "admin server stopped");
     }
+    // Axum has stopped admission and joined all request handlers. Detached
+    // transactions (including nested work) share the server's drain deadline.
+    state.transactions.closed().await;
 }
 
 fn router(state: Arc<Admin>) -> Router {
@@ -715,9 +734,17 @@ struct TracesBody {
 }
 
 async fn upgrade_process(State(state): State<Arc<Admin>>) -> Response {
+    // A dropped HTTP client must not release the write gates while a
+    // blocking child spawn still owns the handoff.
+    state.clone().spawn_transaction(handoff_process(state)).await.unwrap_or_else(|_| {
+        (StatusCode::INTERNAL_SERVER_ERROR, Json(msg("Listener handoff interrupted."))).into_response()
+    })
+}
+
+async fn handoff_process(state: Arc<Admin>) -> Response {
     let _plugins = state.plugins.change.lock().await;
     if state.plugins.busy() {
-        return (StatusCode::CONFLICT, Json(msg("Disable plugin collection before listener handoff."))).into_response();
+        return (StatusCode::CONFLICT, Json(msg("Monitor state prevents listener handoff. Use a supervised restart to preserve collection and history."))).into_response();
     }
     let _jobs = state.deployment.lock().await;
     let _write = state.write.lock().await;
@@ -733,7 +760,10 @@ async fn upgrade_process(State(state): State<Arc<Admin>>) -> Response {
     };
     let joined = tokio::task::spawn_blocking(move || handoff()).await;
     match joined {
-        Ok(Ok(detail)) => Json(msg(detail)).into_response(),
+        Ok(Ok(detail)) => {
+            state.plugins.retire();
+            Json(msg(detail)).into_response()
+        }
         Ok(Err(error)) => (StatusCode::INTERNAL_SERVER_ERROR, Json(msg(error))).into_response(),
         Err(error) => (StatusCode::INTERNAL_SERVER_ERROR, Json(msg(error.to_string()))).into_response(),
     }
@@ -859,7 +889,7 @@ async fn renew_certificate(State(state): State<Arc<Admin>>, Path(name): Path<Str
     let certs = state.certs.clone();
     let challenges = state.challenges.clone();
     let publish = state.publish.clone();
-    tokio::spawn(async move {
+    state.spawn_transaction(async move {
         reconcile(&snapshot, &certs, &challenges, false).await;
         publish();
     });
@@ -1033,7 +1063,9 @@ async fn commit_locked(state: &Arc<Admin>, config: Config) -> Response {
     };
     let publication = state.write.publication.clone().lock_owned().await;
     let state = state.clone();
+    let ticket = state.transactions.subscribe();
     tokio::task::spawn_blocking(move || {
+        let _ticket = ticket;
         let _publication = publication;
         let saved = state.history.record_with_audit(&yaml, audit);
         if let Err(error) = saved {
@@ -1057,7 +1089,7 @@ async fn commit_locked(state: &Arc<Admin>, config: Config) -> Response {
         let certs = state.certs.clone();
         let challenges = state.challenges.clone();
         let publish = state.publish.clone();
-        tokio::spawn(async move {
+        state.spawn_transaction(async move {
             reconcile(&snapshot, &certs, &challenges, false).await;
             publish();
         });
@@ -1427,6 +1459,40 @@ mod tests {
             Host::open(root.join("host"), "127.0.0.1:9").unwrap(),
         ).unwrap();
         (root, admin)
+    }
+
+    #[tokio::test]
+    async fn shutdown_waits_for_a_disconnected_transaction_and_its_child() {
+        let (root, admin) = admin_fixture();
+        let state = Arc::new(admin);
+        let (finish, wait) = tokio::sync::oneshot::channel();
+        let (entered, child) = tokio::sync::oneshot::channel();
+        let inner = state.clone();
+        drop(state.spawn_transaction(async move {
+            drop(inner.spawn_transaction(async move {
+                entered.send(()).unwrap();
+                let _ = wait.await;
+            }));
+        }));
+        child.await.unwrap();
+        assert!(state.transactions.receiver_count() > 0);
+        finish.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), state.transactions.closed()).await.unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn only_successful_handoff_retires_the_monitor_writer() {
+        let (root, mut admin) = admin_fixture();
+        admin.handoff = Some(Arc::new(|| Err("cannot bind".into())));
+        let mut state = Arc::new(admin);
+        assert_eq!(handoff_process(state.clone()).await.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(!state.plugins.busy());
+        Arc::get_mut(&mut state).unwrap().handoff = Some(Arc::new(|| Ok("ready".into())));
+        assert_eq!(handoff_process(state.clone()).await.status(), StatusCode::OK);
+        assert!(state.plugins.busy());
+        assert_eq!(handoff_process(state).await.status(), StatusCode::CONFLICT);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[tokio::test]

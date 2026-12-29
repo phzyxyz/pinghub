@@ -48,6 +48,9 @@ def block_record_write(path):
 
 class Origin(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
+        if self.path == "/drain":
+            self.server.arrived.set()
+            self.server.release.wait(10)
         if self.path == "/slow":
             self.server.arrived.set()
             self.server.release.wait(5)
@@ -922,6 +925,14 @@ raise SystemExit(1)
         self.assertEqual(f.proxied(), (200, b"ok"))
         self.assertEqual(f.request("config/apply", {"yaml": f.config(port)})[0], 200)
         wait_until(lambda: probe() == 204 and f.proxied(port) == (200, b"ok"))
+
+    def test_webhook_rejects_large_bodies_before_verification(self):
+        conn = http.client.HTTPConnection("127.0.0.1", self.fixture.admin, timeout=5)
+        try:
+            conn.request("POST", "/api/pipelines/lab/webhook", b" " * (2 * 1024 * 1024 + 1))
+            self.assertEqual(conn.getresponse().status, 413)
+        finally:
+            conn.close()
 
     def test_disabled_pipeline_and_bounded_inspector(self):
         fixture = self.fixture

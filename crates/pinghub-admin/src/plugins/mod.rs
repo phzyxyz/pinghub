@@ -180,6 +180,7 @@ pub(super) struct Manager {
     root: PathBuf,
     entries: RwLock<Entries>,
     pub(super) change: Mutex<()>,
+    retired: std::sync::atomic::AtomicBool,
     schedule: [Notify; 2],
     damaged: Vec<String>,
     pending: std::sync::Mutex<BTreeMap<String, Arc<Notify>>>,
@@ -328,6 +329,7 @@ impl Manager {
             root,
             entries: RwLock::new(entries),
             change: Mutex::new(()),
+            retired: Default::default(),
             schedule: [Notify::new(), Notify::new()],
             damaged,
             pending: Default::default(),
@@ -338,8 +340,19 @@ impl Manager {
             slots: Semaphore::new(2),
         }
     }
+    pub(super) fn retire(&self) {
+        self.retired.store(true, std::sync::atomic::Ordering::Release);
+    }
+    fn writable(&self) -> Result<()> {
+        if self.retired.load(std::sync::atomic::Ordering::Acquire) {
+            return Err("Listener handoff completed. Use the replacement console.".into());
+        }
+        Ok(())
+    }
     pub(super) fn busy(&self) -> bool {
-        self.failure.is_some()
+        self.writable().is_err()
+            || self.staged.try_lock().map(|s| s.is_some()).unwrap_or(true)
+            || self.failure.is_some()
             || !self.damaged.is_empty()
             || !self.pending.lock().unwrap().is_empty()
             || self
@@ -507,7 +520,7 @@ async fn detail(
 async fn change(State(s): State<Arc<Admin>>, Json(body): Json<Action>) -> Response {
     // A closed browser must not leave the catalog on disk ahead of memory.
     response(
-        tokio::spawn(async move { perform(&s, body).await })
+        s.clone().spawn_transaction(async move { perform(&s, body).await })
             .await
             .unwrap_or_else(|_| Err("Plugin operation interrupted".into())),
     )
@@ -542,6 +555,7 @@ async fn perform(s: &Arc<Admin>, mut b: Action) -> Result<Value> {
         .change
         .try_lock()
         .map_err(|_| "Another monitor change is committing")?;
+    m.writable()?;
     if let Some(e) = &m.failure {
         return Err(e.clone());
     }

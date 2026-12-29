@@ -90,6 +90,7 @@ impl Manager {
         })
     }
     pub(super) async fn unchanged(&self, b: &Action, old: &Option<Arc<Entry>>) -> Result<()> {
+        self.writable()?;
         let latest = self.lookup(&b.id).await.ok();
         if !match (old, latest) {
             (None, None) => true,

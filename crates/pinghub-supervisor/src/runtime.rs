@@ -423,7 +423,11 @@ impl Supervisor {
             return Err("scale one service".into());
         }
         let scaled = match instances {
-            Some(value) => Some(serde_json::from_value(value).map_err(|error| error.to_string())?),
+            Some(value) if value.is_number() || value.is_string() => Some(
+                serde_json::from_value::<crate::model::Instances>(value)
+                    .map_err(|error| error.to_string())?,
+            ),
+            Some(_) => return Err("expected an instance count, max, or -1".into()),
             None if action == "scale" => return Err("scale needs an instance count".into()),
             None => None,
         };

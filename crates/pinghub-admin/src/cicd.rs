@@ -22,7 +22,9 @@ pub fn routes(router: Router<Arc<Admin>>) -> Router<Arc<Admin>> {
         .route("/api/pipelines", get(list).post(create))
         .route("/api/pipelines/{name}", get(yaml).put(save).delete(remove))
         .route("/api/pipelines/{name}/run", post(run_pipeline))
-        .route("/api/pipelines/{name}/webhook", post(webhook))
+        // Unauthenticated bodies must not inherit the dashboard upload limit.
+        .route("/api/pipelines/{name}/webhook", post(webhook)
+            .layer(axum::extract::DefaultBodyLimit::max(2 * 1024 * 1024)))
         .route("/api/pipelines/{name}/badge.svg", get(badge))
         .route("/api/runs", get(runs))
         .route("/api/runs/{id}", get(run))
