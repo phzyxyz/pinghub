@@ -7,7 +7,9 @@ the current binary, configuration and private state together as a rollback point
 Stage and verify the replacement before stopping the running process. Keep
 collector credentials private and make the same policy, trust keys and feed paths
 available to the replacement. Never start two collectors against the same state.
-Use SIGTERM on Unix or console Ctrl+C on Windows. SIGINT on Unix and forced
+Use SIGTERM on Unix or console Ctrl+C on Windows. A Windows launcher can
+pass down a setting that ignores Ctrl+C, even in a new console. Verify that
+the supervisor actually delivers the signal. SIGINT on Unix and forced
 process termination on Windows do not exercise this path.
 
 The outgoing binary controls shutdown. A server still on 0.2.0 can take the
@@ -37,7 +39,7 @@ candidate is rescanned. No scanner exclusions are required.
 | 7 | Archive sources come from a validated deployment slug matched against the record. Reject linked plan directories, archive destinations and redirected records. The target suffix uses operating system randomness. |
 | 13, 12 | Demo guidance and TLS initialization errors no longer print the configured CA or key file paths. The interactive first-run setup code still belongs in protected operator output. |
 | 11 | Scaling accepts only a number or string. The Instances visitor admits 1 through 32, max and -1. No executable types are deserialized. |
-| 10 | Migration caps the effective config at 2 MiB. The Caddy adapter reads a JSON value and translates a checked subset. It cannot load Caddy modules or execute imported JSON. Keep unknown directives blocked. |
+| 10 | Migration limits inspected files and command output to 2 MiB. The JSON request including any pasted input has a 2 MiB plus 128 KiB limit. The Caddy adapter reads a JSON value and translates a checked subset. It cannot load Caddy modules or execute imported JSON. Keep unknown directives blocked. |
 | 9 | The unauthenticated webhook has a 2 MiB cap before buffering. HMAC verification precedes branch selection. Accept an empty body or JSON object with a validated branch or ref. Ignore other provider metadata. Larger deliveries need a smaller signed payload. |
 | 5, 4, 3 | The three unverified clients are inside cfg(test) in the vendored listener fixtures. They exercise disposable test certificates and are excluded from the daemon. Never transfer the bypass to runtime clients. |
 | 2 | RouteAccess generates 32 random bytes with Web Crypto for each machine token. The proxy checks the fixed token encoding, computes SHA-256 and compares every stored digest in constant time. A slow human password hash here would charge unauthenticated requests for its cost. Generate random tokens only. Keep password storage separate. |
