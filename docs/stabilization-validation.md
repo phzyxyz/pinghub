@@ -1,5 +1,7 @@
 # Pinghub release review follow-up
 
+> Historical test record. For a current installation, follow the [operational checks](operational-checks.md) and the [release instructions](releases.md).
+
 12 December 2026 · macOS arm64 and Ubuntu 26.04.1 x86-64
 
 **Decision.** Keep this build in local qualification. All publishing, merge and signing decisions remain open. OIDC, automatic self-update and database-specific routing remain deferred. The [stabilization plan](stabilization.md) starts at `cd5b5fb`. The final application is `25138d627dce6206854928763d363affe3852323`. The full campaign, including the hour-long runs, used `1df5a3c411e8c53f36a0469ea16ead9001ea38cd`. The only subsequent product change enables TCP_NODELAY on the hosting service. The other changes are test fixtures and evidence. The final builds used isolated snapshots whose 170 tracked file hashes matched the source checkout. No live server cutover was performed.

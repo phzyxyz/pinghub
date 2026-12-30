@@ -20,7 +20,9 @@
   "sourceURL": "https://github.com/phzyxyz/pinghub/tree/00f55d8f1359b238b5f8a4fe272fb621aa697b5f/plugins/system",
   "commit": "00f55d8f1359b238b5f8a4fe272fb621aa697b5f",
   "artifact": "builtin:52a9a18dbc287dc4a9153eaae429fd6f679e182adc17594cc2671171514b2931",
-  "testedHosts": [],
+  "testedHosts": [
+    "0.2.2"
+  ],
   "platforms": [
     "Linux",
     "macOS",

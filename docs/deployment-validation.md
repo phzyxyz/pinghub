@@ -1,5 +1,7 @@
 # Deployment workflow validation
 
+> Historical test record. For a current installation, follow the [operational checks](operational-checks.md) and the [release instructions](releases.md).
+
 ## First-release cleanup
 
 13 December 2026 · `release-deployment-cleanup` · implementation `2a9ec23` · base `e48b6eb`

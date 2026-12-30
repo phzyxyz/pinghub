@@ -49,3 +49,33 @@ assessment applies to the stock runtime and entrypoint only.
 
 These exposure checks do not patch Debian. Extra binaries, a different
 entrypoint or additional libraries and locales can invalidate the assessment.
+
+## Monitor changes after release
+
+Run `python3 -B scripts/watch-debian.py` to compare the
+[Debian tracker](https://security-tracker.debian.org/tracker/data/json)
+with the [reviewed snapshot](../release/debian-review.json). The weekly
+workflow can also run manually. For an offline replay, pass `--file` and a
+saved JSON export of the tracker. A network or data error fails the check.
+
+The 0.2.2 snapshot covers 31 unresolved records for coreutils, dash, gcc-14,
+glibc and openssl in Debian trixie. The image scans reported 27 distinct
+IDs. A source package can cover binaries and configurations outside the
+shipped runtime. Four extra OpenSSL source records warrant tracking.
+
+- [107495](https://security-tracker.debian.org/tracker/CVE-2026-107495)
+  and [72896](https://security-tracker.debian.org/tracker/CVE-2026-72896)
+  involve specific low-level CCM operations.
+- [133887](https://security-tracker.debian.org/tracker/CVE-2026-133887)
+  and [136763](https://security-tracker.debian.org/tracker/CVE-2026-136763)
+  involve a specific verification mode and a GOST server configuration.
+
+The stock loopback HTTP probe does not request these modes. Recheck the
+exposure assessment if the probe, TLS provider or installed tools change.
+
+A changed, new or disappearing record requires review. Compare both signed
+image inventories, verify the installed Debian revisions and rescan both
+architectures. A tracker fix does not change a published image. Rebuild and
+test a new release if needed. For each release, derive the package list
+from both fresh inventories before updating the snapshot. This check
+cannot discover newly installed packages or replace a full scanner.

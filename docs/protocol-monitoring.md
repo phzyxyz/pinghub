@@ -63,3 +63,9 @@ Four 12-second windows per build at 1,600 requests per second on the same Mac, a
 Final p99 rose 4.3% using the unrounded medians, within the 5% threshold. The earlier comparison measured p99 at 1.85 ms and 1.83 ms, with daemon CPU at 36.8% and 39.1% for the baseline and candidate respectively. These runs measure macOS loopback with mixed HTTP/1.1 traffic and SSE. Windows and Linux performance, QUIC load, and many concurrent long-lived tunnels require separate measurements.
 
 [gRPC HTTP/2 wire format](https://grpc.github.io/grpc/core/md_doc__p_r_o_t_o_c_o_l-_h_t_t_p2.html) · [HTTP CONNECT semantics](https://www.rfc-editor.org/rfc/rfc9110.html#section-9.3.6) · [WebRTC endpoint statistics](https://www.w3.org/TR/webrtc-stats/)
+
+## Interpret a streaming incident
+
+First identify the negotiated client HTTP version, route and upstream. Compare active sessions and both byte rates with completed requests. A stream may remain healthy and idle for long periods. A missing native gRPC status is unknown, even when the HTTP status is 200. Check interruption and malformed-status counters separately.
+
+For gRPC-Web, the browser client can report the final application status carried inside a response body. Pinghub does not decode that body for outcome counters. For WebRTC, collect connection state, round-trip time and packet loss from the endpoints. The proxy observes only signaling that traverses it. Correlate those observations using timestamps and an application request ID. Avoid logging payloads, cookies or session descriptions.

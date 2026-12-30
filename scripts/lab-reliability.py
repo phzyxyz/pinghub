@@ -718,6 +718,25 @@ class ReliabilityTest(unittest.TestCase):
         self.assertNotIn("deployment-missing-tool", f.request("config")[1]["config"]["http"]["routers"])
         self.assertEqual(f.proxied(),(200,b"ok"))
 
+    def test_tls_tunnel_refuses_handoff_and_keeps_existing_proxy(self):
+        f = self.fixture
+        f.stop()
+        with reserve() as sock:
+            port = sock.getsockname()[1]
+        tunnel = (f"  tunnel:\n    address: 127.0.0.1:{port}\n"
+                  f"    http:\n      tls: {{}}\n    tcp:\n      target: 127.0.0.1:{f.origin}\n")
+        config = f.config(f.listener).replace("entryPoints:\n", "entryPoints:\n" + tunnel)
+        (f.path / "config.yaml").write_text(config, encoding="utf-8")
+        f.cookie = ""
+        f.start(self.log)
+        wait_until(lambda: f.proxied() == (200, b"ok"))
+        code, body, _ = f.request("upgrade", {})
+        self.assertEqual(code, 409, body)
+        for text in ("TLS listeners", "TCP listeners", "supervised restart"):
+            self.assertIn(text, body["message"])
+        self.assertIsNone(f.daemon.poll())
+        self.assertEqual(f.proxied(), (200, b"ok"))
+
     def test_unsupported_deployment_record_is_preserved(self):
         f = self.fixture
         request = {"name":"saved", "spec":{"recipe":"image", "version":"image", "engine":"docker"}}
@@ -734,7 +753,8 @@ class ReliabilityTest(unittest.TestCase):
         self.assertFalse(view["deployments"])
         code, body, _ = f.request("upgrade", {})
         self.assertEqual(code, 409, body)
-        self.assertIn("managed workloads", body["message"])
+        self.assertIn("deployment state", body["message"])
+        self.assertIn("supervised restart", body["message"])
         for route in ("deployments/preview-plan","deployments"):
             self.assertEqual(f.request(route,request)[0],409)
         self.assertEqual(path.read_bytes(),original)

@@ -1,5 +1,7 @@
 # First use and console access validation
 
+> Historical test record. For a current installation, follow the [operational checks](operational-checks.md) and the [release instructions](releases.md).
+
 13 December 2026 · branch `release-first-use-security` · [acceptance plan](first-use-plan.md) · [operator guide](first-use.md)
 
 ## Final review and local merge

@@ -1,5 +1,7 @@
 # Dashboard security validation
 
+> Historical test record. For a current installation, follow the [operational checks](operational-checks.md) and the [release instructions](releases.md).
+
 Test date 13 December 2026. Source revision `89fc4fa1e4ddfa9fc826681b9b7e677eb32657cb` on `dashboard-security`, based on `1368a6f`. See the [implementation plan](dashboard-security-plan.md) and [operator guide](first-use.md#management-access).
 
 ## Results

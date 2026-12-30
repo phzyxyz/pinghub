@@ -20,7 +20,9 @@
   "sourceURL": "https://github.com/phzyxyz/pinghub/tree/00f55d8f1359b238b5f8a4fe272fb621aa697b5f/plugins/backup",
   "commit": "00f55d8f1359b238b5f8a4fe272fb621aa697b5f",
   "artifact": "builtin:4bab00b13593bb83e3dacd395c433c6b82ab38101cf4763052711abd896623a4",
-  "testedHosts": [],
+  "testedHosts": [
+    "0.2.2"
+  ],
   "platforms": [
     "Linux",
     "macOS",

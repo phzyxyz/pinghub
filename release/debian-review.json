@@ -1,0 +1,287 @@
+{
+  "image": "ghcr.io/phzyxyz/pinghub:0.2.2",
+  "sources": {
+    "coreutils": {
+      "CVE-2017-18018": {
+        "repositories": {
+          "trixie": "9.7-3"
+        },
+        "status": "open",
+        "urgency": "unimportant"
+      },
+      "CVE-2025-5278": {
+        "repositories": {
+          "trixie": "9.7-3"
+        },
+        "status": "open",
+        "urgency": "unimportant"
+      },
+      "CVE-2026-56391": {
+        "repositories": {
+          "trixie": "9.7-3"
+        },
+        "status": "open",
+        "urgency": "unimportant"
+      },
+      "CVE-2026-56392": {
+        "repositories": {
+          "trixie": "9.7-3"
+        },
+        "status": "open",
+        "urgency": "unimportant"
+      }
+    },
+    "dash": {
+      "CVE-2026-102473": {
+        "repositories": {
+          "trixie": "0.5.12-12"
+        },
+        "status": "open",
+        "urgency": "unimportant"
+      },
+      "CVE-2026-102474": {
+        "repositories": {
+          "trixie": "0.5.12-12"
+        },
+        "status": "open",
+        "urgency": "unimportant"
+      }
+    },
+    "gcc-14": {
+      "CVE-2026-102010": {
+        "nodsa": "Minor issue",
+        "nodsa_reason": "",
+        "repositories": {
+          "trixie": "14.2.0-19"
+        },
+        "status": "open",
+        "urgency": "not yet assigned"
+      },
+      "CVE-2026-114690": {
+        "nodsa": "Minor issue",
+        "nodsa_reason": "",
+        "repositories": {
+          "trixie": "14.2.0-19"
+        },
+        "status": "open",
+        "urgency": "not yet assigned"
+      },
+      "CVE-2026-114691": {
+        "nodsa": "Minor issue",
+        "nodsa_reason": "",
+        "repositories": {
+          "trixie": "14.2.0-19"
+        },
+        "status": "open",
+        "urgency": "not yet assigned"
+      },
+      "CVE-2026-115455": {
+        "nodsa": "Minor issue",
+        "nodsa_reason": "",
+        "repositories": {
+          "trixie": "14.2.0-19"
+        },
+        "status": "open",
+        "urgency": "not yet assigned"
+      },
+      "CVE-2026-115456": {
+        "nodsa": "Minor issue",
+        "nodsa_reason": "",
+        "repositories": {
+          "trixie": "14.2.0-19"
+        },
+        "status": "open",
+        "urgency": "not yet assigned"
+      },
+      "CVE-2026-125709": {
+        "nodsa": "Minor issue",
+        "nodsa_reason": "",
+        "repositories": {
+          "trixie": "14.2.0-19"
+        },
+        "status": "open",
+        "urgency": "not yet assigned"
+      },
+      "CVE-2026-95619": {
+        "nodsa": "Minor issue",
+        "nodsa_reason": "",
+        "repositories": {
+          "trixie": "14.2.0-19"
+        },
+        "status": "open",
+        "urgency": "not yet assigned"
+      }
+    },
+    "glibc": {
+      "CVE-2010-4756": {
+        "repositories": {
+          "trixie": "2.41-12+deb13u5",
+          "trixie-security": "2.41-12+deb13u6"
+        },
+        "status": "open",
+        "urgency": "unimportant"
+      },
+      "CVE-2018-20796": {
+        "repositories": {
+          "trixie": "2.41-12+deb13u5",
+          "trixie-security": "2.41-12+deb13u6"
+        },
+        "status": "open",
+        "urgency": "unimportant"
+      },
+      "CVE-2019-1010022": {
+        "repositories": {
+          "trixie": "2.41-12+deb13u5",
+          "trixie-security": "2.41-12+deb13u6"
+        },
+        "status": "open",
+        "urgency": "unimportant"
+      },
+      "CVE-2019-1010023": {
+        "repositories": {
+          "trixie": "2.41-12+deb13u5",
+          "trixie-security": "2.41-12+deb13u6"
+        },
+        "status": "open",
+        "urgency": "unimportant"
+      },
+      "CVE-2019-1010024": {
+        "repositories": {
+          "trixie": "2.41-12+deb13u5",
+          "trixie-security": "2.41-12+deb13u6"
+        },
+        "status": "open",
+        "urgency": "unimportant"
+      },
+      "CVE-2019-1010025": {
+        "repositories": {
+          "trixie": "2.41-12+deb13u5",
+          "trixie-security": "2.41-12+deb13u6"
+        },
+        "status": "open",
+        "urgency": "unimportant"
+      },
+      "CVE-2019-9192": {
+        "repositories": {
+          "trixie": "2.41-12+deb13u5",
+          "trixie-security": "2.41-12+deb13u6"
+        },
+        "status": "open",
+        "urgency": "unimportant"
+      },
+      "CVE-2026-145112": {
+        "nodsa": "Minor issue",
+        "nodsa_reason": "",
+        "repositories": {
+          "trixie": "2.41-12+deb13u5",
+          "trixie-security": "2.41-12+deb13u6"
+        },
+        "status": "open",
+        "urgency": "not yet assigned"
+      },
+      "CVE-2026-146837": {
+        "nodsa": "Minor issue",
+        "nodsa_reason": "",
+        "repositories": {
+          "trixie": "2.41-12+deb13u5",
+          "trixie-security": "2.41-12+deb13u6"
+        },
+        "status": "open",
+        "urgency": "not yet assigned"
+      },
+      "CVE-2026-146838": {
+        "nodsa": "Minor issue",
+        "nodsa_reason": "",
+        "repositories": {
+          "trixie": "2.41-12+deb13u5",
+          "trixie-security": "2.41-12+deb13u6"
+        },
+        "status": "open",
+        "urgency": "not yet assigned"
+      },
+      "CVE-2026-148716": {
+        "nodsa": "Minor issue",
+        "nodsa_reason": "",
+        "repositories": {
+          "trixie": "2.41-12+deb13u5",
+          "trixie-security": "2.41-12+deb13u6"
+        },
+        "status": "open",
+        "urgency": "not yet assigned"
+      }
+    },
+    "openssl": {
+      "CVE-2026-107495": {
+        "nodsa": "Fix along with next DSA",
+        "nodsa_reason": "postponed",
+        "repositories": {
+          "trixie": "3.5.9-1~deb13u1",
+          "trixie-security": "3.5.10-1~deb13u1"
+        },
+        "status": "open",
+        "urgency": "not yet assigned"
+      },
+      "CVE-2026-120664": {
+        "nodsa": "Minor issue, fix along with next DSA",
+        "nodsa_reason": "postponed",
+        "repositories": {
+          "trixie": "3.5.9-1~deb13u1",
+          "trixie-security": "3.5.10-1~deb13u1"
+        },
+        "status": "open",
+        "urgency": "not yet assigned"
+      },
+      "CVE-2026-121481": {
+        "nodsa": "Fix along with future update",
+        "nodsa_reason": "postponed",
+        "repositories": {
+          "trixie": "3.5.9-1~deb13u1",
+          "trixie-security": "3.5.10-1~deb13u1"
+        },
+        "status": "open",
+        "urgency": "not yet assigned"
+      },
+      "CVE-2026-133887": {
+        "nodsa": "Fix along with next DSA",
+        "nodsa_reason": "postponed",
+        "repositories": {
+          "trixie": "3.5.9-1~deb13u1",
+          "trixie-security": "3.5.10-1~deb13u1"
+        },
+        "status": "open",
+        "urgency": "not yet assigned"
+      },
+      "CVE-2026-136763": {
+        "nodsa": "Fix along with next DSA",
+        "nodsa_reason": "postponed",
+        "repositories": {
+          "trixie": "3.5.9-1~deb13u1",
+          "trixie-security": "3.5.10-1~deb13u1"
+        },
+        "status": "open",
+        "urgency": "not yet assigned"
+      },
+      "CVE-2026-72896": {
+        "nodsa": "Fix along with next DSA",
+        "nodsa_reason": "postponed",
+        "repositories": {
+          "trixie": "3.5.9-1~deb13u1",
+          "trixie-security": "3.5.10-1~deb13u1"
+        },
+        "status": "open",
+        "urgency": "not yet assigned"
+      },
+      "CVE-2026-95690": {
+        "nodsa": "Fix along with future update",
+        "nodsa_reason": "postponed",
+        "repositories": {
+          "trixie": "3.5.9-1~deb13u1",
+          "trixie-security": "3.5.10-1~deb13u1"
+        },
+        "status": "open",
+        "urgency": "not yet assigned"
+      }
+    }
+  },
+  "suite": "trixie"
+}

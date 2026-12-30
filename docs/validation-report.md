@@ -1,5 +1,7 @@
 # Pinghub validation report
 
+> Historical test record. For a current installation, follow the [operational checks](operational-checks.md) and the [release instructions](releases.md).
+
 ## Docker discovery, DNS-01 and diagnostics
 
 The merged Docker discovery release passed a real container smoke test on macOS. The preview left the configuration and routing unchanged. Approval published the route. The discovered route and an unrelated manual route continued serving after the Docker inventory endpoint stopped responding. Pinghub restarted and restored the approved route while that endpoint was still unreachable.

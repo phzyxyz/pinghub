@@ -53,3 +53,5 @@ CI verifies the bundled examples. A maintainer explicitly exports the validated 
 ## Maintainer recovery
 
 Generate an independent publisher key in offline custody. The signing script takes an explicit tool and private path and refuses to overwrite existing artifacts. Do not sign pull requests. Verify every source comparison before including the exact bundle in a release. For routine rotation, freeze updates, compare fingerprints independently and notify operators. Back up state, disable and remove the old monitor before approving a fresh install under the replacement. A compromised signer must be denied first, including for rollback. Never reuse bindings or import old state into a new identity. The recovery authority is an independently verified application distribution and operator policy.
+
+Use the [review packet and compatibility checks](monitor-review.md) before proposing a change.

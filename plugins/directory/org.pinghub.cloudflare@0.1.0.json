@@ -20,7 +20,9 @@
   "sourceURL": "https://github.com/phzyxyz/pinghub/tree/f76771630cfcb1b48eb3a5ed9dd4bd6e0342eede/plugins/cloudflare",
   "commit": "f76771630cfcb1b48eb3a5ed9dd4bd6e0342eede",
   "artifact": "builtin:2257cfd82f0a4b6915d91615bb825c87ac8004b7ce7df634da0c1c0ec8160246",
-  "testedHosts": [],
+  "testedHosts": [
+    "0.2.2"
+  ],
   "platforms": [
     "Linux",
     "macOS",

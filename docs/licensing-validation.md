@@ -1,5 +1,7 @@
 # Release licensing review
 
+> Historical test record. For a current installation, follow the [operational checks](operational-checks.md) and the [release instructions](releases.md).
+
 13 December 2026 · Local build `8d10a970950a5d0aef11877e31c65f819147dad9`
 
 Pinghub's [Apache 2.0 license](../LICENSE) matched the [Apache Software Foundation text](https://www.apache.org/licenses/LICENSE-2.0.txt) byte for byte. The workspace, dashboard package and lockfile, plugin starter and Hostinger reference plugin all specify Apache 2.0. The [project notice](../NOTICE) uses the name and year in the project's Git history. The [branding guidelines](../TRADEMARKS.md) cover independent hosting, support and forks. They make no claim of trademark registration.

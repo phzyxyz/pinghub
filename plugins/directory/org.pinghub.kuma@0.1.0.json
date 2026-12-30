@@ -20,7 +20,9 @@
   "sourceURL": "https://github.com/phzyxyz/pinghub/tree/f76771630cfcb1b48eb3a5ed9dd4bd6e0342eede/plugins/kuma",
   "commit": "f76771630cfcb1b48eb3a5ed9dd4bd6e0342eede",
   "artifact": "builtin:ea1b836f447c3a833a08f0b9fc80e82a05bfdede913765a469fcb8b02cd9e912",
-  "testedHosts": [],
+  "testedHosts": [
+    "0.2.2"
+  ],
   "platforms": [
     "Linux",
     "macOS",

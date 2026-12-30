@@ -20,7 +20,9 @@
   "sourceURL": "https://github.com/phzyxyz/pinghub/tree/f76771630cfcb1b48eb3a5ed9dd4bd6e0342eede/plugins/redis",
   "commit": "f76771630cfcb1b48eb3a5ed9dd4bd6e0342eede",
   "artifact": "builtin:dcc7d64aa3a7e9ea98c5e20b74e71510175cf4ded6a23ef97d1fdf3a3ffa153a",
-  "testedHosts": [],
+  "testedHosts": [
+    "0.2.2"
+  ],
   "platforms": [
     "Linux",
     "macOS",

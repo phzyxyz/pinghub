@@ -134,3 +134,5 @@ http:
 ```
 
 Use **Proxy → Config → YAML** to validate and review the diff before Apply. Check **Routes** and the issuing CA in **Certificates**. On a native starter configuration with port 443, verify a known endpoint using the downloaded CA file and `curl --cacert ca.pem --resolve orders.localhost:443:127.0.0.1 https://orders.localhost/health`. For the demo use port 8443 instead. To undo, remove the two entries and review the diff, or preview the matching previous revision in History. Edit the file directly only while the daemon is stopped.
+
+After the first successful request, [verify recovery and traffic handling](operational-checks.md).

@@ -21,7 +21,9 @@
   "sourceURL": "https://github.com/phzyxyz/pinghub/tree/00f55d8f1359b238b5f8a4fe272fb621aa697b5f/plugins/hostinger",
   "commit": "00f55d8f1359b238b5f8a4fe272fb621aa697b5f",
   "artifact": "builtin:dd87ef80258419f7eed92cbe4a97fcbc54e017f8ab44875e1075667324e6a3dd",
-  "testedHosts": [],
+  "testedHosts": [
+    "0.2.2"
+  ],
   "platforms": [
     "Linux",
     "macOS",

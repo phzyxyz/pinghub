@@ -1,5 +1,7 @@
 # Dashboard protection validation
 
+> Historical test record. For a current installation, follow the [operational checks](operational-checks.md) and the [release instructions](releases.md).
+
 13 December 2026 · [Plan](dashboard-protections-plan.md) · [Setup and recovery](first-use.md#dashboard-protection)
 
 The three release packages identify `cb818739664417a45ce846f4e4097e0cdcc428e2` on `dashboard-protections`, based on `7e5dea2`. All production code was complete before the campaign. The checks used disposable profiles and loopback listeners. The running dashboard and the real VPS were outside the test environment.

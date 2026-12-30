@@ -372,6 +372,7 @@ async function deep(browserType, name) {
     const sample = { t: now - 1, s2xx: 1, s3xx: 0, s4xx: 0, s5xx: 0, bytesIn: 1024, bytesOut: 2048 };
     const overviewFixture = (route) => route.fulfill({ json: {
       rps: 42, p95Ms: 12, errorRatio: 0,
+      system: {cpuPercent: 46, cpuCapacity: 0.5, memoryUsed: 64 * 1048576, memoryTotal: 128 * 1048576, memoryScope: "limit"},
       bytesIn: 60 * 1048576, bytesOut: 120 * 1048576,
       series: [sample, { ...sample, t: now }], routers: [], upstreams: [],
     } });
@@ -379,6 +380,10 @@ async function deep(browserType, name) {
     try {
       await page.goto(BASE + "/#/overview");
       const readouts = page.locator(".traffic-readouts");
+      await page.locator(".cpu-panel").getByText("Cgroup CPU").waitFor();
+      await page.locator(".cpu-panel").getByText("0.5 cores").waitFor();
+      await page.locator(".memory-panel").getByText("128 MiB limit").waitFor();
+      await page.locator(".memory-panel .meter-number").filter({hasText: "50%"}).waitFor();
       await readouts.getByText(/42\.0\s*req\/s/).waitFor();
       await page.getByRole("button", { name: "Transfer", exact: true }).click();
       await page.getByText("Bytes / second", { exact: true }).waitFor();

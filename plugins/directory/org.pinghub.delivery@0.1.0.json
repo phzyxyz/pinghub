@@ -20,7 +20,9 @@
   "sourceURL": "https://github.com/phzyxyz/pinghub/tree/f76771630cfcb1b48eb3a5ed9dd4bd6e0342eede/plugins/delivery",
   "commit": "f76771630cfcb1b48eb3a5ed9dd4bd6e0342eede",
   "artifact": "builtin:9aa9452162e8bde2171ab0684b9fe50acafeeb077cae45ea85d0647826401bf6",
-  "testedHosts": [],
+  "testedHosts": [
+    "0.2.2"
+  ],
   "platforms": [
     "Linux",
     "macOS",

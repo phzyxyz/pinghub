@@ -20,7 +20,9 @@
   "sourceURL": "https://github.com/phzyxyz/pinghub/tree/f76771630cfcb1b48eb3a5ed9dd4bd6e0342eede/plugins/mysql",
   "commit": "f76771630cfcb1b48eb3a5ed9dd4bd6e0342eede",
   "artifact": "builtin:2d126d7c704e96d0bf160786522462e8aec2612837a24b431ea14bcc8c421745",
-  "testedHosts": [],
+  "testedHosts": [
+    "0.2.2"
+  ],
   "platforms": [
     "Linux",
     "macOS",
