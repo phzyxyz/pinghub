@@ -64,8 +64,8 @@ For Windows use `{"manager":"windows","service":"ExactServiceName"}` and absolut
 - **Nginx** accepts reverse proxy server and upstream blocks. Register an inspection executable to use the effective `nginx -T` export. The preview lists certificate paths from the export. Unsupported server blocks and unresolved includes block cutover.
 - **Caddy** accepts effective JSON, or a registered Caddyfile with an absolute path to the Caddy executable. The importer supports host and prefix matchers, simple fixed upstreams, and default TLS policies. Pinghub checks the 2 MiB export before building the route tree. It accepts up to 65,536 fields and list entries combined across the routing configuration, and up to 16 nested subroutes. Split larger exports for review. Translate custom TLS policies, including client authentication, before cutover.
 - **Traefik** accepts YAML file-provider configurations with explicit entrypoints or a single supplied bind address. Dynamic discovery requires resolution before takeover.
-- **Apache HTTP Server** accepts simple proxy virtual hosts and matching `ProxyPassReverse` origins. Resolve conditional modules, includes, and path rewriting before automatic takeover.
-- **Tomcat** accepts a `server.xml` with a single unencrypted HTTP connector. The plan adds a Pinghub route and keeps the Java application running.
+- **Apache HTTP Server** requires explicit `Listen` directives and accepts simple proxy virtual hosts and matching `ProxyPassReverse` origins. Resolve conditional modules, includes, and path rewriting before automatic takeover.
+- **Tomcat** accepts a `server.xml` with a single unencrypted HTTP connector using the default, `HTTP/1.1`, or a standard NIO or NIO2 protocol handler. The plan adds a Pinghub route and keeps the Java application running.
 
 A pasted export can be inspected or downloaded for editing. Production takeover requires a registered source. Supply read-only GET probes for every imported route and listener, including the expected status and redirect location where relevant. The preview lists stable listener names. CLI previews use this shape.
 

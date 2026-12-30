@@ -657,7 +657,9 @@ fn apache(text: &str) -> Result<Config, String> {
             [directive, value] if directive.eq_ignore_ascii_case("Listen") && current.is_none() => {
                 let addr = normalize(value).parse::<SocketAddr>()
                     .map_err(|_| "Supply an explicit Apache Listen address or port.")?;
-                listeners.insert(addr);
+                if addr.port() == 0 || !listeners.insert(addr) {
+                    return Err("Supply distinct, fixed Apache Listen addresses.".into());
+                }
             }
             [directive, _]
                 if matches!(
@@ -686,7 +688,10 @@ fn apache(text: &str) -> Result<Config, String> {
     }
     // Listen controls the actual bind, even for wildcard virtual hosts.
     // Never turn a private listener into a public wildcard during takeover.
-    if !listeners.is_empty() {
+    if listeners.is_empty() {
+        return Err("Include the Apache Listen directives to confirm the bind addresses.".into());
+    }
+    {
         let mut used = std::collections::BTreeSet::new();
         for entry in config.entry_points.values_mut() {
             let addr = entry.address.parse::<SocketAddr>().map_err(|_| "Invalid listener.")?;
@@ -715,7 +720,12 @@ fn tomcat(text: &str, host: &str, bind: &str) -> Result<Config, String> {
     let mut connectors = document.descendants().filter(|node| {
         node.has_tag_name("Connector")
             && node.attribute("SSLEnabled").unwrap_or("false").eq_ignore_ascii_case("false")
-            && node.attribute("protocol").unwrap_or("HTTP/1.1").to_ascii_lowercase().contains("http")
+            && matches!(
+                node.attribute("protocol"),
+                None | Some("HTTP/1.1")
+                    | Some("org.apache.coyote.http11.Http11NioProtocol")
+                    | Some("org.apache.coyote.http11.Http11Nio2Protocol")
+            )
     });
     let connector = connectors.next().filter(|_| connectors.next().is_none())
         .ok_or("Supply a Tomcat server.xml with exactly one plain HTTP connector.")?;
@@ -897,6 +907,9 @@ http:
         for line in ["ServerName b.test", "ProxyPass / http://127.0.0.1:9080/", "ProxyPreserveHost maybe"] {
             assert!(apache(&source.replace("</VirtualHost>", &format!("{line}\n</VirtualHost>"))).is_err());
         }
+        assert!(apache(source.split_once('\n').unwrap().1).is_err());
+        assert!(apache(&format!("{source}\nListen 127.0.0.1:8080")).is_err());
+        assert!(apache(&source.replace("8080", "0")).is_err());
         assert!(apache(&format!("{source}\nListen 9090")).is_err());
         assert!(apache(&source.replace("*:8080", "*:8081")).is_err());
     }
@@ -906,7 +919,13 @@ http:
         let parse = |s: &str| tomcat(s, "fixture.test", "127.0.0.1:18080");
         let xml = r#"<Server><Connector address="::1" port="8080" /></Server>"#;
         assert_eq!(parse(xml).unwrap().http.services["route-1"].load_balancer.servers[0].url, "http://[::1]:8080");
+        for handler in ["Http11NioProtocol", "Http11Nio2Protocol"] {
+            let protocol = format!(r#"Connector protocol="org.apache.coyote.http11.{handler}""#);
+            assert!(parse(&xml.replace("Connector", &protocol)).is_ok());
+        }
         for value in [xml.replace("::1","192.0.2.4"), xml.replace("8080","0"),
+            xml.replace("Connector", r#"Connector protocol="custom.NonHttpHandler""#),
+            xml.replace("Connector", r#"Connector protocol="HTTP/2""#),
             xml.replace("<Server>",r#"<Server portOffset="1">"#),
             xml.replace("Connector",r#"Connector SSLEnabled="True""#),
             xml.replace("</Server>",r#"<Connector port="dynamic"/></Server>"#)] {
