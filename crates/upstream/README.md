@@ -195,3 +195,21 @@ commits response state only after a successful write and flush. Both
 paths check authority and delimiters, preserve spelling, enforce framing
 and run the existing body and response filters. Ingress reuses the validated
 Host and resolves Transfer-Encoding before probing Content-Length.
+
+## Maintenance review after Pinghub 0.2.1
+
+Inspected upstream through [cdf55a0](https://github.com/cloudflare/pingora/commit/cdf55a0).
+The review watermark is independent of the source baseline.
+
+| Upstream | Decision for the shipped crates |
+| --- | --- |
+| 496e1ce | Clamp cached HTTP dates to the HTTP year range and handle pre-epoch clocks. |
+| 168a394, b0578fa | Selector test and iteration changes are outside our six crates. Pinghub selects its own peers. |
+| 0241c2f, f5a53de | Defer optional stream ID and Rustls group APIs until a caller needs them. |
+| 80dbd41 | Keep the existing nonblocking lease checkout. Skip zero-duration idle leases and fix timer rounding. |
+| 2f0c499 | The coalescer is for OpenSSL and BoringSSL. Pinghub uses Rustls. |
+| 8880898 | Allocate active HTTP/1 request state after headers arrive. Keep HTTP/2 and subrequests inline. |
+| fc9b10e, cdf55a0 | Return 504 for upstream connect, handshake, read and write timeouts in both default and application hooks. Preserve explicit statuses and return 502 for other upstream failures. Retry policy is unchanged. |
+
+Listener tests use an explicit fixture root and loopback resolution. They
+reject invalid certificates and cannot follow redirects or ambient proxies.

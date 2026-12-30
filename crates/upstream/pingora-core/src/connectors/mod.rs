@@ -301,6 +301,10 @@ impl TransportConnector {
         key: u64, // usually peer.reuse_hash()
         idle_timeout: Option<Duration>,
     ) {
+        // A zero-length lease must never probe, spawn or evict another socket.
+        if idle_timeout == Some(Duration::ZERO) {
+            return;
+        }
         if !test_reusable_stream(&mut stream, &self.unexpected_data_conn_count) {
             return;
         }

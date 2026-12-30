@@ -527,6 +527,24 @@ impl Listeners {
     }
 }
 
+// The fixture certificate has a DNS SAN. Bind its name to the actual
+// loopback port, trust only the fixture, and never use an external proxy.
+#[cfg(all(test, feature = "any_tls"))]
+fn fixture_client(addr: std::net::SocketAddr) -> (reqwest::Client, String) {
+    assert!(addr.ip().is_loopback());
+    let pem = std::fs::read(format!("{}/tests/keys/server.crt", env!("CARGO_MANIFEST_DIR")))
+        .unwrap();
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .tls_built_in_root_certs(false)
+        .add_root_certificate(reqwest::Certificate::from_pem(&pem).unwrap())
+        .resolve("openrusty.org", addr)
+        .build()
+        .unwrap();
+    (client, format!("https://openrusty.org:{}", addr.port()))
+}
+
 #[cfg(test)]
 mod test {
     use super::*;
@@ -676,7 +694,7 @@ mod test {
     async fn test_listen_tls() {
         use tokio::io::AsyncReadExt;
 
-        let addr = "127.0.0.1:7103";
+        let addr = "127.0.0.1:0";
         let cert_path = format!("{}/tests/keys/server.crt", env!("CARGO_MANIFEST_DIR"));
         let key_path = format!("{}/tests/keys/key.pem", env!("CARGO_MANIFEST_DIR"));
         let mut listeners = Listeners::tls(addr, &cert_path, &key_path).unwrap();
@@ -690,6 +708,7 @@ mod test {
             .pop()
             .unwrap();
 
+        let addr = listener.l4.local_addr().unwrap();
         tokio::spawn(async move {
             // just try to accept once
             let stream = listener.accept().await.unwrap();
@@ -703,12 +722,8 @@ mod test {
         });
         // The listener is already bound, so the kernel accepts connections
         // into the backlog immediately. No readiness wait needed.
-        let client = reqwest::Client::builder()
-            .danger_accept_invalid_certs(true)
-            .build()
-            .unwrap();
-
-        let res = client.get(format!("https://{addr}")).send().await.unwrap();
+        let (client, url) = fixture_client(addr);
+        let res = client.get(url).send().await.unwrap();
         assert_eq!(res.status(), reqwest::StatusCode::OK);
     }
 
@@ -766,15 +781,10 @@ mod test {
             }
         });
 
-        let url = format!("https://{addr}");
         let mut requests = Vec::with_capacity(REQUESTS);
         for _ in 0..REQUESTS {
-            let url = url.clone();
             requests.push(tokio::spawn(async move {
-                let client = reqwest::Client::builder()
-                    .danger_accept_invalid_certs(true)
-                    .build()
-                    .unwrap();
+                let (client, url) = fixture_client(addr);
                 client.get(url).send().await.unwrap().status()
             }));
         }

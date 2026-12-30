@@ -128,16 +128,33 @@ impl HistoryStore {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(e),
         }
-        let path = dir.join(format!("{id:06}.json"));
-        let Some(text) = pinghub_private::read_private(&path)? else {
-            return Ok(None);
-        };
-        let value: serde_json::Value = serde_json::from_str(&text)
-            .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
-        Ok(value
-            .get("yaml")
-            .and_then(|item| item.as_str())
-            .map(str::to_string))
+        #[derive(Deserialize)]
+        struct Saved {
+            id: u64,
+            yaml: String,
+        }
+        // Resolve the requested number only against canonical snapshot entries.
+        // read_private still checks the opened file for links and permissions.
+        let expected = format!("{id:06}.json");
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            if entry.file_name() != expected.as_str() {
+                continue;
+            }
+            let Some(text) = pinghub_private::read_private(&entry.path())? else {
+                return Ok(None);
+            };
+            let saved: Saved = serde_json::from_str(&text)
+                .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+            if saved.id != id {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "Snapshot number does not match the history entry",
+                ));
+            }
+            return Ok(Some(saved.yaml));
+        }
+        Ok(None)
     }
 
     fn history_dir(&self) -> PathBuf {
@@ -232,6 +249,10 @@ mod tests {
         fs::create_dir(store.history_dir()).unwrap();
         fs::write(store.history_dir().join("+1.json"), "{}").unwrap();
         assert!(store.list().unwrap().is_empty());
+        assert!(store.load_yaml(1).unwrap().is_none());
+        store.record_with_audit("one", None).unwrap();
+        fs::rename(store.history_dir().join("000001.json"), store.history_dir().join("000002.json")).unwrap();
+        assert_eq!(store.load_yaml(2).unwrap_err().kind(), std::io::ErrorKind::InvalidData);
         fs::write(store.history_dir().join(format!("{}.json", u64::MAX)), "{}").unwrap();
         assert!(store.next_id().is_err());
         fs::remove_dir_all(dir).unwrap();

@@ -219,9 +219,12 @@ fn https_url(value: &str) -> bool {
 }
 
 fn parse_digest(value: &str) -> Option<[u8; 32]> {
-    (value.len() == 43)
-        .then(|| URL_SAFE_NO_PAD.decode(value).ok()?.try_into().ok())
-        .flatten()
+    if value.len() != 43 {
+        return None;
+    }
+    let mut bytes = [0; 32];
+    let written = URL_SAFE_NO_PAD.decode_slice(value, &mut bytes).ok()?;
+    (written == bytes.len()).then_some(bytes)
 }
 
 #[derive(Debug, Clone)]
@@ -300,6 +303,8 @@ impl CompiledAccessPolicy {
                 caller_id(b"jwt:", &jwt.settings.issuer, &claims.sub)
             }
             (None, Some(value)) if value.strip_prefix("phk_").and_then(parse_digest).is_some() => {
+                // Fingerprint the canonical wire token (phk_ plus 256 random bits).
+                // This protocol never accepts human passwords or arbitrary text.
                 let digest: [u8; 32] = Sha256::digest(value.as_bytes()).into();
                 let mut matched = None;
                 for credential in &self.api_keys {
@@ -579,6 +584,15 @@ impl CallerBuckets {
 mod tests {
     use super::*;
     use http::HeaderValue;
+
+    #[test]
+    fn digests_require_canonical_unpadded_base64url() {
+        let encoded = URL_SAFE_NO_PAD.encode([0_u8; 32]);
+        assert_eq!(parse_digest(&encoded), Some([0; 32]));
+        for invalid in [&encoded[..42], &format!("{encoded}="), &format!("{}B", &encoded[..42])] {
+            assert!(parse_digest(invalid).is_none());
+        }
+    }
 
     fn credential(fill: u8, scopes: &[&str]) -> (String, ApiCredential) {
         let value = format!("phk_{}", URL_SAFE_NO_PAD.encode([fill; 32]));

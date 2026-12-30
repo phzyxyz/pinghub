@@ -2025,7 +2025,11 @@ fn proxy_error_status(error: &Error) -> u16 {
     match error.etype() {
         ErrorType::HTTPStatus(code) => *code,
         _ => match error.esource() {
-            ErrorSource::Upstream => 502,
+            ErrorSource::Upstream => match error.etype() {
+                ErrorType::ConnectTimedout | ErrorType::TLSHandshakeTimedout
+                | ErrorType::ReadTimedout | ErrorType::WriteTimedout => 504,
+                _ => 502,
+            },
             ErrorSource::Downstream => match error.etype() {
                 ErrorType::WriteError | ErrorType::ReadError | ErrorType::ConnectionClosed => 0,
                 _ => 400,
@@ -3818,6 +3822,18 @@ fn cookie_value(headers: &[(String, String)], name: &str) -> Option<String> {
 
 #[cfg(test)]
 mod header_tests {
+    #[test]
+    fn only_upstream_timeouts_generate_gateway_timeouts() {
+        use super::{Error, ErrorType::*, proxy_error_status};
+        for kind in [ConnectTimedout, TLSHandshakeTimedout, ReadTimedout, WriteTimedout] {
+            assert_eq!(proxy_error_status(&Error::new_up(kind)), 504);
+        }
+        assert_eq!(proxy_error_status(&Error::new_up(ReadError)), 502);
+        assert_eq!(proxy_error_status(&Error::new_down(ReadTimedout)), 400);
+        assert_eq!(proxy_error_status(&Error::new_down(WriteError)), 0);
+        assert_eq!(proxy_error_status(&Error::new_up(HTTPStatus(503))), 503);
+    }
+
     use super::{adopt_rewritten, bound_dial, bound_downstream, classify_lane, clear_response_headers, find_entry, forwarded_target, h3_port, alt_svc_value, hex_encode, keep_for_upstream, named_header_pairs, new_request_id, remember_cache_chunk, resolve_client_ip, shared_bytes, sticky_cookie, tune_upstream, write_alt_svc, write_rate_headers, SharedBody};
 
     #[test]

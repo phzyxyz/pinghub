@@ -4,7 +4,8 @@ use std::net::SocketAddr;
 use pinghub_config::{
     Config, EntryPoint, EntryPointHttp, EntrypointTls, Router, Service, Strategy, UpstreamServer,
 };
-use serde_json::{Map, Value};
+use serde::Deserialize;
+use serde_json::Value;
 
 pub(crate) fn translate(
     kind: &str,
@@ -116,165 +117,261 @@ fn route(
     Ok(())
 }
 
+// Deserialize only the supported routing surface. Missing restrictions may
+// inherit a parent, but a present null, malformed list or unknown condition
+// must never silently become a match-all route.
+fn present<'de, D, T>(d: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    T::deserialize(d).map(Some)
+}
+
+#[derive(Deserialize)]
+struct CaddyConfig {
+    apps: CaddyApps,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CaddyApps {
+    http: CaddyHttp,
+    #[serde(default, rename = "tls")]
+    _tls: CaddyDefaults,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct CaddyDefaults {}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CaddyHttp {
+    #[serde(deserialize_with = "unique_servers")]
+    servers: BTreeMap<String, CaddyServer>,
+}
+
+fn unique_servers<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<BTreeMap<String, CaddyServer>, D::Error> {
+    struct Servers;
+    impl<'de> serde::de::Visitor<'de> for Servers {
+        type Value = BTreeMap<String, CaddyServer>;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("unique Caddy server names")
+        }
+        fn visit_map<M: serde::de::MapAccess<'de>>(
+            self,
+            mut map: M,
+        ) -> Result<Self::Value, M::Error> {
+            let mut servers = BTreeMap::new();
+            while let Some((name, server)) = map.next_entry()? {
+                if servers.insert(name, server).is_some() {
+                    return Err(serde::de::Error::custom("duplicate Caddy server"));
+                }
+            }
+            Ok(servers)
+        }
+    }
+    d.deserialize_map(Servers)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CaddyServer {
+    listen: Vec<String>,
+    routes: Vec<CaddyRoute>,
+    #[serde(default)]
+    automatic_https: CaddyHttps,
+    #[serde(default, deserialize_with = "present")]
+    tls_connection_policies: Option<Vec<CaddyDefaults>>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct CaddyHttps {
+    #[serde(default)]
+    disable: bool,
+    #[serde(default)]
+    disable_redirects: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CaddyRoute {
+    #[serde(default, rename = "match", deserialize_with = "present")]
+    conditions: Option<[CaddyMatcher; 1]>,
+    handle: [CaddyHandler; 1],
+    #[serde(default, rename = "terminal")]
+    _terminal: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CaddyMatcher {
+    #[serde(default, deserialize_with = "present")]
+    host: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "present")]
+    path: Option<[String; 1]>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CaddyHandler {
+    handler: String,
+    #[serde(default, deserialize_with = "present")]
+    routes: Option<Vec<CaddyRoute>>,
+    #[serde(default, deserialize_with = "present")]
+    upstreams: Option<Vec<CaddyUpstream>>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CaddyUpstream {
+    dial: String,
+}
+
 fn caddy(text: &str) -> Result<Config, String> {
-    let input: Value = serde_json::from_str(text)
-        .map_err(|_| "Provide effective Caddy JSON or select an approved Caddyfile source.")?;
-    let servers = input
-        .pointer("/apps/http/servers")
-        .and_then(Value::as_object)
-        .ok_or("Caddy JSON contains no HTTP servers.")?;
+    if text.len() > 2 * 1024 * 1024 {
+        return Err("Caddy configuration exceeds the import limit.".into());
+    }
+    let input: CaddyConfig = serde_json::from_str(text).map_err(|e| format!(
+        "Unsupported or invalid Caddy JSON at line {}, column {}. Custom routing and TLS policies including client authentication need manual review.",
+        e.line(), e.column()))?;
     let mut config = Config::default();
     config.entry_points.clear();
-    let apps = input.get("apps").and_then(Value::as_object).unwrap();
-    if apps.keys().any(|key| key != "http" && key != "tls") {
-        return Err("This Caddy configuration includes additional apps.".into());
-    }
-    for server in servers.values() {
-        if let Some(policies) = server.get("tls_connection_policies") {
-            let default = policies.as_array().is_some_and(|rows| {
-                rows.is_empty()
-                    || matches!(rows.as_slice(), [policy] if policy.as_object().is_some_and(Map::is_empty))
-            });
-            if !default {
-                return Err("Custom Caddy TLS policies, including client authentication, need manual translation.".into());
-            }
+    // Bound expansion from repeated listeners, nested hosts and backend lists.
+    let mut budget = 2 * 1024 * 1024;
+    for server in input.apps.http.servers.values() {
+        if server.listen.is_empty()
+            || server
+                .tls_connection_policies
+                .as_ref()
+                .is_some_and(|p| p.len() > 1)
+        {
+            return Err("Caddy listeners or TLS policies need manual translation.".into());
         }
-        let addresses = server
-            .get("listen")
-            .and_then(Value::as_array)
-            .ok_or("Caddy listener missing.")?;
-        let routes = server
-            .get("routes")
-            .and_then(Value::as_array)
-            .ok_or("Caddy routes missing.")?;
-        for addr in addresses.iter().filter_map(Value::as_str) {
-            let bind = normalize(addr);
-            let tls = addr.ends_with(":443") || server.get("tls_connection_policies").is_some();
-            if tls
-                && server
-                    .pointer("/automatic_https/disable_redirects")
-                    .and_then(Value::as_bool)
-                    != Some(true)
-            {
+        for addr in &server.listen {
+            let tls = addr.ends_with(":443") || server.tls_connection_policies.is_some();
+            if tls && !server.automatic_https.disable_redirects && !server.automatic_https.disable {
                 return Err(
                     "Caddy automatic redirects require an explicit migration review.".into(),
                 );
             }
-            visit_caddy(routes, &mut config, &bind, tls, &[], "/", 0)?;
+            let mut visitor = CaddyImport {
+                config: &mut config,
+                bind: &normalize(addr),
+                tls,
+                budget: &mut budget,
+            };
+            visitor.visit(&server.routes, &[], None, 0)?;
         }
     }
     Ok(config)
 }
 
-fn visit_caddy(
-    routes: &[Value],
-    config: &mut Config,
-    bind: &str,
+struct CaddyImport<'a> {
+    config: &'a mut Config,
+    bind: &'a str,
     tls: bool,
-    parent_hosts: &[&str],
-    parent_path: &str,
-    depth: usize,
-) -> Result<(), String> {
-    if depth > 16 {
-        return Err("Caddy routes are nested too deeply.".into());
+    budget: &'a mut usize,
+}
+
+impl CaddyImport<'_> {
+    fn charge(&mut self, cost: usize) -> Result<(), String> {
+        *self.budget = self
+            .budget
+            .checked_sub(cost)
+            .ok_or("Caddy route expansion exceeds the import limit.")?;
+        Ok(())
     }
-    for item in routes {
-        let matchers = item.get("match").and_then(Value::as_array);
-        if matchers.is_some_and(|m| {
-            m.len() > 1
-                || m.iter().any(|m| {
-                    m.as_object().is_none_or(|fields| {
-                        fields.keys().any(|key| key != "host" && key != "path")
-                    })
-                })
-        }) {
-            return Err(
-                "Caddy route uses a matcher or matcher combination that needs review.".into(),
-            );
+
+    fn visit(
+        &mut self,
+        routes: &[CaddyRoute],
+        parent_hosts: &[&str],
+        parent_path: Option<&str>,
+        depth: usize,
+    ) -> Result<(), String> {
+        if depth > 16 || routes.is_empty() {
+            return Err("Empty or deeply nested Caddy route list.".into());
         }
-        let matcher = matchers.and_then(|m| m.first());
-        let hosts = matcher
-            .and_then(|m| m.get("host"))
-            .and_then(Value::as_array)
-            .map(|m| m.iter().filter_map(Value::as_str).collect::<Vec<_>>());
-        if hosts.is_some() && !parent_hosts.is_empty() {
-            return Err("Nested Caddy host matchers need review.".into());
-        }
-        let hosts = hosts.as_deref().unwrap_or(parent_hosts);
-        let paths = matcher
-            .and_then(|m| m.get("path"))
-            .and_then(Value::as_array);
-        let path = if let Some(paths) = paths {
-            if paths.len() != 1 || parent_path != "/" {
-                return Err("Multiple Caddy paths need review.".into());
-            }
-            let value = paths[0].as_str().ok_or("Invalid Caddy path.")?;
-            value
-                .strip_suffix('*')
-                .filter(|value| value.ends_with('/'))
-                .ok_or("Exact or partial Caddy path needs review.")?
-        } else {
-            parent_path
-        };
-        let handlers = item
-            .get("handle")
-            .and_then(Value::as_array)
-            .ok_or("Caddy route has no handler.")?;
-        if handlers.len() != 1 {
-            return Err("A Caddy handler chain needs manual translation.".into());
-        }
-        let handler = &handlers[0];
-        match handler.get("handler").and_then(Value::as_str) {
-            Some("subroute") => visit_caddy(
-                handler
-                    .get("routes")
-                    .and_then(Value::as_array)
-                    .ok_or("Invalid Caddy subroute.")?,
-                config,
-                bind,
-                tls,
-                hosts,
-                path,
-                depth + 1,
-            )?,
-            Some("reverse_proxy") => {
-                if handler
-                    .as_object()
-                    .unwrap()
-                    .keys()
-                    .any(|k| k != "handler" && k != "upstreams")
-                {
-                    return Err(
-                        "Custom Caddy upstream transport, health, or middleware needs review."
-                            .into(),
-                    );
+        for item in routes {
+            self.charge(256)?;
+            let matcher = item.conditions.as_ref().map(|[m]| m);
+            let own_hosts;
+            let hosts = match matcher.and_then(|m| m.host.as_ref()) {
+                Some(names) => {
+                    if !parent_hosts.is_empty()
+                        || names.is_empty()
+                        || names.iter().any(|s| {
+                            s.is_empty()
+                                || s.len() > 253
+                                || !s
+                                    .bytes()
+                                    .all(|b| b.is_ascii_alphanumeric() || b".-_".contains(&b))
+                        })
+                    {
+                        return Err("Invalid, dynamic or nested Caddy hosts need review.".into());
+                    }
+                    own_hosts = names.iter().map(String::as_str).collect::<Vec<_>>();
+                    own_hosts.as_slice()
                 }
-                let urls = handler
-                    .get("upstreams")
-                    .and_then(Value::as_array)
-                    .ok_or("Caddy upstreams missing.")?
-                    .iter()
-                    .map(|entry| {
-                        let dial = entry
-                            .get("dial")
-                            .and_then(Value::as_str)
-                            .ok_or("Invalid Caddy upstream.")?;
-                        if dial.contains(['{', '}', '/', '$']) {
-                            return Err("Dynamic Caddy upstream needs review.");
+                None => parent_hosts,
+            };
+            let path = match matcher.and_then(|m| m.path.as_ref()) {
+                Some([value]) => Some(
+                    value
+                        .strip_suffix('*')
+                        .filter(|p| {
+                            parent_path.is_none()
+                                && p.starts_with('/')
+                                && p.ends_with('/')
+                                && !p.contains(['{', '}', '%', '?', '#', '\\'])
+                                && !p.chars().any(char::is_control)
+                        })
+                        .ok_or("Exact, dynamic or nested Caddy path needs review.")?,
+                ),
+                None => parent_path,
+            };
+            let [handler] = &item.handle;
+            match (
+                handler.handler.as_str(),
+                &handler.routes,
+                &handler.upstreams,
+            ) {
+                ("subroute", Some(children), None) => {
+                    self.visit(children, hosts, path, depth + 1)?
+                }
+                ("reverse_proxy", None, Some(upstreams)) => {
+                    let path = path.unwrap_or("/");
+                    self.charge(512 + path.len())?;
+                    for host in hosts {
+                        self.charge(host.len() + 16)?;
+                    }
+                    let mut urls = Vec::new();
+                    for upstream in upstreams {
+                        let dial = &upstream.dial;
+                        self.charge(64 + dial.len())?;
+                        if dial.contains(['{', '}', '/', '$', '@', '?', '#', '\\'])
+                            || dial.chars().any(char::is_whitespace)
+                        {
+                            return Err("Dynamic Caddy upstream needs review.".into());
                         }
-                        Ok(format!("http://{dial}"))
-                    })
-                    .collect::<Result<Vec<_>, _>>()?;
-                route(config, bind, tls, hosts, path, &urls)?;
-                let key = format!("route-{}", config.http.routers.len());
-                if let Some(service) = config.http.services.get_mut(&key) {
-                    service.load_balancer.strategy = Strategy::Random;
+                        urls.push(format!("http://{dial}"));
+                    }
+                    route(self.config, self.bind, self.tls, hosts, path, &urls)?;
+                    let key = format!("route-{}", self.config.http.routers.len());
+                    if let Some(service) = self.config.http.services.get_mut(&key) {
+                        service.load_balancer.strategy = Strategy::Random;
+                    }
                 }
+                _ => return Err("Caddy handler requires manual translation.".into()),
             }
-            _ => return Err("Caddy handler requires manual translation.".into()),
         }
+        Ok(())
     }
-    Ok(())
 }
 
 fn traefik(text: &str, bind: &str) -> Result<Config, String> {
@@ -641,6 +738,30 @@ server {
 }
 "#);
         assert_eq!(certificates, ["/srv/certs/example cert.pem"]);
+    }
+
+    #[test]
+    fn caddy_never_drops_malformed_or_unsupported_conditions() {
+        let valid = r#"{"apps":{"http":{"servers":{"one":{"listen":[":8080"],"routes":[{"match":[{"host":["app.test"]}],"handle":[{"handler":"subroute","routes":[{"match":[{"path":["/api/*"]}],"handle":[{"handler":"reverse_proxy","upstreams":[{"dial":"127.0.0.1:8088"}]}]}]}]}]}}}}}"#;
+        let parsed = translate("caddy", valid, "", "").unwrap();
+        let rule = &parsed.http.routers["route-1"].rule;
+        assert!(rule.contains("app.test") && rule.contains("/api/"));
+        for (old, new) in [
+            (r#"["app.test"]"#, "null"),
+            (r#"["app.test"]"#, "[]"),
+            (r#"["app.test"]"#, r#"["app.test", 4]"#),
+            (r#"["app.test"]"#, r#"["{dynamic}"]"#),
+            (r#""match""#, r#""match":null,"match""#),
+            (r#""host""#, r#""method":["GET"],"host""#),
+            (r#""host""#, r#""host":[], "host""#),
+            (r#"["/api/*"]"#, "null"),
+            (r#"["/api/*"]"#, r#"["/*", "/api/*"]"#),
+            (r#"[":8080"]"#, r#"[":8080", 42]"#),
+            (r#""dial""#, r#""max_requests":5,"dial""#),
+            (r#""upstreams""#, r#""transport":{},"upstreams""#),
+        ] {
+            assert!(translate("caddy", &valid.replace(old, new), "", "").is_err(), "{new}");
+        }
     }
 
     #[test]

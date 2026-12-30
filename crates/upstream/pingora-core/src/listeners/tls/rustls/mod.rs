@@ -310,11 +310,8 @@ mod tests {
             tls_stream.flush().await.unwrap();
         });
 
-        let client = reqwest::Client::builder()
-            .danger_accept_invalid_certs(true)
-            .build()
-            .unwrap();
-        let res = client.get(format!("https://{addr}")).send().await.unwrap();
+        let (client, url) = crate::listeners::fixture_client(addr);
+        let res = client.get(url).send().await.unwrap();
         assert_eq!(res.status(), reqwest::StatusCode::OK);
     }
 }
