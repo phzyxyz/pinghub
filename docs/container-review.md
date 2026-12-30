@@ -11,10 +11,10 @@ Review each candidate against its own image archive. The 0.2.2 checks
 pin the same Dockerfile, launcher, OS package versions and scanner as the
 previous release. Scan both architectures before accepting the candidate.
 
-The [0.2.1 packaging run](https://github.com/phzyxyz/pinghub/actions/runs/52617507571)
+The [0.2.2 packaging run](https://github.com/phzyxyz/pinghub/actions/runs/52754038591)
 found the same 34 matches on each architecture across 27 advisories.
 Seven High matches cover five advisories. Neither scan reported a Critical match.
-See the [signed downloads](https://github.com/phzyxyz/pinghub/releases/tag/v0.2.1)
+See the [signed downloads](https://github.com/phzyxyz/pinghub/releases/tag/v0.2.2)
 for the image digests and verification instructions.
 
 ## How to read the scan
