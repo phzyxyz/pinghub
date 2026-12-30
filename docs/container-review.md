@@ -1,4 +1,4 @@
-# Container review for Pinghub 0.2.1
+# Container review for Pinghub 0.2.2
 
 Use the **Pinghub checks** manual workflow and select the unsigned container
 option. It runs on native AMD64 and ARM64, without signing keys or registry
@@ -7,7 +7,7 @@ Importing a Docker image into Podman can lose its health check. For a direct
 Podman run supply the same command as the Compose health check and verify it
 with `podman healthcheck run CONTAINER`.
 
-Review each candidate against its own image archive. The 0.2.1 checks
+Review each candidate against its own image archive. The 0.2.2 checks
 pin the same Dockerfile, launcher, OS package versions and scanner as the
 previous release. Scan both architectures before accepting the candidate.
 

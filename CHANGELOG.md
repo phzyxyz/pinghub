@@ -1,5 +1,16 @@
 # Release notes
 
+## 0.2.2 (unreleased)
+
+### Security and recovery
+
+- Reject noncanonical API key digests and unsupported fields in Caddy migration input. Review any rejected configuration before importing it again.
+- Validate snapshot identifiers before restoring state and apply private file checks during recovery.
+
+### Proxy reliability
+
+- Return HTTP 504 for upstream timeouts. Keep connections with a zero lifetime out of the reuse pool and handle out-of-range clock readings when formatting HTTP dates.
+
 ## [0.2.1](https://github.com/phzyxyz/pinghub/releases/tag/v0.2.1)
 
 ### Reliability
