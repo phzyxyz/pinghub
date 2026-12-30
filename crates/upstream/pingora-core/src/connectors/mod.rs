@@ -692,24 +692,17 @@ mod tests {
 
     #[tokio::test]
     async fn test_connector_bind_to() {
-        // connect to remote while bind to localhost will fail
-        let peer = BasicPeer::new("240.0.0.1:80");
+        // Force an actual bind conflict. Routing to a reserved external
+        // address depends on local VPNs, firewalls and platform routing.
+        let occupied = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = occupied.local_addr().unwrap();
+        let peer = BasicPeer::new(&addr.to_string());
         let mut conf = ConnectorOptions::new(1);
-        conf.bind_to_v4.push("127.0.0.1:0".parse().unwrap());
+        conf.bind_to_v4.push(addr);
         let connector = TransportConnector::new(Some(conf));
-
-        let stream = connector.new_stream(&peer).await;
-        let error = stream.unwrap_err();
-        // The exact error varies by platform: Linux may return ConnectError,
-        // some systems time out (ConnectTimedout), and macOS/others may
-        // return ConnectNoRoute (ENETUNREACH) for unreachable addresses.
-        assert!(
-            error.etype() == &ConnectError
-                || error.etype() == &ConnectTimedout
-                || error.etype() == &ConnectNoRoute,
-            "unexpected error type: {:?}",
-            error.etype()
-        )
+        let error = connector.new_stream(&peer).await.unwrap_err();
+        let io = error.root_cause().downcast_ref::<std::io::Error>();
+        assert_eq!(io.map(|e| e.kind()), Some(std::io::ErrorKind::AddrInUse), "{error}");
     }
 
     /// Helper function for testing error handling in the `do_connect` function.

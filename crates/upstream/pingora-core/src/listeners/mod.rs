@@ -539,10 +539,10 @@ fn fixture_client(addr: std::net::SocketAddr) -> (reqwest::Client, String) {
         .redirect(reqwest::redirect::Policy::none())
         .tls_built_in_root_certs(false)
         .add_root_certificate(reqwest::Certificate::from_pem(&pem).unwrap())
-        .resolve("openrusty.org", addr)
+        .resolve("listener.test", addr)
         .build()
         .unwrap();
-    (client, format!("https://openrusty.org:{}", addr.port()))
+    (client, format!("https://listener.test:{}", addr.port()))
 }
 
 #[cfg(test)]

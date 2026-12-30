@@ -13,11 +13,11 @@
     "fc9b10e8973ead33b39244224d2c2d027a6cdef4": "Return 504 for upstream timeouts"
   },
   "base": "f86ffda5d3ae5c3baf5125682138b33b26c01b08",
-  "commit": "573ab1e28706a6419e71eba0aa06af5411abb67c",
+  "commit": "5e34b3a76d7e8bf758aa37e28248ef8ef628a083",
   "reference": "ebf4bd67ca1a0c70caed46c83cfccef9a13ec046",
   "reviewed": "cdf55a0f6e9daa73f4814e11e0ca88ea8069b77d",
   "sha256": {
-    "pingora-core": "c214f9882570e95db343cd048ec94bc71638cbea132a7844e3f5bfd0660b416a",
+    "pingora-core": "861fc1883f8861e1e31ce67ce2f5151942fb749888502d08dda3f9bf8f3d4d10",
     "pingora-http": "b50ea93b47b525183c6dc923a2a699fd1277ef2b634c13dfd8360f3b06b6cc51",
     "pingora-pool": "5de0cf01b47b59eab16cb9c51bdf235c1bef92efafc131329b4ceb9f74b80408",
     "pingora-proxy": "6e6c1888503cb8de4b3970c163a60dac6a727d84266845b66163f05d34bde8c0",

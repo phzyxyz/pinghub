@@ -302,15 +302,16 @@ mod tests {
         }
         connector.release_http_session(h1, &peer, None).await;
 
+        // Strict H2 has a separate reuse key. A prior H1 preference must
+        // neither downgrade this connection nor drain the mixed peer's pool.
         peer.options.set_http_version(2, 2);
-        let (mut h1, reused) = connector.get_http_session(&peer).await.unwrap();
-        // reused this time
+        let (strict, reused) = connector.get_http_session(&peer).await.unwrap();
+        assert!(!reused);
+        assert!(matches!(strict, HttpSession::H2(_)));
+        peer.options.set_http_version(2, 1);
+        let (preferred, reused) = connector.get_http_session(&peer).await.unwrap();
         assert!(reused);
-        match &mut h1 {
-            HttpSession::H1(_) => {}
-            HttpSession::H2(_) => panic!("expect h1"),
-            HttpSession::Custom(_) => panic!("expect h1"),
-        }
+        assert!(matches!(preferred, HttpSession::H1(_)));
     }
     // Track the flow of calls when using a custom protocol. For this we need to create a Mock Connector
     struct MockConnector {
