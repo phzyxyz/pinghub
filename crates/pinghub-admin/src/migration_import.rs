@@ -7,6 +7,8 @@ use pinghub_config::{
 use serde::Deserialize;
 use serde_json::Value;
 
+mod caddy_input;
+
 pub(crate) fn translate(
     kind: &str,
     text: &str,
@@ -233,12 +235,7 @@ struct CaddyUpstream {
 }
 
 fn caddy(text: &str) -> Result<Config, String> {
-    if text.len() > 2 * 1024 * 1024 {
-        return Err("Caddy configuration exceeds the import limit.".into());
-    }
-    let input: CaddyConfig = serde_json::from_str(text).map_err(|e| format!(
-        "Unsupported or invalid Caddy JSON at line {}, column {}. Custom routing and TLS policies including client authentication need manual review.",
-        e.line(), e.column()))?;
+    let input = caddy_input::parse(text)?;
     let mut config = Config::default();
     config.entry_points.clear();
     // Bound expansion from repeated listeners, nested hosts and backend lists.
@@ -761,6 +758,21 @@ server {
             (r#""upstreams""#, r#""transport":{},"upstreams""#),
         ] {
             assert!(translate("caddy", &valid.replace(old, new), "", "").is_err(), "{new}");
+        }
+    }
+
+    #[test]
+    fn caddy_requires_named_objects_and_one_complete_document() {
+        let apps = r#"{"http":{"servers":{"routes":{"listen":[":8080"],"routes":[{"handle":[{"handler":"reverse_proxy","upstreams":[{"dial":"127.0.0.1:8088"}]}]}]}}}}"#;
+        let valid = format!(r#"{{"admin":{{"listen":"localhost:2019"}},"apps":{apps}}}"#);
+        assert!(translate("caddy", &valid, "", "").is_ok());
+        for invalid in [
+            format!("[{apps}]"),
+            valid.replace(r#"{"dial":"127.0.0.1:8088"}"#, r#"["127.0.0.1:8088"]"#),
+            valid.replace(r#""routes":{"listen""#, r#""routes":{"listen":[":80"],"listen""#),
+            format!("{valid} {{}}"),
+        ] {
+            assert!(translate("caddy", &invalid, "", "").is_err());
         }
     }
 
