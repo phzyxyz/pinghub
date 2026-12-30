@@ -1,6 +1,6 @@
 # Release notes
 
-## 0.2.2 (unreleased)
+## [0.2.2](https://github.com/phzyxyz/pinghub/releases/tag/v0.2.2)
 
 ### Security and recovery
 
