@@ -1,6 +1,6 @@
 # Release notes
 
-## 0.2.1 candidate
+## [0.2.1](https://github.com/phzyxyz/pinghub/releases/tag/v0.2.1)
 
 ### Reliability
 

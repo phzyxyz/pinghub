@@ -1,4 +1,4 @@
-# Container review for the Pinghub 0.2.1 candidate
+# Container review for Pinghub 0.2.1
 
 Use the **Pinghub checks** manual workflow and select the unsigned container
 option. It runs on native AMD64 and ARM64, without signing keys or registry
@@ -11,10 +11,10 @@ Review each candidate against its own image archive. The 0.2.1 checks
 pin the same Dockerfile, launcher, OS package versions and scanner as the
 previous release. Scan both architectures before accepting the candidate.
 
-The [0.2.0 packaging run](https://github.com/phzyxyz/pinghub/actions/runs/52163537492)
+The [0.2.1 packaging run](https://github.com/phzyxyz/pinghub/actions/runs/52617507571)
 found the same 34 matches on each architecture across 27 advisories.
 Seven High matches cover five advisories. Neither scan reported a Critical match.
-See the [signed downloads](https://github.com/phzyxyz/pinghub/releases/tag/v0.2.0)
+See the [signed downloads](https://github.com/phzyxyz/pinghub/releases/tag/v0.2.1)
 for the image digests and verification instructions.
 
 ## How to read the scan
