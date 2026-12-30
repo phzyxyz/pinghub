@@ -208,7 +208,7 @@ The review watermark is independent of the source baseline.
 | 0241c2f, f5a53de | Defer optional stream ID and Rustls group APIs until a caller needs them. |
 | 80dbd41 | Keep the existing nonblocking lease checkout. Skip zero-duration idle leases and fix timer rounding. |
 | 2f0c499 | The coalescer is for OpenSSL and BoringSSL. Pinghub uses Rustls. |
-| 8880898 | Allocate active HTTP/1 request state after headers arrive. Keep HTTP/2 and subrequests inline. |
+| 8880898 | Defer the extra HTTP/1 allocation. It reduced idle memory but missed the one-core mixed latency gate. Keep the existing inline request loop. |
 | fc9b10e, cdf55a0 | Return 504 for upstream connect, handshake, read and write timeouts in both default and application hooks. Preserve explicit statuses and return 502 for other upstream failures. Retry policy is unchanged. |
 
 Listener tests use an explicit fixture root and loopback resolution. They

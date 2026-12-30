@@ -1187,21 +1187,8 @@ where
         SV: ProxyHttp + Send + Sync + 'static,
         <SV as ProxyHttp>::CTX: Send + Sync,
     {
-        let downstream = self.handle_new_request(downstream).await?;
-        self.process_ready_request(downstream, source).await
-    }
-
-    async fn process_ready_request(
-        self: &Arc<Self>,
-        downstream: Box<HttpSession>,
-        source: RequestSource<'_>,
-    ) -> Option<ReusedHttpStream>
-    where
-        SV: ProxyHttp + Send + Sync + 'static,
-        <SV as ProxyHttp>::CTX: Send + Sync,
-    {
         let mut session = Session::new(
-            downstream,
+            self.handle_new_request(downstream).await?,
             &self.downstream_modules,
             #[cfg(feature = "upstream_modules")]
             &self.upstream_modules,
@@ -1617,18 +1604,16 @@ where
         mut session: HttpSession,
         shutdown: &ShutdownWatch,
     ) {
-        // Keep the per-connection future small while waiting for the next
-        // header. HTTP/2 and subrequests do not pay for this HTTP/1 box.
+        // One async-trait allocation per connection. Recreate the HTTP
+        // session, filters and application context on every iteration.
         loop {
             let previous = session.take_connection_user_context();
-            let Some(ready) = self.handle_new_request(Box::new(session)).await else {
-                break;
-            };
-            let next = Box::pin(self.process_ready_request(
-                ready,
-                RequestSource::Downstream(shutdown, previous),
-            ))
-            .await;
+            let next = self
+                .process_request(
+                    Box::new(session),
+                    RequestSource::Downstream(shutdown, previous),
+                )
+                .await;
             let Some(next) = next else { break };
             session = next.into_h1_session();
         }
@@ -2662,15 +2647,6 @@ mod tests {
     fn pending_session() -> Box<HttpSession> {
         let stream = L4Stream::from(VirtualSocketStream::new(Box::new(PendingVirtualSocket)));
         Box::new(HttpSession::new_http1(Box::new(stream)))
-    }
-
-    #[tokio::test]
-    async fn idle_h1_does_not_retain_the_active_request_future() {
-        let proxy = Arc::new(HttpProxy::new(NoopProxy, Arc::new(ServerConf::default())));
-        let (_tx, shutdown) = tokio::sync::watch::channel(false);
-        let idle = proxy.process_h1_connection(*pending_session(), &shutdown);
-        let bytes = std::mem::size_of_val(&*idle);
-        assert!(bytes <= 4096, "idle HTTP/1 future holds {bytes} bytes");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
