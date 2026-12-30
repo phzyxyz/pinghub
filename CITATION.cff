@@ -5,7 +5,7 @@ type: software
 authors:
   - given-names: Athul
     family-names: Nandaswaroop
-version: "0.2.2"
+version: "0.2.3"
 license: Apache-2.0
 repository-code: "https://github.com/phzyxyz/pinghub"
 url: "https://pinghub.phzyx.xyz/"

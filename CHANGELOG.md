@@ -1,5 +1,18 @@
 # Release notes
 
+## [0.2.3] (unreleased)
+
+### Operational reliability
+
+- System and Insights distinguish host resources from Linux cgroup v2 usage. CPU readings respect visible quotas and CPU sets. Memory shows the group limit or shared capacity.
+- Review the reasons a running instance needs a supervised restart before transferring listeners. Monitor collection prioritizes cancellation when a pending change is withdrawn.
+
+### Migration and packaging
+
+- Include Apache `Listen` directives with the virtual hosts during import. Preserve private bindings and stop on ambiguous listeners or catch-all targets.
+- Attach Tomcat through one standard plain HTTP connector. Resolve dynamic ports, offsets, remote targets and custom handlers manually.
+- Check monitor metadata, duplicates and host compatibility before listing packages. The native archives include the operations and monitor review guides.
+
 ## [0.2.2](https://github.com/phzyxyz/pinghub/releases/tag/v0.2.2)
 
 ### Security and recovery

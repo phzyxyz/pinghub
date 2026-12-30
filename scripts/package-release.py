@@ -65,6 +65,7 @@ for name in (
     "docs/stabilization-validation.md", "docs/stabilization-performance.json", "docs/plugins.md",
     "docs/operations-monitors.md", "docs/production-reliability.md",
     "plugins/operations/catalog.json", "plugins/operations/example.json", "plugins/operations/ops.py",
+    "docs/operational-checks.md", "docs/monitor-review.md",
     "docs/monitor-author.md", "plugins/README.md", "plugins/backup/restic.py", "plugins/queue/write.py", "plugins/queue/write.mjs",
     *(f"plugins/{folder}/{file}" for folder in ("queue", "system", "backup", *operations) for file in ("LICENSE","manifest.json","config.schema.json","panels.json","fixture.json")),
     *(f"plugins/{folder}/fixtures/{case}.json" for folder in ("queue", "backup", *operations)

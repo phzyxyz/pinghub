@@ -53,10 +53,10 @@ the correct shape and still be weak. Replace such keys and revoke the
 old ones after checking the new credentials.
 
 [Code scanning alert 2](https://github.com/phzyxyz/pinghub/security/code-scanning/2)
-flags the SHA-256 fingerprint in [route access](../crates/pinghub-config/src/access.rs).
+flags the SHA-256 fingerprint in [route access](https://github.com/phzyxyz/pinghub/blob/main/crates/pinghub-config/src/access.rs).
 Pinghub validates the canonical token format and compares fixed-size
 fingerprints in constant time. This design relies on random key generation.
 It cannot measure the entropy of an externally supplied key. Dashboard
-[passwords](../crates/pinghub-admin/src/security/accounts.rs) use Argon2.
+[passwords](https://github.com/phzyxyz/pinghub/blob/main/crates/pinghub-admin/src/security/accounts.rs) use Argon2.
 Review the finding again if the generator, accepted format or token source
 changes.

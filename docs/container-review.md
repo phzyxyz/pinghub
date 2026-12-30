@@ -1,4 +1,4 @@
-# Container review for Pinghub 0.2.2
+# Container review for Pinghub 0.2.3
 
 Use the **Pinghub checks** manual workflow and select the unsigned container
 option. It runs on native AMD64 and ARM64, without signing keys or registry
@@ -7,11 +7,11 @@ Importing a Docker image into Podman can lose its health check. For a direct
 Podman run supply the same command as the Compose health check and verify it
 with `podman healthcheck run CONTAINER`.
 
-Review each candidate against its own image archive. The 0.2.2 checks
+Review each candidate against its own image archive. The 0.2.3 checks
 pin the same Dockerfile, launcher, OS package versions and scanner as the
 previous release. Scan both architectures before accepting the candidate.
 
-The [0.2.2 packaging run](https://github.com/phzyxyz/pinghub/actions/runs/52754038591)
+For comparison, the [0.2.2 packaging run](https://github.com/phzyxyz/pinghub/actions/runs/52754038591)
 found the same 34 matches on each architecture across 27 advisories.
 Seven High matches cover five advisories. Neither scan reported a Critical match.
 See the [signed downloads](https://github.com/phzyxyz/pinghub/releases/tag/v0.2.2)
