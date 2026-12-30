@@ -51,7 +51,19 @@ with tempfile.TemporaryDirectory() as tmp:
                                 cwd=work, capture_output=True)
         assert (result.returncode == 0) == expected, change
     submit({}, True)
-    for change in [{"apiVersion":True}, {"sourceURL":"https://"+record["commit"]+".example.test/main"},
+    submit({"testedHosts":["0.2.2"]}, True)
+    checker = runpy.run_path(str(directory))
+    matrix = checker["compatibility"]
+    releases = ["0.2.2","0.2.1","0.2.0"]
+    for hosts, stale in [([],True), (["0.2.0"],True), (["0.2.1"],False), (["0.2.2"],False)]:
+        assert matrix({**record,"testedHosts":hosts}, releases)["needsRetest"] == stale
+    raw = json.dumps(record)
+    (work/"record.json").write_text('{"status":"reviewed",'+raw[1:])
+    assert subprocess.run([sys.executable,directory,tool,'--submission','record.json','one.phplug'],
+                          cwd=work,capture_output=True).returncode != 0
+    for change in [{"apiVersion":True}, {"platforms":["Linux","Linux"]}, {"platforms":[]},
+                   {"testedHosts":["0.2.2","0.2.2"]}, {"testedHosts":["latest"]}, {"testedHosts":["0.02.2"]},
+                   {"reviewDate":"20260101"}, {"security":"https://app.test:/"} , {"sourceURL":"https://"+record["commit"]+".example.test/main"},
                    {"sourceURL":record["sourceURL"]+"/../%2e%2e/main"},
                    {"issues":"https://user@example.test/issues"},
                    {"status":"reviewed","testedHosts":["unverified"]}]:

@@ -243,6 +243,20 @@ pub(super) async fn read_once(
     s: &Arc<Admin>,
     r: &mut Revision,
     machine: Option<&Value>,
+    reservation: Option<&Reservation<'_>>,
+) -> Result<()> {
+    let pending = reservation.ok_or("Missing monitor reservation")?;
+    tokio::select! {
+        biased;
+        _ = pending.cancel.notified() => Err("Collection cancelled".into()),
+        result = first_observation(s, r, machine) => result,
+    }
+}
+
+async fn first_observation(
+    s: &Arc<Admin>,
+    r: &mut Revision,
+    machine: Option<&Value>,
 ) -> Result<()> {
     verify(r).await?;
     if r.source() == "hostinger" {

@@ -552,6 +552,8 @@ fn apache(text: &str) -> Result<Config, String> {
     let mut routes: Vec<(&str, String)> = Vec::new();
     let mut tls = false;
     let mut preserve_host = false;
+    let mut listeners = std::collections::BTreeSet::new();
+    let mut primary = false;
     for line in text.lines().map(str::trim) {
         if line.is_empty() || line.starts_with('#') {
             continue;
@@ -582,6 +584,7 @@ fn apache(text: &str) -> Result<Config, String> {
                 }
             }
             preserve_host = false;
+            primary = false;
             names.clear();
             tls = false;
             continue;
@@ -594,11 +597,18 @@ fn apache(text: &str) -> Result<Config, String> {
             [directive, name]
                 if directive.eq_ignore_ascii_case("ServerName") && current.is_some() =>
             {
+                if primary || name.is_empty() {
+                    return Err("Supply one nonempty ServerName and use ServerAlias for aliases.".into());
+                }
+                primary = true;
                 names.push(*name)
             }
             [directive, values @ ..]
                 if directive.eq_ignore_ascii_case("ServerAlias") && current.is_some() =>
             {
+                if values.is_empty() || values.contains(&"") {
+                    return Err("Supply a nonempty ServerAlias.".into());
+                }
                 names.extend_from_slice(values)
             }
             [directive, path, url]
@@ -612,6 +622,9 @@ fn apache(text: &str) -> Result<Config, String> {
                     || *path != "/"
                 {
                     return Err("Apache prefix rewriting needs manual translation.".into());
+                }
+                if !routes.is_empty() {
+                    return Err("Multiple Apache catch-all proxies need an explicit routing decision.".into());
                 }
                 routes.push((*path, url.trim_end_matches('/').to_string()));
             }
@@ -627,20 +640,29 @@ fn apache(text: &str) -> Result<Config, String> {
             [directive, value]
                 if directive.eq_ignore_ascii_case("ProxyPreserveHost") && current.is_some() =>
             {
+                if !value.eq_ignore_ascii_case("on") && !value.eq_ignore_ascii_case("off") {
+                    return Err("ProxyPreserveHost must be On or Off.".into());
+                }
                 preserve_host = value.eq_ignore_ascii_case("on")
             }
             [directive, value]
                 if directive.eq_ignore_ascii_case("SSLEngine")
-                    && *value == "on"
                     && current.is_some() =>
             {
-                tls = true
+                if !value.eq_ignore_ascii_case("on") && !value.eq_ignore_ascii_case("off") {
+                    return Err("Unsupported SSLEngine policy.".into());
+                }
+                tls = value.eq_ignore_ascii_case("on");
+            }
+            [directive, value] if directive.eq_ignore_ascii_case("Listen") && current.is_none() => {
+                let addr = normalize(value).parse::<SocketAddr>()
+                    .map_err(|_| "Supply an explicit Apache Listen address or port.")?;
+                listeners.insert(addr);
             }
             [directive, _]
                 if matches!(
                     directive.to_ascii_lowercase().as_str(),
-                    "listen"
-                        | "serverroot"
+                    "serverroot"
                         | "pidfile"
                         | "errorlog"
                         | "loglevel"
@@ -662,6 +684,25 @@ fn apache(text: &str) -> Result<Config, String> {
     if current.is_some() {
         return Err("Apache virtual host is incomplete.".into());
     }
+    // Listen controls the actual bind, even for wildcard virtual hosts.
+    // Never turn a private listener into a public wildcard during takeover.
+    if !listeners.is_empty() {
+        let mut used = std::collections::BTreeSet::new();
+        for entry in config.entry_points.values_mut() {
+            let addr = entry.address.parse::<SocketAddr>().map_err(|_| "Invalid listener.")?;
+            let mut candidates = listeners.iter().filter(|l| l.port() == addr.port());
+            let bound = candidates.next().ok_or("Apache virtual host has no matching Listen port.")?;
+            if candidates.next().is_some() || (!addr.ip().is_unspecified() && bound != &addr)
+                || !used.insert(*bound)
+            {
+                return Err("Apache binding is ambiguous. Review Listen and VirtualHost addresses.".into());
+            }
+            entry.address = bound.to_string();
+        }
+        if used != listeners {
+            return Err("Additional Apache listeners need review.".into());
+        }
+    }
     Ok(config)
 }
 
@@ -671,22 +712,28 @@ fn tomcat(text: &str, host: &str, bind: &str) -> Result<Config, String> {
     }
     let document =
         roxmltree::Document::parse(text).map_err(|_| "Provide a valid Tomcat server.xml.")?;
-    let ports: Vec<_> = document
-        .descendants()
-        .filter(|node| {
-            node.has_tag_name("Connector")
-                && node.attribute("SSLEnabled") != Some("true")
-                && node
-                    .attribute("protocol")
-                    .unwrap_or("HTTP/1.1")
-                    .to_ascii_lowercase()
-                    .contains("http")
-        })
-        .filter_map(|node| node.attribute("port")?.parse::<u16>().ok())
-        .collect();
-    let [port] = ports.as_slice() else {
-        return Err("Supply a Tomcat server.xml with exactly one plain HTTP connector.".into());
-    };
+    let mut connectors = document.descendants().filter(|node| {
+        node.has_tag_name("Connector")
+            && node.attribute("SSLEnabled").unwrap_or("false").eq_ignore_ascii_case("false")
+            && node.attribute("protocol").unwrap_or("HTTP/1.1").to_ascii_lowercase().contains("http")
+    });
+    let connector = connectors.next().filter(|_| connectors.next().is_none())
+        .ok_or("Supply a Tomcat server.xml with exactly one plain HTTP connector.")?;
+    let port = connector.attribute("port").and_then(|p| p.parse::<u16>().ok())
+        .filter(|&p| p != 0).ok_or("Supply a fixed Tomcat connector port.")?;
+    if document.root_element().attribute("portOffset").unwrap_or("0") != "0" {
+        return Err("Resolve Tomcat's port offset before attaching the application.".into());
+    }
+    let mut address = connector.attribute("address").unwrap_or("127.0.0.1")
+        .parse::<std::net::IpAddr>().map_err(|_| "Resolve Tomcat's connector address first.")?;
+    if address.is_unspecified() {
+        address = if address.is_ipv4() { std::net::Ipv4Addr::LOCALHOST.into() }
+            else { std::net::Ipv6Addr::LOCALHOST.into() };
+    }
+    if !address.is_loopback() {
+        return Err("Confirm a non-loopback Tomcat upstream manually.".into());
+    }
+    let upstream = SocketAddr::new(address, port);
     let mut config = Config::default();
     config.entry_points.clear();
     route(
@@ -695,7 +742,7 @@ fn tomcat(text: &str, host: &str, bind: &str) -> Result<Config, String> {
         false,
         &[host],
         "/",
-        &[format!("http://127.0.0.1:{port}")],
+        &[format!("http://{upstream}")],
     )?;
     Ok(config)
 }
@@ -840,6 +887,31 @@ http:
         let tied = input.replace("PathPrefix", "Path");
         assert!(import(&tied).unwrap_err().contains("distinct priorities"));
         assert!(import(&tied.replacen("app.test", "api.test", 1)).is_ok());
+    }
+
+    #[test]
+    fn apache_respects_private_listeners_and_refuses_incomplete_takeovers() {
+        let source = "Listen 127.0.0.1:8080\n<VirtualHost *:8080>\nServerName app.test\nProxyPass / http://127.0.0.1:9000/\n</VirtualHost>";
+        let config = apache(source).unwrap();
+        assert_eq!(config.entry_points["listen-1"].address, "127.0.0.1:8080");
+        for line in ["ServerName b.test", "ProxyPass / http://127.0.0.1:9080/", "ProxyPreserveHost maybe"] {
+            assert!(apache(&source.replace("</VirtualHost>", &format!("{line}\n</VirtualHost>"))).is_err());
+        }
+        assert!(apache(&format!("{source}\nListen 9090")).is_err());
+        assert!(apache(&source.replace("*:8080", "*:8081")).is_err());
+    }
+
+    #[test]
+    fn tomcat_does_not_guess_ports_or_expose_remote_targets() {
+        let parse = |s: &str| tomcat(s, "fixture.test", "127.0.0.1:18080");
+        let xml = r#"<Server><Connector address="::1" port="8080" /></Server>"#;
+        assert_eq!(parse(xml).unwrap().http.services["route-1"].load_balancer.servers[0].url, "http://[::1]:8080");
+        for value in [xml.replace("::1","192.0.2.4"), xml.replace("8080","0"),
+            xml.replace("<Server>",r#"<Server portOffset="1">"#),
+            xml.replace("Connector",r#"Connector SSLEnabled="True""#),
+            xml.replace("</Server>",r#"<Connector port="dynamic"/></Server>"#)] {
+            assert!(parse(&value).is_err());
+        }
     }
 
     #[test]

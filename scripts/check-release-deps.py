@@ -1,8 +1,32 @@
 """Check dependency and embedded dashboard features used for releases."""
+import json
+import re
 import subprocess
+import tomllib
 from pathlib import Path
 
 root = Path(__file__).resolve().parents[1]
+# Published install links may intentionally lag a candidate. Check only
+# examples that are inputs to building, signing or verifying this revision.
+def read(name):
+    return (root / name).read_text(encoding="utf-8")
+
+
+version = tomllib.loads(read("Cargo.toml"))["workspace"]["package"]["version"]
+lock = json.loads(read("ui/package-lock.json"))
+expected = {
+    "ui/package.json": [json.loads(read("ui/package.json"))["version"]],
+    "ui/package-lock.json": [lock["version"], lock["packages"][""]["version"]],
+    "CITATION.cff": re.findall(r'^version:\s*"([^"]+)"', read("CITATION.cff"), re.M),
+    "CHANGELOG.md": re.findall(r"^## \[([0-9.]+)\]", read("CHANGELOG.md"), re.M)[:1],
+    "docs/releases.md": re.findall(r"--release\s+([0-9][^\s]*)", read("docs/releases.md")),
+    "docs/docker-release.md": re.findall(r"^version=(\S+)", read("docs/docker-release.md"), re.M),
+}
+for name, versions in expected.items():
+    if not versions or set(versions) != {version}:
+        raise SystemExit(f"{name} must match the workspace version {version}, found {versions}")
+print("Checked candidate versions and signing examples", version)
+
 tree = subprocess.check_output([
     "cargo", "tree", "--locked", "--offline", "--workspace", "--target", "all",
     "--edges", "normal,build,dev", "--prefix", "none", "--format", "{p}",

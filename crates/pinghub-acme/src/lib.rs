@@ -181,6 +181,40 @@ mod tests {
     }
 
     #[test]
+    fn failed_renewal_preserves_the_pair_and_allows_an_explicit_retry() {
+        let dir = std::env::temp_dir().join(format!("pinghub-retry-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let name = "app.example.com";
+        let store = CertStore::open(&dir).unwrap();
+        let issue = || {
+            let params = rcgen::CertificateParams::new(vec![name.to_owned()]).unwrap();
+            let key = rcgen::KeyPair::generate().unwrap();
+            CertRecord {
+                name: name.into(), names: vec![name.into()],
+                cert_pem: params.self_signed(&key).unwrap().pem(), key_pem: key.serialize_pem(),
+                not_after_unix: now_unix() + 86400, issuer: "acme".into(),
+                status: "valid".into(), error: None,
+            }
+        };
+        let old = issue();
+        store.put(old.clone()).unwrap();
+        store.retry_later(name);
+        store.mark(name, "failed", Some("issuer unavailable".into()));
+        assert!(!needs_issue(&store, name, false));
+        assert_eq!(store.get(name).unwrap().cert_pem, old.cert_pem);
+        assert_eq!(CertStore::open(&dir).unwrap().get(name).unwrap().key_pem, old.key_pem);
+        store.request_renew(name);
+        assert!(needs_issue(&store, name, false));
+        let new = issue();
+        store.put(new.clone()).unwrap();
+        store.clear_renew(name);
+        assert!(store.retry_allowed(name));
+        let current = CertStore::open(&dir).unwrap().get(name).unwrap();
+        assert_eq!((current.cert_pem, current.key_pem), (new.cert_pem, new.key_pem));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn a_provided_certificate_is_not_replaced_by_renewal() {
         let dir = std::env::temp_dir().join(format!("pinghub-keep-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);

@@ -177,7 +177,7 @@ jobs:
           python scripts/lab-operations.py
           python scripts/lab-plugins.py
           tool=$(python -c 'import os, pathlib; print(pathlib.Path(os.environ["PINGHUB_BIN"]).with_name("pinghub-plugin" + (".exe" if os.name == "nt" else "")).as_posix())')
-          python scripts/monitor-directory.py "$tool"
+          python scripts/monitor-directory.py "$tool" --compatibility "$RUNNER_TEMP/monitor-compatibility.json"
           python scripts/check-monitor-fixtures.py "$tool"
 
       - name: Check the live dashboard and proxy in Chromium

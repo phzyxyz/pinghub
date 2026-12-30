@@ -668,7 +668,7 @@ async fn perform(s: &Arc<Admin>, mut b: Action) -> Result<Value> {
             "install" => {}
             "machines" if hostinger => {
                 verify(&e.active).await?;
-                let pending = reservation.as_ref().unwrap();
+                let pending = reservation.as_ref().ok_or("Missing monitor reservation")?;
                 return tokio::select! {
                     result = m.broker.machines() => {
                         let data = result?;
@@ -684,7 +684,7 @@ async fn perform(s: &Arc<Admin>, mut b: Action) -> Result<Value> {
                 }
                 verify(&e.active).await?;
                 let binding = e.active.binding.as_ref().ok_or("No VM selected")?;
-                let pending = reservation.as_ref().unwrap();
+                let pending = reservation.as_ref().ok_or("Missing monitor reservation")?;
                 return tokio::select! {
                     result = m.broker.inventory(binding) => {
                         let data = result?;
@@ -706,7 +706,7 @@ async fn perform(s: &Arc<Admin>, mut b: Action) -> Result<Value> {
                     return Err("Already enabled".into());
                 }
                 approve(&b, &e.active)?;
-                tokio::select! {res=stage::read_once(s,&mut e.active,b.machine.as_ref())=>res?,_=reservation.as_ref().unwrap().cancel.notified()=>return Err("Collection cancelled".into())}
+                stage::read_once(s, &mut e.active, b.machine.as_ref(), reservation.as_ref()).await?;
                 if b.action == "try" {
                     return m.stage(&b, e.active, &previous).await;
                 }
@@ -783,7 +783,7 @@ async fn perform(s: &Arc<Admin>, mut b: Action) -> Result<Value> {
                 std::mem::swap(&mut e.active, prior);
                 samples::trim(&mut e.active);
                 if e.enabled {
-                    tokio::select! {res=stage::read_once(s,&mut e.active,b.machine.as_ref())=>res?,_=reservation.as_ref().unwrap().cancel.notified()=>return Err("Collection cancelled".into())}
+                    stage::read_once(s, &mut e.active, b.machine.as_ref(), reservation.as_ref()).await?;
                     e.due = now() + e.active.interval;
                 }
             }

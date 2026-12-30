@@ -197,6 +197,15 @@ export interface MonitorSummary {
   first: number | null; label: string; unit: string;
 }
 
+export type SystemSample = {
+  cpuPercent: number;
+  cpuCapacity?: number;
+  cpuWarming?: boolean;
+  memoryUsed: number;
+  memoryTotal: number;
+  memoryScope?: "shared" | "limit";
+};
+
 export interface Overview {
   routeCount?: number;
   upstreamCount?: number;
@@ -206,7 +215,7 @@ export interface Overview {
   telemetryLoss?: { logDrops: number; logErrors: number; traceDrops: number; traceFailures: number };
   certificateCount?: number;
   plugins?: MonitorSummary[];
-  system?: { cpuPercent: number; memoryUsed: number; memoryTotal: number };
+  system?: SystemSample;
   degraded?: number;
   certificateAlerts?: number;
   rps: number;
@@ -688,7 +697,7 @@ export interface Insights {
   bytesIn: number;
   bytesOut: number;
   host: string;
-  system: { cpuPercent: number; memoryUsed: number; memoryTotal: number };
+  system: SystemSample;
   series: { t: number; s2xx: number; s3xx: number; s4xx: number; s5xx: number; bytesIn: number; bytesOut: number }[];
   history: { t: number; requests: number; errors: number; bytesIn: number; bytesOut: number }[];
   failures: { t: number; router: string; status: number }[];

@@ -35,6 +35,9 @@ export function InsightsPage() {
   }, [data, span]);
 
   const focus = cursor != null ? samples[cursor] : samples.at(-1);
+  const cpu = data?.system.cpuWarming ? undefined : data?.system.cpuPercent;
+  const cpuLabel = data?.system.cpuCapacity ? "Cgroup CPU" : "Host CPU";
+  const memoryScope = data?.system.memoryScope;
   const memPct = data && data.system.memoryTotal ? data.system.memoryUsed / data.system.memoryTotal : 0;
 
   return (
@@ -56,7 +59,7 @@ export function InsightsPage() {
         <Gauge label="Errors" value={data ? (data.errorRatio * 100).toFixed(1) : "—"} unit={data ? "%" : undefined} pct={data?.errorRatio ?? 0} tone="var(--bad)" />
         <Gauge label="Ingress" value={data ? formatBytes(data.bytesIn) : "—"} pct={share(data?.bytesIn ?? 0, (data?.bytesIn ?? 0) + (data?.bytesOut ?? 0))} tone="var(--copper)" />
         <Gauge label="Egress" value={data ? formatBytes(data.bytesOut) : "—"} pct={share(data?.bytesOut ?? 0, (data?.bytesIn ?? 0) + (data?.bytesOut ?? 0))} tone="var(--copper-2)" />
-        <Gauge label="Host CPU" value={data ? data.system.cpuPercent.toFixed(0) : "—"} unit={data ? "%" : undefined} pct={data ? data.system.cpuPercent / 100 : undefined} tone="var(--ok)" />
+        <Gauge label={cpuLabel} value={cpu?.toFixed(0) ?? "—"} unit={cpu != null ? "%" : undefined} pct={cpu != null ? cpu / 100 : undefined} tone="var(--ok)" />
       </section>
       <div className="cluster">
         <section className="cockpit">
@@ -95,12 +98,12 @@ export function InsightsPage() {
             </ul>
           </article>
           <article className="card">
-            <h2>Host</h2>
-            <Meter label="CPU" value={data ? `${data.system.cpuPercent.toFixed(0)}%` : "—"} pct={data ? data.system.cpuPercent / 100 : 0} tone="var(--ok)" />
+            <h2>System resources</h2>
+            <Meter label={cpuLabel} value={cpu != null ? `${cpu.toFixed(0)}%` : "—"} pct={(cpu ?? 0) / 100} tone="var(--ok)" />
             <Meter
-              label="Memory"
+              label={memoryScope ? "Cgroup memory" : "Host memory"}
               value={data ? `${Math.round(memPct * 100)}%` : "—"}
-              hint={data ? `${formatBytes(data.system.memoryUsed)} of ${formatBytes(data.system.memoryTotal)}` : undefined}
+              hint={data ? `${formatBytes(data.system.memoryUsed)} of ${formatBytes(data.system.memoryTotal)}${memoryScope === "limit" ? " limit" : memoryScope ? " shared" : ""}` : undefined}
               pct={memPct}
               tone="var(--info)"
             />

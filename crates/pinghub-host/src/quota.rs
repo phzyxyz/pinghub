@@ -57,9 +57,18 @@ pub struct QuotaView {
     pub bandwidth_bytes: u64,
 }
 
-#[derive(Clone, Serialize)]
+#[cfg(any(target_os = "linux", test))]
+mod cgroup;
+
+#[derive(Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SystemSample {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cpu_capacity: Option<f64>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub cpu_warming: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub memory_scope: Option<&'static str>,
     pub cpu_percent: f32,
     pub memory_used: u64,
     pub memory_total: u64,
@@ -235,7 +244,7 @@ pub fn system() -> SystemSample {
     }
     #[cfg(not(any(windows, unix)))]
     {
-        SystemSample { cpu_percent: 0.0, memory_used: 0, memory_total: 0 }
+        SystemSample::default()
     }
 }
 
@@ -291,6 +300,7 @@ fn windows_sample() -> SystemSample {
             cpu_percent: cpu,
             memory_total: if mem_ok == 0 { 0 } else { mem.total },
             memory_used: if mem_ok == 0 { 0 } else { mem.total.saturating_sub(mem.avail) },
+            ..Default::default()
         }
     }
 }
@@ -346,6 +356,7 @@ fn macos_sample() -> SystemSample {
         cpu_percent: cpu,
         memory_total: used.map_or(0, |_| total),
         memory_used: used.unwrap_or(0).min(total),
+        ..Default::default()
     }
 }
 
@@ -365,11 +376,16 @@ fn linux_host_sample() -> Option<SystemSample> {
     if total == 0 {
         return None;
     }
-    Some(SystemSample {
+    #[allow(unused_mut)]
+    let mut sample = SystemSample {
         cpu_percent: host_cpu_from_proc(&stat),
         memory_total: total,
         memory_used: total.saturating_sub(available),
-    })
+        ..Default::default()
+    };
+    #[cfg(target_os = "linux")]
+    cgroup::apply(&mut sample, &stat);
+    Some(sample)
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]
@@ -387,6 +403,7 @@ fn bsd_host_sample() -> SystemSample {
         cpu_percent: cpu,
         memory_total: total,
         memory_used: total.saturating_sub(available.min(total)),
+        ..Default::default()
     }
 }
 
@@ -470,7 +487,8 @@ pub fn parse_cpu_numbers(text: &str) -> Option<(u64, u64)> {
         return None;
     }
     let idle = numbers[3].saturating_add(numbers.get(4).copied().unwrap_or(0));
-    let total = numbers.iter().copied().sum();
+    // Linux already includes guest and guest_nice in user and nice.
+    let total = numbers.iter().take(8).try_fold(0u64, |a, &b| a.checked_add(b))?;
     Some((idle, total))
 }
 
@@ -481,7 +499,8 @@ pub fn parse_bsd_cp_time(text: &str) -> Option<(u64, u64)> {
         return None;
     }
     let idle = *numbers.last()?;
-    let total = numbers.iter().copied().sum();
+    // Linux already includes guest and guest_nice in user and nice.
+    let total = numbers.iter().take(8).try_fold(0u64, |a, &b| a.checked_add(b))?;
     Some((idle, total))
 }
 
@@ -520,6 +539,7 @@ mod tests {
         let (old_total, old_free) = parse_meminfo("MemTotal: 4096 kB\nMemFree: 512 kB\n").unwrap();
         assert_eq!(old_total, 4096 * 1024);
         assert_eq!(old_free, 512 * 1024);
+        assert_eq!(parse_cpu_numbers("cpu 30 20 10 40 0 0 0 0 15 5"), Some((40, 100)));
         let (idle, all) = parse_cpu_numbers("cpu  10 0 10 70 10 0 0\ncpu0 1 0 1 1 0 0 0\n").unwrap();
         assert_eq!(idle, 80);
         assert_eq!(all, 100);

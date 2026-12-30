@@ -1,4 +1,4 @@
-import { useId, useState, type CSSProperties, type KeyboardEvent, type PointerEvent } from "react";
+import { useId, useRef, useState, type CSSProperties, type KeyboardEvent, type PointerEvent } from "react";
 import { api, type Overview } from "../api";
 import { curve, formatByteAmount, formatBytes } from "../charts";
 import { MonitorStrip } from "./MonitorStrip";
@@ -13,6 +13,7 @@ const axisCount = new Intl.NumberFormat(undefined, { notation: "compact", maximu
 export function SystemPage({ viewer }: { viewer: boolean }) {
   const [data, setData] = useState<Overview>();
   const [error, setError] = useState("");
+  const capacity = useRef<number | undefined>(undefined);
   const [cpuTrail, setCpuTrail] = useState<number[]>([]);
   const [mode, setMode] = useState<ScopeMode>("requests");
 
@@ -22,7 +23,11 @@ export function SystemPage({ viewer }: { viewer: boolean }) {
       if (signal.aborted) return;
       setData(next);
       setError("");
-      if (next.system) setCpuTrail((history) => [...history.slice(-31), next.system!.cpuPercent]);
+      const sample = next.system;
+      const changed = capacity.current !== sample?.cpuCapacity;
+      capacity.current = sample?.cpuCapacity;
+      if (!sample || sample.cpuWarming) setCpuTrail([]);
+      else setCpuTrail((history) => changed ? [sample.cpuPercent] : [...history.slice(-31), sample.cpuPercent]);
     } catch (failure) {
       if (signal.aborted) return;
       setData(undefined);
@@ -43,7 +48,9 @@ export function SystemPage({ viewer }: { viewer: boolean }) {
   } else if (data) {
     headline = { amount: data.rps.toFixed(1), unit: "req/s" };
   }
-  const cpu = data?.system?.cpuPercent;
+  const cpu = data?.system?.cpuWarming ? undefined : data?.system?.cpuPercent;
+  const cores = data?.system?.cpuCapacity;
+  const scope = data?.system?.memoryScope;
   const memory = data?.system?.memoryTotal ? 100 * data.system.memoryUsed / data.system.memoryTotal : undefined;
   const certificates = data?.certificates ?? [];
   const certificateFaults = data?.certificateAlerts ?? certificates.filter((record) => record.attention).length;
@@ -82,7 +89,7 @@ export function SystemPage({ viewer }: { viewer: boolean }) {
     <section className="system-instruments" aria-label="System instruments">
       <div className="hardware-stack">
         <article className="instrument cpu-panel">
-          <header className="instrument-label"><HardwareIcon kind="cpu" /><h2>CPU load</h2></header>
+          <header className="instrument-label"><HardwareIcon kind="cpu" /><h2>{cores ? "Cgroup CPU" : "Host CPU"}</h2></header>
           <div className="meter-number">{cpu == null ? "—" : Math.round(cpu)}<span>{cpu == null ? "" : "%"}</span></div>
           <div className="cpu-history" aria-hidden="true">
             {TICKS.map((index) => {
@@ -90,17 +97,17 @@ export function SystemPage({ viewer }: { viewer: boolean }) {
               return <i key={index} data-known={value != null} data-latest={index === 31} style={{ "--level": (value ?? 0) + "%" } as CSSProperties} />;
             })}
           </div>
-          <footer className="meter-caption"><span>Recent load</span><span>0–100%</span></footer>
+          <footer className="meter-caption"><span>{cores ? Number(cores.toPrecision(3)) + (cores === 1 ? " core" : " cores") : "Recent load"}</span><span>0–100%</span></footer>
         </article>
         <article className="instrument memory-panel">
-          <header className="instrument-label"><HardwareIcon kind="memory" /><h2>Memory</h2></header>
+          <header className="instrument-label"><HardwareIcon kind="memory" /><h2>{scope ? "Cgroup memory" : "Host memory"}</h2></header>
           <div className="meter-number">{memory == null ? "—" : Math.round(memory)}<span>{memory == null ? "" : "%"}</span></div>
           <div className="memory-gauge" aria-hidden="true" style={{ "--level": Math.min(100, memory ?? 0) + "%" } as CSSProperties}>
             <div className="memory-track"><div /></div><span className="memory-marker" />
           </div>
           <footer className="meter-caption">
             <span>{data?.system ? formatBytes(data.system.memoryUsed) + " used" : "Used"}</span>
-            <span>{data?.system?.memoryTotal ? formatBytes(data.system.memoryTotal) + " total" : "Total"}</span>
+            <span>{data?.system?.memoryTotal ? formatBytes(data.system.memoryTotal) + (scope === "limit" ? " limit" : scope ? " shared" : " total") : "Total"}</span>
           </footer>
         </article>
       </div>

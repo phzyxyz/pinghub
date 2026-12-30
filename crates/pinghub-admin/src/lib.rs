@@ -749,11 +749,21 @@ async fn handoff_process(state: Arc<Admin>) -> Response {
     let _jobs = state.deployment.lock().await;
     let _write = state.write.lock().await;
     let cicd = state.cicd.execution_status();
-    if cicd.enabled || cicd.active_runs != 0 || !state.supervisor.list().is_empty()
-        || state.docker_discovery.enabled() || !state.host.list_sites().is_empty()
-        || !state.host.list_stacks().is_empty() || deployment::has_records(&state)
-        || state.snapshot.load().config.entry_points.values().any(|entry| entry.tcp.is_some() || entry.http.tls.is_some()) {
-        return (StatusCode::CONFLICT, Json(msg("Listener handoff supports plain HTTP proxies without managed workloads. Use a supervised restart for this instance."))).into_response();
+    // Report every restart constraint together so operators can plan one outage.
+    let mut reasons = Vec::new();
+    if cicd.enabled || cicd.active_runs != 0 { reasons.push("CI/CD"); }
+    if !state.supervisor.list().is_empty() { reasons.push("managed applications"); }
+    if state.docker_discovery.enabled() { reasons.push("container discovery"); }
+    if !state.host.list_sites().is_empty() { reasons.push("hosted sites"); }
+    if !state.host.list_stacks().is_empty() { reasons.push("managed stacks"); }
+    if deployment::has_records(&state) { reasons.push("deployment state"); }
+    let snapshot = state.snapshot.load();
+    if snapshot.config.entry_points.values().any(|entry| entry.tcp.is_some()) { reasons.push("TCP listeners"); }
+    if snapshot.config.entry_points.values().any(|entry| entry.http.tls.is_some()) { reasons.push("TLS listeners"); }
+    drop(snapshot);
+    if !reasons.is_empty() {
+        let reason = format!("Use a supervised restart. Listener handoff cannot transfer {}.", reasons.join(", "));
+        return (StatusCode::CONFLICT, Json(msg(reason))).into_response();
     }
     let Some(handoff) = state.handoff.clone() else {
         return (StatusCode::NOT_IMPLEMENTED, Json(msg("this build cannot hand listeners to a new process"))).into_response();
