@@ -7,22 +7,25 @@ Importing a Docker image into Podman can lose its health check. For a direct
 Podman run supply the same command as the Compose health check and verify it
 with `podman healthcheck run CONTAINER`.
 
-Review each candidate against its own image archive. The 0.2.3 checks
-pin the same Dockerfile, launcher, OS package versions and scanner as the
-previous release. Scan both architectures before accepting the candidate.
+The [0.2.3 package run](https://github.com/phzyxyz/pinghub/actions/runs/52855865583)
+originally reported 34 matches per platform. The final January 2, 2027
+rescan of the same AMD64 and ARM64 archives found 40 matches per image
+across 32 advisories. Eight High matches cover six advisories. No Critical
+matches or fixed package versions were reported. Both platforms have the
+same Debian package versions as 0.2.2.
 
-For comparison, the [0.2.2 packaging run](https://github.com/phzyxyz/pinghub/actions/runs/52754038591)
-found the same 34 matches on each architecture across 27 advisories.
-Seven High matches cover five advisories. Neither scan reported a Critical match.
-See the [signed downloads](https://github.com/phzyxyz/pinghub/releases/tag/v0.2.2)
-for the image digests and verification instructions.
+[Signed archives and image digests](https://github.com/phzyxyz/pinghub/releases/tag/v0.2.3)
+include the final assessment. [Registry verification](https://github.com/phzyxyz/pinghub/actions/runs/53274409100)
+covered the signed index and both platforms.
 
 ## How to read the scan
 
 Every match remains visible. The review script reports a warning for known
 matches and fails on other High, Critical or unclassified results, mismatched
 archives, ignored matches or changes to the reviewed versions and build inputs.
-A green run still requires human review before release. Repeat the review
+The January rescan includes a newer High match for 72896. The tagged
+review script flags that match for manual review. See the separate
+assessment below. A green run still requires human review before release. Repeat the review
 when the distribution offers a fix, the runtime changes, or a new advisory
 changes these exposure conditions. Check the final signed archive separately.
 
@@ -47,6 +50,13 @@ assessment applies to the stock runtime and entrypoint only.
   This Linux build uses the default verification callback. The readiness
   probe uses loopback HTTP and refuses redirects.
 
+- [72896](https://security-tracker.debian.org/tracker/CVE-2026-72896)
+  concerns a particular order of low-level OpenSSL CCM API calls.
+  The final review checked 20 ELF objects per platform. Pinghub executables
+  do not link OpenSSL. The bundled curl imports no low-level EVP cipher
+  initialization functions and its readiness check uses loopback HTTP.
+  Recheck any custom software or TLS probes separately.
+
 These exposure checks do not patch Debian. Extra binaries, a different
 entrypoint or additional libraries and locales can invalidate the assessment.
 
@@ -58,20 +68,19 @@ with the [reviewed snapshot](../release/debian-review.json). The weekly
 workflow can also run manually. For an offline replay, pass `--file` and a
 saved JSON export of the tracker. A network or data error fails the check.
 
-The 0.2.2 snapshot covers 31 unresolved records for coreutils, dash, gcc-14,
-glibc and openssl in Debian trixie. The image scans reported 27 distinct
-IDs. A source package can cover binaries and configurations outside the
-shipped runtime. Four extra OpenSSL source records warrant tracking.
+The 0.2.3 snapshot tracks 32 unresolved source records across coreutils,
+dash, gcc-14, glibc and openssl in Debian trixie. The release scan includes
+all 32. Two types of changes explain the additional matches.
 
-- [107495](https://security-tracker.debian.org/tracker/CVE-2026-107495)
-  and [72896](https://security-tracker.debian.org/tracker/CVE-2026-72896)
-  involve specific low-level CCM operations.
-- [133887](https://security-tracker.debian.org/tracker/CVE-2026-133887)
-  and [136763](https://security-tracker.debian.org/tracker/CVE-2026-136763)
-  involve a specific verification mode and a GOST server configuration.
-
-The stock loopback HTTP probe does not request these modes. Recheck the
-exposure assessment if the probe, TLS provider or installed tools change.
+- Four OpenSSL records already under review now appear in the image scan.
+  These include 72896 above, [107495](https://security-tracker.debian.org/tracker/CVE-2026-107495)
+  for low-level CCM operations, [133887](https://security-tracker.debian.org/tracker/CVE-2026-133887)
+  for a specific verification mode and [136763](https://security-tracker.debian.org/tracker/CVE-2026-136763)
+  for a GOST server configuration.
+- [159686](https://security-tracker.debian.org/tracker/CVE-2026-159686)
+  is a new gcc-14 source record for Cortex-M code generation. The two
+  server images ship the unwinder and target x86-64 and AArch64.
+  Neither includes the GCC compiler.
 
 A changed, new or disappearing record requires review. Compare both signed
 image inventories, verify the installed Debian revisions and rescan both

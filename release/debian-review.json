@@ -1,5 +1,5 @@
 {
-  "image": "ghcr.io/phzyxyz/pinghub:0.2.2",
+  "image": "ghcr.io/phzyxyz/pinghub:0.2.3",
   "sources": {
     "coreutils": {
       "CVE-2017-18018": {
@@ -94,6 +94,15 @@
         "urgency": "not yet assigned"
       },
       "CVE-2026-125709": {
+        "nodsa": "Minor issue",
+        "nodsa_reason": "",
+        "repositories": {
+          "trixie": "14.2.0-19"
+        },
+        "status": "open",
+        "urgency": "not yet assigned"
+      },
+      "CVE-2026-159686": {
         "nodsa": "Minor issue",
         "nodsa_reason": "",
         "repositories": {
